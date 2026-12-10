@@ -215,7 +215,7 @@ MCP tools implemented (SPEC.md §4.5 tools 1–7 plus the direct session-data ex
 | `get_pmu` | Persisted PMU aggregate counters/IPC plus real per-thread `threads`/`top_threads`, `available` and a concrete `reason`; unavailable counters stay explicit `null`. |
 | `get_jfr` | Persisted JFR summary: GC/safepoint totals, JEP 520 method timing, heap memory/GC summary and old-object leak suspects, execution samples top methods/stacks, allocation samples by class/stack/thread, monitor contention by monitor/stack/thread, virtual-thread pinning by reason/operation/carrier/stack, generic `custom_events` aggregates for `jfr_events`, configurable `custom_pairs` residence for `jfr_pairs`, or `available:false` per channel with the exact reason. |
 | `get_handoffs` | Top producer→consumer handoff pairs (`limit` 1..=1000 default 50) with count/total/avg/max/p50/p99, plus session-wide pair/count/latency totals. |
-| `get_syscalls` | Built-in syscall profile: per-syscall count, total/avg/p50/p99/max latency, orphan ends, overwrites, dropped events and up to three slow outliers; backed by thread-scoped `syscall_<name>` custom-probe pairs. |
+| `get_syscalls` | Built-in syscall profile: per-syscall count, total/avg/p50/p99/max latency, orphan ends, overwrites, dropped events, up to three slow outliers, and per-thread slices (top 8 tids by total, with tgid/name/count/avg/max; `threads_truncated` and `thread_rows_dropped` report bounds); backed by thread-scoped `syscall_<name>` custom-probe pairs. |
 | `get_cpu_accounting` | Per-thread OS CPU accounting: window deltas of `utime`/`stime` from `/proc/<tid>/stat` and voluntary/involuntary context switches from `/proc/<tid>/status` (paged, default 100, max 2000), plus session totals, per-process aggregates and the capture metadata (`threads_new`/`threads_exited`/`rows_truncated`). Only threads present in both snapshots are listed; null switches mean the status file was unreadable. |
 | `get_psi` | Most recent PSI samples (`resource` all/cpu/memory/io, `limit` 1..=2000 default 500) plus per-resource summary; empty sessions return `count:0`, not an error. |
 | `get_methods` | Paged method definitions (`prefix` matches class, method or `Class::method`; `limit` 1..=2000 default 500; `offset`), with `total_methods` and `next_offset`. |
@@ -522,9 +522,15 @@ The built-in probe set is extended by `crates/jprof-common/src/custom_probe.rs`,
   per capture and reads its args via the helper; use typed tracepoints for
   additional events.
 - **Storage/MCP:** `custom_probes`, `custom_probe_stacks`,
-  `custom_probe_arg_histograms`, `custom_probe_latency`, and
-  `custom_probe_outliers` tables; five MCP query tools plus a `custom_probes`
-  array on `configure_probes`.
+  `custom_probe_arg_histograms`, `custom_probe_latency`,
+  `custom_probe_pair_threads` and `custom_probe_outliers` tables; five MCP
+  query tools plus a `custom_probes` array on `configure_probes`.
+- **Per-thread slices:** every matched pair also accumulates into a bounded
+  `<pair_id, tid>` hash (8192 entries).  The pair is charged to the thread that
+  completed it; a full map drops new combinations and reports
+  `pair_thread_dropped` in `sessions.config_json.custom_probes` rather than
+  overwriting another thread's counters.  Persisted rows resolve tgid/name
+  while the target is alive; an exited thread keeps its tid and a `NULL` tgid.
 - **Live gate:** `scripts/custom-probe-gate.sh` boots a root QEMU guest and
   verifies a real uprobe latency pair, argument histogram, kprobe, kretprobe,
   uretprobe, typed tracepoint, raw tracepoint, JDK `hotspot:gc__begin` USDT
@@ -1333,7 +1339,9 @@ adds seven blocks:
   configured preset, so a `null` side means "not configured in that session"
   and `0` means "configured, no completed call". `baseline_configured` /
   `candidate_configured` list the preset names. Latency is enter→exit
-  residence, not queue time.
+  residence, not queue time. `thread_rows` compares per-(syscall, tid) slices
+  (top 12 per preset per session, top 32 across both); a `null` side means the
+  slice was not in that session's top list, not necessarily zero calls.
 - `pmu`: per-thread `cycles`, `instructions`, `ipc` and `llc_misses` deltas for
   the top threads by cycles (at most 32), from
   `sessions.config_json.pmu.threads`. A thread missing from one session is

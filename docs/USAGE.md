@@ -166,7 +166,7 @@ aggregates, c2c, and method count.
 | IPC/hardware counters | `get_pmu` (aggregate + per-thread) |
 | OS CPU time / context switches | `get_cpu_accounting` (per-thread utime/stime + ctxt switches) |
 | Producer→consumer wakeup latency | `get_handoffs` |
-| Syscall count/latency | `get_syscalls` |
+| Syscall count/latency | `get_syscalls` (per-syscall + per-thread slices) |
 | Custom probe definitions/counts | `get_custom_probes` |
 | Custom probe stacks | `get_custom_probe_stacks` |
 | Custom probe argument histogram | `get_custom_probe_histograms` |
@@ -207,6 +207,9 @@ aggregates, c2c, and method count.
 - `get_syscalls` reports the built-in syscall profile. It only sees real
   syscalls: a vDSO `clock_gettime` does not appear. `orphan_ends` are exits
   whose enter was missed; they are diagnostic, not fabricated latency.
+  `threads` holds the top 8 tids per syscall by total time (count/avg/max with
+  tgid and name); a pair is charged to the thread that completed it, and
+  `threads_truncated`/`thread_rows_dropped` report the bounds.
 - `get_jfr` exposes the standard Java views: `execution_samples`
   (self/inclusive methods), `allocation_samples` (sampled weight by
   class/stack/thread), `monitor_enter` (contended-monitor duration),

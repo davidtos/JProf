@@ -454,7 +454,7 @@ Inspect:
 - `get_pmu(session_id)`
 - `get_jfr(session_id)` — standard channels, `heap`, `custom_events` and `custom_pairs`
 - `get_handoffs(session_id)`
-- `get_syscalls(session_id)`
+- `get_syscalls(session_id)` — per-syscall latency and per-thread slices
 - `get_cpu_accounting(session_id, limit?, offset?)` — per-thread utime/stime
   and context-switch deltas
 - `get_custom_probes(session_id)`
@@ -562,6 +562,9 @@ worker tids with 359/325 local+remote HITM.
   materializes thread-scoped `syscalls:sys_enter/sys_exit` pairs. It only sees
   real syscalls; vDSO `clock_gettime` is invisible. Stack capture is opt-in
   (`syscall_stacks`) and the default 10 µs threshold keeps outliers bounded.
+  Each syscall row also carries per-thread slices (top 8 tids by total time,
+  charged to the completing thread) so a producer and consumer can be compared
+  directly.
 - **Per-thread PMU:** `get_pmu.threads` / `top_threads` are the same real
   counters split by tid; use them to compare producer vs consumer. They are
   absent/null when the PMU is unavailable, never zero-filled.

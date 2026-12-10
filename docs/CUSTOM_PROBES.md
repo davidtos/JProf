@@ -188,7 +188,15 @@ Then capture with `capture_window`, and query:
 
 `get_session_details` includes a bounded custom-probe section.  `query_sql` can
 read `custom_probes`, `custom_probe_stacks`, `custom_probe_arg_histograms`,
-`custom_probe_latency` and `custom_probe_outliers` directly.
+`custom_probe_latency`, `custom_probe_pair_threads` and
+`custom_probe_outliers` directly.
+
+Per-custom-pair latency is also split by thread: each matched pair is charged
+to the tid that completed it, stored in `custom_probe_pair_threads` (count,
+total, max; no per-thread histogram), and shown as `threads` on each
+`get_syscalls` row.  The BPF side is a bounded 8192-entry hash; overflow is
+reported as `pair_thread_dropped` in the session config, never by overwriting
+another thread's counters.
 
 ## CLI
 
