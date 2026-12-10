@@ -10,8 +10,12 @@ Prebuilt bundles are published on the
 [releases page](https://github.com/davidtos/JProf/releases):
 
 ```sh
+# Public repository:
 curl -fLO https://github.com/davidtos/JProf/releases/latest/download/jprof-0.1.0-x86_64-linux.tar.gz
 curl -fLO https://github.com/davidtos/JProf/releases/latest/download/jprof-0.1.0-x86_64-linux.tar.gz.sha256
+
+# Private repository (after `gh auth login`):
+gh release download v0.1.0 -R davidtos/JProf --pattern 'jprof-0.1.0-*'
 ```
 
 To build one from source, use the portable build (Debian bookworm, glibc 2.34

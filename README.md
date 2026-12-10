@@ -95,8 +95,12 @@ Download the prebuilt bundle from
 [the latest release](https://github.com/davidtos/JProf/releases/latest):
 
 ```sh
+# Public repository:
 curl -fLO https://github.com/davidtos/JProf/releases/download/v0.1.0/jprof-0.1.0-x86_64-linux.tar.gz
 curl -fLO https://github.com/davidtos/JProf/releases/download/v0.1.0/jprof-0.1.0-x86_64-linux.tar.gz.sha256
+
+# Private repository (after `gh auth login`):
+gh release download v0.1.0 -R davidtos/JProf --pattern 'jprof-0.1.0-*'
 ```
 
 Or build one on the development machine:
