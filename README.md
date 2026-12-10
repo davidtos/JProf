@@ -45,6 +45,7 @@ The full development log, measurement evidence and design notes are in
 | Block I/O latency | `block_rq_issue` / `block_rq_complete` stitching |
 | PSI | `/proc/pressure/{cpu,memory,io}` deltas |
 | PMU / IPC | real `perf_event_open` cycles, instructions, branch misses, LLC where supported; aggregate and per-thread views |
+| OS CPU accounting | per-thread `/proc` `utime`/`stime` and voluntary/involuntary context-switch deltas around the window (`get_cpu_accounting`) |
 | JFR | bounded `jcmd` sidecar: GC, safepoints, heap memory/GC summary, old-object leak suspects, execution samples, allocation samples, monitor contention, virtual-thread pinning, JEP 520 timing, generic custom-event aggregates, configurable start/end pairing |
 | Cache-line contention | bounded `perf c2c` capture (PEBS/IBS/SPE where available); JIT code addresses mapped to Java methods; cacheline addresses resolved to `/proc/<pid>/maps` path/offset when possible |
 | Custom probes | declarative uprobe/uretprobe, kprobe/kretprobe, tracepoint/raw tracepoint and USDT, with args, filters, stacks, arg histograms and latency pairs |
@@ -432,7 +433,7 @@ schema, semantics and limits.
 
 ---
 
-## MCP tools (23)
+## MCP tools (24)
 
 Capture:
 
@@ -454,6 +455,8 @@ Inspect:
 - `get_jfr(session_id)` — standard channels, `heap`, `custom_events` and `custom_pairs`
 - `get_handoffs(session_id)`
 - `get_syscalls(session_id)`
+- `get_cpu_accounting(session_id, limit?, offset?)` — per-thread utime/stime
+  and context-switch deltas
 - `get_custom_probes(session_id)`
 - `get_custom_probe_stacks(session_id, probe_id?, limit?)`
 - `get_custom_probe_histograms(session_id, probe_id?)`
@@ -562,6 +565,11 @@ worker tids with 359/325 local+remote HITM.
 - **Per-thread PMU:** `get_pmu.threads` / `top_threads` are the same real
   counters split by tid; use them to compare producer vs consumer. They are
   absent/null when the PMU is unavailable, never zero-filled.
+- **OS CPU accounting:** `get_cpu_accounting` adds the kernel's own view —
+  per-thread `utime`/`stime` deltas and voluntary/involuntary context switches
+  from `/proc` snapshots around the window. It works without PMU access, so it
+  is the fallback when `get_pmu` is unavailable, and it separates on-CPU time
+  from time spent runnable-but-descheduled.
 - **c2c mapping:** `cacheline` is resolved against `/proc/<pid>/maps` at capture
   time. It is best-effort; a `null` mapping does not invalidate the HITM row.
 - **JFR pairing:** `jfr_pairs` / `--jfr-pair-spec` names a start event, an end
@@ -614,7 +622,7 @@ crates/jprof-common/      data model, SQLite, PMU/JFR/PSI/uring/handoff/c2c/cust
 crates/jprof-bpf/         eBPF C + libbpf-rs collector
 crates/jprof-symbolizer/  JVMTI log parser, inlines, blazesym native/kernel
 crates/jprof-daemon/      privileged JSON-RPC daemon and queries
-crates/jprof-mcp/         MCP stdio server (23 tools)
+crates/jprof-mcp/         MCP stdio server (24 tools)
 crates/jprof-cli/         `jprof` CLI, doctor, record, c2c, diff
 agent-jvmti/              C++ JVMTI agent
 scripts/                  build, gate, bundle, install, preflight

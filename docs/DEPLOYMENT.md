@@ -364,7 +364,7 @@ report.
      | jprof mcp --socket /run/jprof/daemon.sock | head
    ```
    Expected: `srw-rw---- jprof:jprof`, user is in the `jprof` group, and the
-   response lists 23 tools.
+   response lists 24 tools.
 
 6. **Target JVM flags**
    ```sh

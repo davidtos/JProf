@@ -43,7 +43,7 @@ Launch the target with:
 ```
 
 Then over MCP: `list_sessions` → `get_session_details` → `get_overview` →
-`get_folded_stacks` → `get_uring_outliers`/`get_outlier_stacks`/`get_jfr`/`get_pmu`/`get_handoffs`/`get_syscalls` as
+`get_folded_stacks` → `get_uring_outliers`/`get_outlier_stacks`/`get_jfr`/`get_pmu`/`get_handoffs`/`get_syscalls`/`get_cpu_accounting` as
 needed. `get_jfr.custom_events` carries generic aggregates for arbitrary event
 types passed as `jfr_events`/`--jfr-event`; `get_jfr.custom_pairs` carries
 configurable start/end residence for `jfr_pairs`/`--jfr-pair-spec`, and

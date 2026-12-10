@@ -30,7 +30,7 @@ is the cross-agent entry point.
 | 3+ | Multi-PID / process-group targeting + producer→consumer handoff latency | **Complete; gate passed in a root QEMU VM** |
 | 3++ | Cache-line contention / false-sharing detection (`perf c2c`) | **Complete; TCG gate verifies graceful unavailable; bare-metal HITM path validated on this host** |
 | 4 | Hardware PMU counters, futex contention, JFR sidecar, PMU-driven auto-c2c | **Complete; QEMU/KVM gates passed; real bare-metal run records IPC/branch counters, futex and JFR (LLC NULL on AMD)** |
-| Ops | `jprof doctor`, bare-metal smoke harness, systemd deployment | **Complete; real host run `BAREMETAL: PASS` (23 MCP tools, 0 dropped) after `setcap`; systemd packaging included** |
+| Ops | `jprof doctor`, bare-metal smoke harness, systemd deployment | **Complete; real host run `BAREMETAL: PASS` (0 dropped) after `setcap`; systemd packaging included** |
 
 ## Development container constraints (observed)
 
@@ -210,12 +210,13 @@ MCP tools implemented (SPEC.md §4.5 tools 1–7 plus the direct session-data ex
 | `query_sql` | One read-only `SELECT`/`WITH`/table-valued `PRAGMA`; writes/DDL and multi-statement SQL are rejected before execution; 200-row cap and 2 s progress-handler timeout. |
 | `get_uring_outliers` | Paged slowest latency-gated `io_uring` completions (`limit` 1..=2000 default 200, optional `offset`, `next_offset`) with opcode, latency, io-wq flag, stitched block latency (`null` when unstitched, never zero), `user_data`, `res`, the symbolized submission stack, plus the full-DB `stack_aggregate` and `block_stitch`. |
 | `diff_sessions` | Baseline vs candidate KPI deltas (CPU, off-CPU, uring p50/p99, io-wq fallbacks, IPC) and top positive/negative differential folded stacks (percentage-share based). Additive blocks compare futex waits/time, handoff latency (all/cross-process), syscall count/total/p50/p99/max per configured preset, per-thread PMU cycles/instructions/IPC, JFR custom-event counts, custom-pair residence, and c2c HITM plus resolved mapping summaries; missing channels are `null`. |
-| `list_sessions` | Bounded page of persisted sessions (newest first; `limit` 1..=200 default 50, `offset`, optional case-insensitive `label` substring). Each row has id/pid/label/start/end/wall/duration/`dropped_events`, `config_json` target pids, per-kind folded-stack row+sample totals, and PMU/JFR/c2c presence (`pmu_present`, `jfr_present`, `c2c_present`) with availability when recorded. |
-| `get_session_details` | One comprehensive bounded document: session row, `config_json`, `env_snapshot`, per-kind folded totals, recent PSI samples+summary, PMU row/availability, JFR summary incl. `execution_samples.top_methods`/`top_stacks`, top handoffs, io_uring histogram summary + full-DB outlier stack aggregate + block-stitch diagnostics, c2c availability/top hotspots, and the method count (not the method list). Embedded caps are echoed in `limits`. |
+| `list_sessions` | Bounded page of persisted sessions (newest first; `limit` 1..=200 default 50, `offset`, optional case-insensitive `label` substring). Each row has id/pid/label/start/end/wall/duration/`dropped_events`, `config_json` target pids, per-kind folded-stack row+sample totals, and PMU/JFR/c2c/CPU-accounting presence (`pmu_present`, `jfr_present`, `c2c_present`, `cpu_accounting_present`/`cpu_accounting_threads`) with availability when recorded. |
+| `get_session_details` | One comprehensive bounded document: session row, `config_json`, `env_snapshot`, per-kind folded totals, recent PSI samples+summary, PMU row/availability, per-thread CPU-accounting summary (totals + top 10 threads), JFR summary incl. `execution_samples.top_methods`/`top_stacks`, top handoffs, io_uring histogram summary + full-DB outlier stack aggregate + block-stitch diagnostics, c2c availability/top hotspots, and the method count (not the method list). Embedded caps are echoed in `limits`. |
 | `get_pmu` | Persisted PMU aggregate counters/IPC plus real per-thread `threads`/`top_threads`, `available` and a concrete `reason`; unavailable counters stay explicit `null`. |
 | `get_jfr` | Persisted JFR summary: GC/safepoint totals, JEP 520 method timing, heap memory/GC summary and old-object leak suspects, execution samples top methods/stacks, allocation samples by class/stack/thread, monitor contention by monitor/stack/thread, virtual-thread pinning by reason/operation/carrier/stack, generic `custom_events` aggregates for `jfr_events`, configurable `custom_pairs` residence for `jfr_pairs`, or `available:false` per channel with the exact reason. |
 | `get_handoffs` | Top producer→consumer handoff pairs (`limit` 1..=1000 default 50) with count/total/avg/max/p50/p99, plus session-wide pair/count/latency totals. |
 | `get_syscalls` | Built-in syscall profile: per-syscall count, total/avg/p50/p99/max latency, orphan ends, overwrites, dropped events and up to three slow outliers; backed by thread-scoped `syscall_<name>` custom-probe pairs. |
+| `get_cpu_accounting` | Per-thread OS CPU accounting: window deltas of `utime`/`stime` from `/proc/<tid>/stat` and voluntary/involuntary context switches from `/proc/<tid>/status` (paged, default 100, max 2000), plus session totals, per-process aggregates and the capture metadata (`threads_new`/`threads_exited`/`rows_truncated`). Only threads present in both snapshots are listed; null switches mean the status file was unreadable. |
 | `get_psi` | Most recent PSI samples (`resource` all/cpu/memory/io, `limit` 1..=2000 default 500) plus per-resource summary; empty sessions return `count:0`, not an error. |
 | `get_methods` | Paged method definitions (`prefix` matches class, method or `Class::method`; `limit` 1..=2000 default 500; `offset`), with `total_methods` and `next_offset`. |
 | `get_outlier_stacks` | Aggregated top Java frames over every persisted io_uring outlier stack (`limit` 1..=1000 default 50), with resolved/unknown counts and per-source/block-latency counts; no raw rows. |
@@ -1318,7 +1319,7 @@ No breakpoint or capture failures were reported (`capture failures=0`,
 ### Differential report blocks
 
 `diff_sessions` / `jprof diff` keeps the existing `kpis` and `stacks` shape and
-adds six blocks:
+adds seven blocks:
 
 - `futex`: `waits` and `total_ms` Kpi deltas from
   `sessions.config_json.futex`; `null` when futex tracking was disabled or
@@ -1337,6 +1338,12 @@ adds six blocks:
   the top threads by cycles (at most 32), from
   `sessions.config_json.pmu.threads`. A thread missing from one session is
   `null`, never zero; `threads_truncated` says whether the list was cut.
+- `cpu_accounting`: per-thread `user_ms`, `system_ms`, `total_ms`,
+  `voluntary_ctxt_switches` and `involuntary_ctxt_switches` deltas for the top
+  32 threads by CPU time, plus session totals. Rows come from the `thread_cpu`
+  table (OS `/proc` accounting), not from the hardware PMU. A session captured
+  before the sidecar or a thread absent from one side is `null`, never zero;
+  `baseline_reason`/`candidate_reason` explain an unavailable side.
 - `jfr.custom_events`: total event counts and per-event-type counts. A type
   absent from one session is compared as zero.
 - `jfr.custom_pairs`: per configured pair name: `matched`, `p50_us`, `p99_us`,

@@ -244,6 +244,27 @@ CREATE TABLE pmu_windows (
 );
 ```
 
+`thread_cpu` stores the per-thread OS accounting sidecar.  `user_ns`/`system_ns`
+are deltas of `/proc/<tid>/stat` `utime`/`stime` between snapshots taken at the
+capture-window edges; the switch counters come from `/proc/<tid>/status` and
+stay `NULL` when that file was unreadable (never defaulted to zero).  Only
+threads readable in both snapshots get a row.
+
+```sql
+CREATE TABLE thread_cpu (
+    session_id TEXT NOT NULL REFERENCES sessions(id),
+    tgid INTEGER NOT NULL,
+    tid INTEGER NOT NULL,
+    thread_name TEXT NOT NULL,
+    user_ns INTEGER NOT NULL,
+    system_ns INTEGER NOT NULL,
+    total_ns INTEGER NOT NULL,
+    voluntary_ctxt_switches INTEGER,
+    involuntary_ctxt_switches INTEGER,
+    PRIMARY KEY (session_id, tid)
+);
+```
+
 Additive columns are upgraded in place when a database is opened (for example
 `uring_outliers.submit_stack_source`); `CREATE TABLE IF NOT EXISTS` alone
 cannot add them.  Rows written before the column existed keep `NULL` and are
@@ -268,7 +289,7 @@ Expose these exact tools (Phase 2 implements tools 1–5; Phase 3 adds 6–7; Ph
 2. `capture_window(pid?, duration_sec, label?)`
    - Bounded capture (`1..=60` sec). With `pid`, captures that single process; without `pid`, uses the most recently configured target set. Collects active probes + 1 Hz PSI, symbolizes each process with its own JVMTI log into SQLite, detaches heavy probes, returns `{ session_id, duration_ms, target_pids, handoff_count, dropped_events }`.
 3. `get_overview(session_id)`
-   - Compact JSON KPIs: CPU sample count, off-CPU total ms, top 5 threads by CPU/off-CPU, PSI stall deltas, `io_uring` p50/p95/p99/max and `io-wq` fallback count, PMU IPC (Phase 4), `dropped_events`.
+   - Compact JSON KPIs: CPU sample count, off-CPU total ms, top 5 threads by CPU/off-CPU, PSI stall deltas, `io_uring` p50/p95/p99/max and `io-wq` fallback count, PMU IPC (Phase 4), OS CPU/context-switch totals from `thread_cpu`, c2c availability and `dropped_events`.
 4. `get_folded_stacks(session_id, kind, thread_filter?, frame_prefix?, min_pct?)`
    - Default `min_pct = 0.5`. Returns compact folded-stack lines annotated with `[inlined]` and `file:line`, plus total sample count and percentage pruned.
 5. `query_sql(session_id, sql)`
@@ -277,7 +298,7 @@ Expose these exact tools (Phase 2 implements tools 1–5; Phase 3 adds 6–7; Ph
    - Returns top N slowest stitched `io_uring` ops with `opcode`, `latency_us`, `went_async_wq`, `block_latency_us`, `user_data`, and `submit_stack_text`.
 7. `diff_sessions(baseline_id, candidate_id, kind?, min_delta_pct?)` *(Phase 3; extended post-Phase 4)*
    - Returns structured KPI deltas (CPU, off-CPU, `io_uring` p50/p99, `io-wq` fallbacks, IPC) and top positive/negative differential folded stacks.
-   - Additive blocks compare `futex` waits/time, scheduler `handoffs` (all and cross-process), per-syscall preset `syscalls` (count/total/p50/p99/max/errors), per-thread PMU `pmu` counters and IPC, JFR `custom_events`/`custom_pairs`, and c2c HITM with per-session `mappings_resolved`/mapping summaries. Missing channels are `null`, never fabricated zero; an unconfigured syscall or an absent thread is `null`, while a configured-but-unused syscall is `0`.
+   - Additive blocks compare `futex` waits/time, scheduler `handoffs` (all and cross-process), per-syscall preset `syscalls` (count/total/p50/p99/max/errors), per-thread PMU `pmu` counters and IPC, per-thread OS CPU accounting `cpu_accounting` (utime/stime + context switches), JFR `custom_events`/`custom_pairs`, and c2c HITM with per-session `mappings_resolved`/mapping summaries. Missing channels are `null`, never fabricated zero; an unconfigured syscall or an absent thread is `null`, while a configured-but-unused syscall is `0`.
 
 ---
 
@@ -395,6 +416,7 @@ Expose these exact tools (Phase 2 implements tools 1–5; Phase 3 adds 6–7; Ph
 - `perf_event_open` PMU counter collection (cycles, instructions, LLC misses, branch misses, computed IPC) per capture window, with graceful fallback (`null` fields) if running in a VM without PMU access.
 - `crates/jprof-bpf/src/bpf/locks.bpf.c` tracking `futex` wait durations aggregated with user stacks (stored as `kind = 'futex'` in `folded_stacks`).
 - Hardware PMU counters are collected per thread; `pmu_windows` keeps the aggregate and `sessions.config_json.pmu.threads`/`top_threads` expose the per-tid split.  No tid column is added to `pmu_windows`.
+- Per-thread OS CPU accounting is captured as `/proc/<tid>/stat` and `/proc/<tid>/status` snapshot deltas around the window, stored in `thread_cpu`, and surfaced by `get_cpu_accounting`, `get_overview`/`get_session_details` and `diff_sessions`.  Threads that appeared or exited during the window are counted in metadata, not reported as zero; context switches are `NULL` when the status file was unreadable.
 - Built-in syscall latency presets (`--syscall` / `configure_probes(syscalls:[...])`) materialize thread-scoped `syscalls:sys_enter_<name>` / `sys_exit_<name>` custom-probe pairs; `get_syscalls` reports count/total/avg/p50/p99/max and bounded outliers.  Only actual syscalls are visible (vDSO paths are not).
 - Optional JFR sidecar collection via `jcmd <pid> JFR.start`/`JFR.dump` for `jdk.GCPhasePause`, `jdk.SafepointBegin`/`SafepointEnd`, `jdk.ExecutionSample`, and (if target JDK >= 25) guarded on-demand JEP 520 method timing capped at max 5 methods per capture.  The Java-depth extension adds `jdk.ObjectAllocationSample`, `jdk.JavaMonitorEnter` and `jdk.VirtualThreadPinned` under the same bounded sidecar.
 

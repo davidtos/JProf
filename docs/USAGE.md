@@ -164,6 +164,7 @@ aggregates, c2c, and method count.
 | Application JFR event aggregates | `get_jfr` (`custom_events`) |
 | Application start/end residence | `get_jfr` (`custom_pairs`) |
 | IPC/hardware counters | `get_pmu` (aggregate + per-thread) |
+| OS CPU time / context switches | `get_cpu_accounting` (per-thread utime/stime + ctxt switches) |
 | Producer→consumer wakeup latency | `get_handoffs` |
 | Syscall count/latency | `get_syscalls` |
 | Custom probe definitions/counts | `get_custom_probes` |
@@ -174,7 +175,7 @@ aggregates, c2c, and method count.
 | PSI pressure | `get_psi` |
 | Method metadata | `get_methods` |
 | Cache-line contention | `get_c2c_hotspots`, `capture_c2c` |
-| Compare two runs | `diff_sessions` (CPU, off-CPU, futex, handoffs, syscalls, per-thread PMU, custom JFR pairs, c2c + mappings) |
+| Compare two runs | `diff_sessions` (CPU, off-CPU, futex, handoffs, syscalls, per-thread PMU, OS CPU accounting, custom JFR pairs, c2c + mappings) |
 | Raw table access | `query_sql` (read-only, 200 rows, 2 s) |
 
 ## 7. Interpret
@@ -197,6 +198,12 @@ aggregates, c2c, and method count.
 - `get_pmu.threads` and `top_threads` split the same real counters by tid;
   `get_pmu` aggregate values remain available for cross-checking. Null
   per-thread counters mean unavailable, not zero.
+- `get_cpu_accounting` is kernel accounting, not hardware cycles: `utime`/
+  `stime` are `/proc/<tid>/stat` snapshot deltas over the window and context
+  switches come from `/proc/<tid>/status`. Threads that started or exited
+  inside the window are counted in `meta`, not listed; `null` switches mean the
+  status file was unreadable. Compare it with `get_pmu` (cycles) and
+  off-CPU/futex (blocked time).
 - `get_syscalls` reports the built-in syscall profile. It only sees real
   syscalls: a vDSO `clock_gettime` does not appear. `orphan_ends` are exits
   whose enter was missed; they are diagnostic, not fabricated latency.
