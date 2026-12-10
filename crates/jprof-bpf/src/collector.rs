@@ -16,9 +16,14 @@ use anyhow::{bail, Context, Result};
 use libbpf_rs::skel::{OpenSkel, SkelBuilder};
 use libbpf_rs::{MapCore, MapFlags, RingBuffer, RingBufferBuilder, TracepointCategory};
 
+use jprof_common::custom_probe::{CustomProbePlan, CustomProbeSpec};
 use jprof_common::pmu::PerfEventAttr;
 use jprof_symbolizer::Symbolizer;
 
+use crate::custom::CustomSkelBuilder;
+use crate::custom_collector::{
+    self, attach_custom_probes, read_custom_window, write_custom_config, CustomProbeCapture,
+};
 use crate::locks::LocksSkelBuilder;
 use crate::sampler::SamplerSkelBuilder;
 use crate::uring::UringSkelBuilder;
@@ -50,6 +55,8 @@ pub struct ProbeConfig {
     /// Attach the Phase 4 futex wait entry/exit syscall tracepoints.
     pub enable_futex: bool,
     pub uring_min_latency_us: u32,
+    /// Declarative uprobe/kprobe/tracepoint/USDT probes, if any.
+    pub custom_probes: Vec<CustomProbeSpec>,
 }
 
 impl Default for ProbeConfig {
@@ -63,6 +70,7 @@ impl Default for ProbeConfig {
             enable_block_io: false,
             enable_futex: true,
             uring_min_latency_us: 1000,
+            custom_probes: Vec::new(),
         }
     }
 }
@@ -126,6 +134,7 @@ impl ProbeConfig {
         if self.uring_min_latency_us == 0 {
             bail!("uring_min_latency_us must be at least 1 microsecond");
         }
+        CustomProbePlan::resolve(&self.custom_probes, &self.target_pids)?;
         Ok(())
     }
 
@@ -306,6 +315,9 @@ pub struct CaptureWindow {
     pub uring_stack_lookup_missing: u64,
     /// Requests still in flight when the probes detached (diagnostic only).
     pub uring_inflight_leftover: u64,
+
+    /// Declarative custom-probe capture, when `custom_probes` was non-empty.
+    pub custom: Option<CustomProbeCapture>,
 }
 
 /// Run one bounded capture. Attaches probes, sleeps, drains maps, detaches.
@@ -373,6 +385,27 @@ pub fn capture_with_cancel(
         None
     };
 
+    // Resolve custom probes before loading anything: a bad tracepoint field or
+    // missing binary should not leave a half-loaded BPF object behind.
+    let custom_plan = if config.custom_probes.is_empty() {
+        None
+    } else {
+        Some(
+            CustomProbePlan::resolve(&config.custom_probes, &config.target_pids)
+                .context("resolving custom probes")?,
+        )
+    };
+    let mut custom_open_object = MaybeUninit::uninit();
+    let custom_open = if custom_plan.is_some() {
+        Some(
+            CustomSkelBuilder::default()
+                .open(&mut custom_open_object)
+                .context("opening BPF custom probe object")?,
+        )
+    } else {
+        None
+    };
+
     let mut skel = open.load().context(
         "loading BPF sampler (requires CAP_BPF/CAP_PERFMON, or root; \
          check kernel.unprivileged_bpf_disabled and RLIMIT_MEMLOCK)",
@@ -390,6 +423,13 @@ pub fn capture_with_cancel(
         )?),
         None => None,
     };
+    let mut custom_skel = match custom_open {
+        Some(open) => Some(
+            open.load()
+                .context("loading BPF custom probe object (requires CAP_BPF/CAP_PERFMON)")?,
+        ),
+        None => None,
+    };
 
     write_config(&mut skel, config)?;
     if let Some(uring) = uring_skel.as_mut() {
@@ -397,6 +437,9 @@ pub fn capture_with_cancel(
     }
     if let Some(locks) = locks_skel.as_mut() {
         write_locks_config(locks, config)?;
+    }
+    if let (Some(custom), Some(plan)) = (custom_skel.as_mut(), custom_plan.as_ref()) {
+        write_custom_config(custom, plan, &config.target_pids, &config.tids)?;
     }
 
     if cancel.load(Ordering::SeqCst) {
@@ -500,6 +543,13 @@ pub fn capture_with_cancel(
         }
     }
 
+    let mut custom_links = Vec::new();
+    if let (Some(custom), Some(plan)) = (custom_skel.as_ref(), custom_plan.as_ref()) {
+        if !cancel.load(Ordering::SeqCst) {
+            custom_links = attach_custom_probes(custom, plan)?;
+        }
+    }
+
     let mut locks_links = Vec::new();
     if config.enable_futex && !cancel.load(Ordering::SeqCst) {
         let locks = locks_skel
@@ -525,13 +575,15 @@ pub fn capture_with_cancel(
     // polled from this thread, so no extra thread (or long-lived process) is
     // needed and cancellation stays within one 100 ms poll interval.
     let outlier_sink = Arc::new(Mutex::new(Vec::new()));
-    let ringbuf = if config.enable_uring {
+    let custom_sink = Arc::new(Mutex::new(Vec::new()));
+    let mut have_ring = false;
+    let mut ring_builder = RingBufferBuilder::new();
+    if config.enable_uring {
         let uring = uring_skel
             .as_ref()
             .context("io_uring skeleton missing while enable_uring is set")?;
         let sink = Arc::clone(&outlier_sink);
-        let mut builder = RingBufferBuilder::new();
-        builder
+        ring_builder
             .add(&uring.maps.uring_outliers, move |data| {
                 if let Some(record) = decode_uring_outlier(data) {
                     if let Ok(mut records) = sink.lock() {
@@ -541,10 +593,27 @@ pub fn capture_with_cancel(
                 0
             })
             .context("registering io_uring outlier ring buffer")?;
+        have_ring = true;
+    }
+    if let Some(custom) = custom_skel.as_ref() {
+        let sink = Arc::clone(&custom_sink);
+        ring_builder
+            .add(&custom.maps.custom_outliers, move |data| {
+                if let Some(record) = custom_collector::decode_custom_outlier(data) {
+                    if let Ok(mut records) = sink.lock() {
+                        records.push(record);
+                    }
+                }
+                0
+            })
+            .context("registering custom probe outlier ring buffer")?;
+        have_ring = true;
+    }
+    let ringbuf = if have_ring {
         Some(
-            builder
+            ring_builder
                 .build()
-                .context("building io_uring outlier ring buffer")?,
+                .context("building outlier ring buffer")?,
         )
     } else {
         None
@@ -567,6 +636,7 @@ pub fn capture_with_cancel(
 
     // Detach before draining so no new samples race the read-out. Dropping the
     // links/perf fds happens here even on the cancelled path.
+    drop(custom_links);
     drop(locks_links);
     drop(uring_links);
     drop(tp_links);
@@ -594,6 +664,19 @@ pub fn capture_with_cancel(
     }
     if let Some(locks) = locks_skel.as_ref() {
         read_locks_window(locks, &mut window).context("draining BPF futex maps")?;
+    }
+    if let Some(custom) = custom_skel.as_ref() {
+        let outliers = custom_sink
+            .lock()
+            .map(|mut guard| std::mem::take(&mut *guard))
+            .unwrap_or_default();
+        let plan = custom_plan
+            .as_ref()
+            .context("custom probe plan missing during drain")?;
+        let capture =
+            read_custom_window(custom, plan, outliers).context("draining BPF custom probe maps")?;
+        window.dropped_events = window.dropped_events.saturating_add(capture.dropped_events);
+        window.custom = Some(capture);
     }
     Ok(window)
 }
@@ -1239,6 +1322,7 @@ mod tests {
             enable_block_io: true,
             enable_futex: true,
             uring_min_latency_us: 2500,
+            custom_probes: Vec::new(),
         };
         let value = config.bpf_config_value();
         assert_eq!(value.len(), 28);

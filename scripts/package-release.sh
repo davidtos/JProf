@@ -63,7 +63,7 @@ for required in "$CLI" "$AGENT" scripts/install-systemd.sh scripts/env.sh \
 done
 
 rm -rf "$STAGE"
-mkdir -p "$STAGE/bin" "$STAGE/lib/jprof" "$STAGE/share/doc/jprof" \
+mkdir -p "$STAGE/bin" "$STAGE/lib/jprof" "$STAGE/share/doc/jprof/docs" \
          "$STAGE/scripts" "$STAGE/packaging"
 
 echo "== staging $NAME =="
@@ -79,12 +79,13 @@ install -m 0644 scripts/env.sh "$STAGE/scripts/env.sh"
 install -m 0644 packaging/jprof-daemon.service "$STAGE/packaging/jprof-daemon.service"
 install -m 0644 packaging/jprof.sysusers.conf "$STAGE/packaging/jprof.sysusers.conf"
 install -m 0644 packaging/jprof.tmpfiles.conf "$STAGE/packaging/jprof.tmpfiles.conf"
-install -m 0644 docs/DEPLOYMENT.md "$STAGE/share/doc/jprof/DEPLOYMENT.md"
-install -m 0644 docs/USAGE.md "$STAGE/share/doc/jprof/USAGE.md"
-install -m 0644 docs/REMOTE.md "$STAGE/share/doc/jprof/REMOTE.md"
+install -m 0644 docs/*.md "$STAGE/share/doc/jprof/docs/"
 install -m 0644 README.md "$STAGE/share/doc/jprof/README.md"
 install -m 0644 REFERENCE.md "$STAGE/share/doc/jprof/REFERENCE.md"
+install -m 0644 SPEC.md "$STAGE/share/doc/jprof/SPEC.md"
 install -m 0644 AGENTS.md "$STAGE/share/doc/jprof/AGENTS.md"
+install -D -m 0644 .dsh/skills/jprof/SKILL.md \
+    "$STAGE/share/doc/jprof/.dsh/skills/jprof/SKILL.md"
 printf '%s\n' "$VERSION" > "$STAGE/VERSION"
 
 cat > "$STAGE/install.sh" <<'EOF'

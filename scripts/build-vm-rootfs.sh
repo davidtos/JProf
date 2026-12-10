@@ -107,6 +107,9 @@ fi
 if [ -x "$ROOT/target/debug/examples/juring_vm_client" ]; then
     cp "$ROOT/target/debug/examples/juring_vm_client" "$ROOTFS/opt/jprof/juring-vm-client"
 fi
+if [ -x "$ROOT/target/debug/examples/custom_probe_vm_client" ]; then
+    cp "$ROOT/target/debug/examples/custom_probe_vm_client" "$ROOTFS/opt/jprof/custom-probe-vm-client"
+fi
 if [ -x "$ROOT/target/debug/examples/jmh_probe" ]; then
     cp "$ROOT/target/debug/examples/jmh_probe" "$ROOTFS/opt/jprof/jmh-probe"
 else
@@ -127,12 +130,21 @@ fi
 javac -d "$ROOTFS/work" "$ROOT/bench-java/IpcBench.java"
 javac -d "$ROOTFS/work" "$ROOT/bench-java/FalseSharingBench.java"
 javac -d "$ROOTFS/work" "$ROOT/bench-java/LockBench.java"
+javac -d "$ROOTFS/work" "$ROOT/bench-java/GcBench.java"
 
 # Native false-sharing harness for the c2c gate (no JVM startup cost, and it
 # pins the two workers to distinct CPUs).
 "$JPROF_CLANG" -O2 -fno-omit-frame-pointer -pthread \
     -o "$ROOTFS/opt/jprof/false-sharing-bench" \
     "$ROOT/bench-java/false_sharing_bench.c"
+
+# Native two-thread ring used by the declarative custom-probe gate.
+"$JPROF_CLANG" -O2 -g -fno-omit-frame-pointer -no-pie -pthread \
+    -o "$ROOTFS/opt/jprof/custom-ring-bench" \
+    "$ROOT/bench-c/custom_ring_bench.c"
+cp "$ROOT/bench-c/custom-probes.json" "$ROOTFS/work/custom-probes.json"
+cp "$ROOT/scripts/custom-probe-guest.sh" "$ROOTFS/work/custom-gate.sh"
+chmod +x "$ROOTFS/work/custom-gate.sh"
 
 echo "== build IoBench (Java FFM + C io_uring harness) =="
 javac -d "$ROOTFS/work" "$ROOT/bench-java/IoBench.java"
@@ -339,6 +351,7 @@ for arg in $(cat /proc/cmdline); do
         jprof.gate=jmh) GATE=/work/jmh-demo-gate.sh ;;
         jprof.gate=blind) GATE=/work/blind-guest.sh ;;
         jprof.gate=juring) GATE=/work/juring-gate.sh ;;
+        jprof.gate=custom) GATE=/work/custom-gate.sh ;;
     esac
 done
 echo "GUEST-INIT: starting $GATE"

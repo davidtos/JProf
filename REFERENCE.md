@@ -30,7 +30,7 @@ is the cross-agent entry point.
 | 3+ | Multi-PID / process-group targeting + producer→consumer handoff latency | **Complete; gate passed in a root QEMU VM** |
 | 3++ | Cache-line contention / false-sharing detection (`perf c2c`) | **Complete; TCG gate verifies graceful unavailable; bare-metal HITM path validated on this host** |
 | 4 | Hardware PMU counters, futex contention, JFR sidecar, PMU-driven auto-c2c | **Complete; QEMU/KVM gates passed; real bare-metal run records IPC/branch counters, futex and JFR (LLC NULL on AMD)** |
-| Ops | `jprof doctor`, bare-metal smoke harness, systemd deployment | **Complete; real host run `BAREMETAL: PASS` (17 MCP tools, 0 dropped) after `setcap`; systemd packaging included** |
+| Ops | `jprof doctor`, bare-metal smoke harness, systemd deployment | **Complete; real host run `BAREMETAL: PASS` (22 MCP tools, 0 dropped) after `setcap`; systemd packaging included** |
 
 ## Development container constraints (observed)
 
@@ -484,6 +484,43 @@ attaches hotspots with `trigger:"auto"`; if `perf c2c` itself is unavailable it
 still reports that exact reason instead of fabricating HITM rows.  A session
 without a `pmu_windows` row (for example an `env`-only or `c2c`-only session)
 never triggers.
+
+## Declarative custom probes (post-Phase 4 extension)
+
+The built-in probe set is extended by `crates/jprof-common/src/custom_probe.rs`,
+`crates/jprof-bpf/src/bpf/custom.bpf.c`, and
+`crates/jprof-bpf/src/custom_collector.rs`.  An AI/client supplies a JSON
+`CustomProbeSpec`; jprof owns the BPF.
+
+- **Kinds:** `uprobe`, `uretprobe`, `kprobe`, `kretprobe`, typed `tracepoint`,
+  `raw_tracepoint`, and `usdt`.
+- **Runtime:** fixed generic BPF programs are attached with a per-probe BPF
+  cookie (probe id + 1); the cookie selects a `jprof_custom_probe_cfg` entry.
+  No BPF compiler is needed on the benchmark host.
+- **Arguments:** x86_64 `PT_REGS_PARM1..6` / `PT_REGS_RC`; typed tracepoint
+  field offsets parsed from tracefs `format`; raw tracepoint args read by index
+  through `bpf_probe_read_kernel`; USDT args through libbpf `bpf_usdt_arg`.
+- **Aggregation:** per-probe `(probe_id, tgid, tid, user_stack, kernel_stack)`
+  counts, a log2 argument histogram with exact count/sum, and up to 16
+  start/end latency pairs.  Pair starts live in an 8192-entry hash map; orphan
+  ends, overwrites and map/ring failures have separate counters.
+- **Outliers:** start/end pairs above `threshold_ns` are ring-buffered with both
+  stack ids and symbolized at their own timestamps; userspace keeps at most
+  5000.
+- **Raw tracepoint caveat:** raw-tracepoint links do not reliably carry a BPF
+  cookie, and the verifier checks the max context offset against the
+  tracepoint's argument count.  jprof therefore supports one raw tracepoint
+  per capture and reads its args via the helper; use typed tracepoints for
+  additional events.
+- **Storage/MCP:** `custom_probes`, `custom_probe_stacks`,
+  `custom_probe_arg_histograms`, `custom_probe_latency`, and
+  `custom_probe_outliers` tables; five MCP query tools plus a `custom_probes`
+  array on `configure_probes`.
+- **Live gate:** `scripts/custom-probe-gate.sh` boots a root QEMU guest and
+  verifies a real uprobe latency pair, argument histogram, kprobe, typed
+  tracepoint, raw tracepoint, JDK `hotspot:gc__begin` USDT probe, and MCP
+  configure/capture/query.  Last observed: `CUSTOM-PROBE-GATE: PASS`, with 6
+  probes and thousands of pair completions.
 
 ## Phase 4: hardware PMU, futex contention, JFR
 
@@ -1143,7 +1180,7 @@ What the tool detected:
   0 GC and 5 safepoints (2.96 ms) for baseline.  282 CPU rows / 4,486 samples
   contain `bench.JmhBench.allocation` (including the array-allocation runtime
   frames), and the CPU diff has a positive allocation stack.
-* **MCP protocol** — all four probes pass `initialize`, `tools/list` (17 tools),
+* **MCP protocol** — all four probes pass `initialize`, `tools/list` (22 tools),
   `configure_probes`, `capture_window`, overview, folded stacks and
   `query_sql` checks; `TARGET-ALIVE-DURING-CAPTURE` passes for every workload.
 

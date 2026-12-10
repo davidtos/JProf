@@ -135,7 +135,13 @@ pub fn tool_definitions() -> Value {
                     "enable_uring": {"type": "boolean", "description": "Attach io_uring submit/async-work/complete tracepoints and produce latency histograms plus gated outliers (default false).", "default": false},
                     "enable_block_io": {"type": "boolean", "description": "Attach block_rq_issue/complete tracepoints and stitch block latency into io_uring requests (default false).", "default": false},
                     "enable_futex": {"type": "boolean", "description": "Attach syscalls:sys_enter_futex/sys_exit_futex and aggregate FUTEX_WAIT/WAIT_BITSET blocked time with user+kernel stacks into folded_stacks kind='futex' (default true; Phase 4).", "default": true},
-                    "uring_min_latency_us": {"type": "integer", "minimum": 1, "description": "Emit an individual io_uring outlier only at or above this latency in microseconds (default 1000)."}
+                    "uring_min_latency_us": {"type": "integer", "minimum": 1, "description": "Emit an individual io_uring outlier only at or above this latency in microseconds (default 1000)."},
+                    "custom_probes": {
+                        "type": "array",
+                        "maxItems": 32,
+                        "description": "Declarative custom probes for the next capture. Supported kinds: uprobe, uretprobe, kprobe, kretprobe, tracepoint, raw_tracepoint, usdt. Each item supplies target fields (binary/symbol/category/event/provider/probe), optional typed args, filters, sample_period, arg_histogram and an optional start/end latency pair. See docs/CUSTOM_PROBES.md.",
+                        "items": {"type": "object", "additionalProperties": true}
+                    }
                 },
                 "required": [],
                 "additionalProperties": false
@@ -318,6 +324,73 @@ pub fn tool_definitions() -> Value {
                 "properties": {
                     "session_id": {"type": "string", "description": "Session id."},
                     "limit": {"type": "integer", "minimum": 1, "maximum": 1000, "default": 50, "description": "Maximum handoff pairs to return, highest count first (default 50, max 1000)."}
+                },
+                "required": ["session_id"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "get_custom_probes",
+            "description": "List the declarative probes configured for a session: probe id/name/kind, spec, recorded/seen/filtered counts, stack rows, per-probe dropped events, and latency-pair summaries (count/total/max/avg/p50/p99, orphan ends, overwrites, dropped). Read-only.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session_id": {"type": "string", "description": "Session id."}
+                },
+                "required": ["session_id"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "get_custom_probe_stacks",
+            "description": "Return bounded folded stacks for one custom probe or all custom probes, with tid/tgid/thread name, event count and last timestamp. Highest count first. Read-only.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session_id": {"type": "string", "description": "Session id."},
+                    "probe_id": {"type": "integer", "minimum": 0, "maximum": 31, "description": "Optional probe id; omit for all probes."},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 2000, "default": 200, "description": "Maximum stack rows to return (default 200, max 2000)."}
+                },
+                "required": ["session_id"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "get_custom_probe_histograms",
+            "description": "Return the persisted log2 argument histograms for custom probes. Bucket i covers [2^i, 2^(i+1)); 0 and 1 are bucket 0. Read-only.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session_id": {"type": "string", "description": "Session id."},
+                    "probe_id": {"type": "integer", "minimum": 0, "maximum": 31, "description": "Optional probe id; omit for all probes."}
+                },
+                "required": ["session_id"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "get_custom_probe_latency",
+            "description": "Return custom-probe start/end latency pairs: exact count/total/max, interpolated p50/p99 from the in-kernel log2(ns) histogram, and diagnostics for orphan ends, overwritten starts and dropped events. Read-only.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session_id": {"type": "string", "description": "Session id."},
+                    "pair_id": {"type": "integer", "minimum": 0, "maximum": 15, "description": "Optional pair id; omit for all pairs."}
+                },
+                "required": ["session_id"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "get_custom_probe_outliers",
+            "description": "Page latency-gated custom-probe pair outliers, slowest first, with start/end timestamps, key, tids/tgids and symbolized start/end stacks. Read-only.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session_id": {"type": "string", "description": "Session id."},
+                    "pair_id": {"type": "integer", "minimum": 0, "maximum": 15, "description": "Optional pair id; omit for all pairs."},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 2000, "default": 200, "description": "Maximum outlier rows to return (default 200, max 2000)."},
+                    "offset": {"type": "integer", "minimum": 0, "maximum": 10000000, "default": 0, "description": "Rows to skip for paging (default 0)."}
                 },
                 "required": ["session_id"],
                 "additionalProperties": false
@@ -522,6 +595,11 @@ pub fn tool_method(name: &str) -> Option<&'static str> {
         "get_pmu" => Some("get_pmu"),
         "get_jfr" => Some("get_jfr"),
         "get_handoffs" => Some("get_handoffs"),
+        "get_custom_probes" => Some("get_custom_probes"),
+        "get_custom_probe_stacks" => Some("get_custom_probe_stacks"),
+        "get_custom_probe_histograms" => Some("get_custom_probe_histograms"),
+        "get_custom_probe_latency" => Some("get_custom_probe_latency"),
+        "get_custom_probe_outliers" => Some("get_custom_probe_outliers"),
         "get_psi" => Some("get_psi"),
         "get_methods" => Some("get_methods"),
         "get_outlier_stacks" => Some("get_outlier_stacks"),
@@ -577,6 +655,11 @@ mod tests {
                 "get_pmu",
                 "get_jfr",
                 "get_handoffs",
+                "get_custom_probes",
+                "get_custom_probe_stacks",
+                "get_custom_probe_histograms",
+                "get_custom_probe_latency",
+                "get_custom_probe_outliers",
                 "get_psi",
                 "get_methods",
                 "get_outlier_stacks"
@@ -618,6 +701,14 @@ mod tests {
         assert_eq!(required("get_pmu"), json!(["session_id"]));
         assert_eq!(required("get_jfr"), json!(["session_id"]));
         assert_eq!(required("get_handoffs"), json!(["session_id"]));
+        assert_eq!(required("get_custom_probes"), json!(["session_id"]));
+        assert_eq!(required("get_custom_probe_stacks"), json!(["session_id"]));
+        assert_eq!(
+            required("get_custom_probe_histograms"),
+            json!(["session_id"])
+        );
+        assert_eq!(required("get_custom_probe_latency"), json!(["session_id"]));
+        assert_eq!(required("get_custom_probe_outliers"), json!(["session_id"]));
         assert_eq!(required("get_psi"), json!(["session_id"]));
         assert_eq!(required("get_methods"), json!(["session_id"]));
         assert_eq!(required("get_outlier_stacks"), json!(["session_id"]));
@@ -887,6 +978,65 @@ mod tests {
         assert!(validate_arguments("diff_sessions", &diff_args).is_ok());
         diff_args.insert("bogus".into(), json!(1));
         assert!(validate_arguments("diff_sessions", &diff_args).is_err());
+    }
+
+    #[test]
+    fn custom_probe_tool_schemas_are_bounded_and_documented() {
+        let tools = tool_definitions();
+        let tool = |name: &str| {
+            tools
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|tool| tool["name"] == name)
+                .unwrap()
+        };
+        let configure = tool("configure_probes");
+        assert_eq!(
+            configure["inputSchema"]["properties"]["custom_probes"]["maxItems"],
+            32
+        );
+        let stacks = tool("get_custom_probe_stacks");
+        assert_eq!(stacks["inputSchema"]["properties"]["limit"]["default"], 200);
+        assert_eq!(
+            stacks["inputSchema"]["properties"]["limit"]["maximum"],
+            2000
+        );
+        assert_eq!(
+            stacks["inputSchema"]["properties"]["probe_id"]["maximum"],
+            31
+        );
+        let outliers = tool("get_custom_probe_outliers");
+        assert_eq!(
+            outliers["inputSchema"]["properties"]["limit"]["default"],
+            200
+        );
+        assert_eq!(
+            outliers["inputSchema"]["properties"]["limit"]["maximum"],
+            2000
+        );
+        assert_eq!(
+            outliers["inputSchema"]["properties"]["offset"]["maximum"],
+            10_000_000
+        );
+        let latency = tool("get_custom_probe_latency");
+        assert_eq!(
+            latency["inputSchema"]["properties"]["pair_id"]["maximum"],
+            15
+        );
+
+        let mut args = Map::new();
+        args.insert("session_id".into(), json!("s"));
+        args.insert("probe_id".into(), json!(1));
+        args.insert("limit".into(), json!(50));
+        assert!(validate_arguments("get_custom_probe_stacks", &args).is_ok());
+        args.insert("bogus".into(), json!(1));
+        assert!(validate_arguments("get_custom_probe_stacks", &args).is_err());
+
+        let mut configure_args = Map::new();
+        configure_args.insert("pid".into(), json!(1));
+        configure_args.insert("custom_probes".into(), json!([]));
+        assert!(validate_arguments("configure_probes", &configure_args).is_ok());
     }
 
     #[test]

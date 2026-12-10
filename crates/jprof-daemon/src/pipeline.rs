@@ -13,6 +13,10 @@ use std::collections::{BTreeMap, HashMap};
 use anyhow::{Context, Result};
 
 use jprof_bpf::collector::CaptureWindow;
+use jprof_common::custom_probe::{
+    CustomProbeHistogramRow, CustomProbeLatencyRow, CustomProbeOutlierRow, CustomProbeRow,
+    CustomProbeRows, CustomProbeStackRow,
+};
 use jprof_common::{FoldedStackRow, HandoffLatencyRow, MethodRow, HANDOFF_BUCKETS};
 use jprof_symbolizer::{JitLog, Symbolizer};
 
@@ -338,6 +342,176 @@ pub fn uring_summary_json(window: &CaptureWindow) -> serde_json::Value {
         "histogram_rows": window.uring_histograms.len(),
         "outlier_rows": window.uring_outliers.len(),
     })
+}
+
+/// Convert a declarative-probe capture into persisted SQLite rows.
+///
+/// Stack symbolization is per `tgid` and uses the event timestamp, exactly like
+/// the CPU/off-CPU path.  A target that disappeared before drain produces
+/// explicit `[unresolved]` text rather than a guessed stack.
+pub fn build_custom_probe_rows(
+    window: &CaptureWindow,
+    symbolizers: &HashMap<u32, Symbolizer>,
+) -> CustomProbeRows {
+    let Some(capture) = window.custom.as_ref() else {
+        return CustomProbeRows::default();
+    };
+    let mut rows = CustomProbeRows::default();
+    let mut pair_names: HashMap<u32, String> = HashMap::new();
+    for pair in &capture.plan.pairs {
+        pair_names.insert(pair.pair_id, pair.name.clone());
+    }
+
+    for planned in &capture.plan.probes {
+        let Some(raw) = capture
+            .probes
+            .iter()
+            .find(|probe| probe.probe_id == planned.probe_id)
+        else {
+            continue;
+        };
+        let spec_json = serde_json::to_string(&planned.spec).unwrap_or_else(|_| "{}".into());
+        let mut stack_rows = Vec::with_capacity(raw.stacks.len());
+        for stack in &raw.stacks {
+            let text = custom_stack_text(
+                symbolizers,
+                stack.tgid,
+                &stack.user_pcs,
+                &stack.kernel_pcs,
+                stack.last_ts_ns,
+            );
+            stack_rows.push(CustomProbeStackRow {
+                probe_id: i64::from(planned.probe_id),
+                tid: i64::from(stack.tid),
+                tgid: i64::from(stack.tgid),
+                thread_name: thread_name(stack.tid),
+                stack_text: text,
+                count: i64::try_from(stack.count).unwrap_or(i64::MAX),
+                last_ts_ns: i64::try_from(stack.last_ts_ns).unwrap_or(i64::MAX),
+            });
+        }
+        stack_rows.sort_by(|a, b| {
+            b.count
+                .cmp(&a.count)
+                .then_with(|| b.last_ts_ns.cmp(&a.last_ts_ns))
+        });
+        let stack_row_count = stack_rows.len();
+        rows.stacks.extend(stack_rows);
+
+        for hist in &raw.histograms {
+            let arg_name = planned
+                .spec
+                .args
+                .get(hist.arg_slot as usize)
+                .map(|arg| arg.name.clone())
+                .unwrap_or_else(|| format!("arg-{}", hist.arg_slot));
+            rows.histograms.push(CustomProbeHistogramRow {
+                probe_id: i64::from(planned.probe_id),
+                arg_name,
+                arg_index: i64::from(hist.arg_slot),
+                bucket: i64::from(hist.bucket),
+                count: i64::try_from(hist.count).unwrap_or(i64::MAX),
+            });
+        }
+        rows.probes.push(CustomProbeRow {
+            probe_id: i64::from(planned.probe_id),
+            name: planned.spec.name.clone(),
+            kind: planned.spec.kind.as_str().to_string(),
+            spec_json,
+            count: i64::try_from(raw.recorded).unwrap_or(i64::MAX),
+            seen: i64::try_from(raw.seen).unwrap_or(i64::MAX),
+            filtered: i64::try_from(raw.filtered).unwrap_or(i64::MAX),
+            hist_count: i64::try_from(raw.hist_count).unwrap_or(i64::MAX),
+            hist_sum: i64::try_from(raw.hist_sum).unwrap_or(i64::MAX),
+            stack_rows: i64::try_from(stack_row_count).unwrap_or(i64::MAX),
+            dropped_events: i64::try_from(raw.dropped).unwrap_or(i64::MAX),
+        });
+    }
+    rows.histograms.sort_by(|a, b| {
+        a.probe_id
+            .cmp(&b.probe_id)
+            .then_with(|| a.arg_index.cmp(&b.arg_index))
+            .then_with(|| a.bucket.cmp(&b.bucket))
+    });
+
+    for pair in &capture.pairs {
+        let name = pair_names
+            .get(&pair.pair_id)
+            .cloned()
+            .unwrap_or_else(|| format!("pair-{}", pair.pair_id));
+        rows.latency.push(CustomProbeLatencyRow {
+            pair_id: i64::from(pair.pair_id),
+            pair_name: name,
+            count: i64::try_from(pair.matched).unwrap_or(i64::MAX),
+            total_ns: i64::try_from(pair.total_ns).unwrap_or(i64::MAX),
+            max_ns: i64::try_from(pair.max_ns).unwrap_or(i64::MAX),
+            histogram: pair
+                .histogram
+                .iter()
+                .map(|count| i64::try_from(*count).unwrap_or(i64::MAX))
+                .collect(),
+            orphan_ends: i64::try_from(pair.orphan_ends).unwrap_or(i64::MAX),
+            overwrites: i64::try_from(pair.overwrites).unwrap_or(i64::MAX),
+            dropped_events: i64::try_from(pair.dropped).unwrap_or(i64::MAX),
+        });
+    }
+
+    for outlier in &capture.outliers {
+        rows.outliers.push(CustomProbeOutlierRow {
+            pair_id: i64::from(outlier.pair_id),
+            start_ts_ns: i64::try_from(outlier.start_ts_ns).unwrap_or(i64::MAX),
+            end_ts_ns: i64::try_from(outlier.end_ts_ns).unwrap_or(i64::MAX),
+            latency_ns: i64::try_from(outlier.latency_ns).unwrap_or(i64::MAX),
+            key: outlier.key as i64,
+            start_tid: i64::from(outlier.start_tid),
+            start_tgid: i64::from(outlier.start_tgid),
+            end_tid: i64::from(outlier.end_tid),
+            end_tgid: i64::from(outlier.end_tgid),
+            start_stack_text: custom_stack_text_opt(
+                symbolizers,
+                outlier.start_tgid,
+                &outlier.start_user_pcs,
+                &outlier.start_kernel_pcs,
+                outlier.start_ts_ns,
+            ),
+            end_stack_text: custom_stack_text_opt(
+                symbolizers,
+                outlier.end_tgid,
+                &outlier.end_user_pcs,
+                &outlier.end_kernel_pcs,
+                outlier.end_ts_ns,
+            ),
+        });
+    }
+    rows.outliers.sort_by(|a, b| {
+        b.latency_ns
+            .cmp(&a.latency_ns)
+            .then_with(|| a.start_ts_ns.cmp(&b.start_ts_ns))
+    });
+    rows.outliers.truncate(jprof_common::MAX_CUSTOM_OUTLIERS);
+    rows
+}
+
+fn custom_stack_text(
+    symbolizers: &HashMap<u32, Symbolizer>,
+    tgid: u32,
+    user_pcs: &[u64],
+    kernel_pcs: &[u64],
+    ts_ns: u64,
+) -> String {
+    custom_stack_text_opt(symbolizers, tgid, user_pcs, kernel_pcs, ts_ns)
+        .unwrap_or_else(|| "[unresolved]".to_string())
+}
+
+fn custom_stack_text_opt(
+    symbolizers: &HashMap<u32, Symbolizer>,
+    tgid: u32,
+    user_pcs: &[u64],
+    kernel_pcs: &[u64],
+    ts_ns: u64,
+) -> Option<String> {
+    let symbolizer = symbolizers.get(&tgid)?;
+    Some(folded_text(symbolizer, user_pcs, kernel_pcs, ts_ns))
 }
 
 #[cfg(test)]

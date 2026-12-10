@@ -21,8 +21,11 @@ code → rebuild → compare sessions**.
   other process; packet- and queue-level latency for those datapaths is not
   implemented yet. See [Workload coverage](#workload-coverage).
 - Sessions are ordinary SQLite, so they can be copied, diffed and queried later.
-- The MCP server has 17 typed tools; it is a profiling API, **not** a code
+- The MCP server has 22 typed tools; it is a profiling API, **not** a code
   editor. An AI agent edits code with its own shell/editor tools.
+- The custom-probe layer lets an AI supply declarative uprobe/kprobe/
+  tracepoint/USDT specs (with args, filters, histograms and latency pairs)
+  without writing or compiling BPF.
 
 The full development log, measurement evidence and design notes are in
 [REFERENCE.md](REFERENCE.md). The normative data contracts are in
@@ -44,6 +47,7 @@ The full development log, measurement evidence and design notes are in
 | PMU / IPC | real `perf_event_open` cycles, instructions, branch misses, LLC where supported |
 | JFR | bounded `jcmd` sidecar: GC, safepoints, execution samples, JEP 520 timing |
 | Cache-line contention | bounded `perf c2c` capture (PEBS/IBS/SPE where available) |
+| Custom probes | declarative uprobe/uretprobe, kprobe/kretprobe, tracepoint/raw tracepoint and USDT, with args, filters, stacks, arg histograms and latency pairs |
 | Multi-process handoff | producer wakeup → consumer switch latency |
 | Cache-line false sharing | per-cacheline HITM rows with pid/tid/symbol |
 
@@ -386,7 +390,46 @@ skill at [.dsh/skills/jprof/SKILL.md](.dsh/skills/jprof/SKILL.md).
 
 ---
 
-## MCP tools (17)
+## Custom probes
+
+The built-in probe set is not a closed list. `configure_probes` accepts a
+`custom_probes` array; each item names a target (`binary`/`symbol`,
+`category`/`event`, or USDT `provider`/`probe`), typed arguments, optional
+filters, an optional log2 argument histogram, and an optional start/end latency
+pair. The daemon attaches fixed generic eBPF programs; the client never supplies
+BPF code.
+
+```json
+[
+  {
+    "name": "ring_enqueue",
+    "kind": "uprobe",
+    "binary": "/opt/app/producer",
+    "symbol": "ring_enqueue",
+    "args": [{"name": "seq", "index": 1, "kind": "u64"}],
+    "arg_histogram": "seq",
+    "pair": {"name": "ring", "role": "start", "key": "seq", "threshold_ns": 50000}
+  },
+  {
+    "name": "ring_dequeue",
+    "kind": "uprobe",
+    "binary": "/opt/app/consumer",
+    "symbol": "ring_dequeue",
+    "args": [{"name": "seq", "index": 1, "kind": "u64"}],
+    "pair": {"name": "ring", "role": "end", "key": "seq", "threshold_ns": 50000}
+  }
+]
+```
+
+Then use `get_custom_probes`, `get_custom_probe_stacks`,
+`get_custom_probe_histograms`, `get_custom_probe_latency` and
+`get_custom_probe_outliers`. `jprof record --probe-spec file.json` is the CLI
+equivalent. See [docs/CUSTOM_PROBES.md](docs/CUSTOM_PROBES.md) for the full
+schema, semantics and limits.
+
+---
+
+## MCP tools (22)
 
 Capture:
 
@@ -406,6 +449,11 @@ Inspect:
 - `get_pmu(session_id)`
 - `get_jfr(session_id)`
 - `get_handoffs(session_id)`
+- `get_custom_probes(session_id)`
+- `get_custom_probe_stacks(session_id, probe_id?, limit?)`
+- `get_custom_probe_histograms(session_id, probe_id?)`
+- `get_custom_probe_latency(session_id, pair_id?)`
+- `get_custom_probe_outliers(session_id, pair_id?, limit?, offset?)`
 - `get_psi(session_id)`
 - `get_methods(session_id, limit?)`
 - `get_uring_outliers(session_id, limit?, offset?)`
@@ -490,6 +538,11 @@ worker tids with 359/325 local+remote HITM.
   `--service-user "$USER"`.
 - **Portability:** the portable bundle requires glibc 2.34+. For older hosts,
   rebuild on that host or in an older-glibc container.
+- **Custom probes:** only one `raw_tracepoint` is supported per capture because
+  raw links do not carry a reliable BPF cookie and the verifier bounds context
+  offsets by the tracepoint's argument count. Typed tracepoint fields must be
+  scalar (1/2/4/8 bytes). Uprobes require a real symbol; inlined functions
+  cannot be attached. See [docs/CUSTOM_PROBES.md](docs/CUSTOM_PROBES.md).
 
 ---
 
@@ -507,22 +560,25 @@ worker tids with 359/325 local+remote HITM.
 | `perf c2c unavailable` | CPU/VM lacks PEBS/IBS/SPE; read the reason |
 | `GLIBC_2.34 not found` | bundle too new for host; rebuild on host or use an older-glibc build |
 | zero samples | wrong PID, target exited, or the daemon cannot read `/proc/<pid>` |
+| custom probe count 0 | wrong symbol (inlined?), target filter, or field name; inspect `get_custom_probes` |
+| custom pair orphan ends | key mismatch, producer/consumer order, or in-flight map pressure |
 
 ---
 
 ## Repository layout
 
 ```text
-crates/jprof-common/      data model, SQLite, PMU/JFR/PSI/uring/handoff/c2c
+crates/jprof-common/      data model, SQLite, PMU/JFR/PSI/uring/handoff/c2c/custom probes
 crates/jprof-bpf/         eBPF C + libbpf-rs collector
 crates/jprof-symbolizer/  JVMTI log parser, inlines, blazesym native/kernel
 crates/jprof-daemon/      privileged JSON-RPC daemon and queries
-crates/jprof-mcp/         MCP stdio server (17 tools)
+crates/jprof-mcp/         MCP stdio server (22 tools)
 crates/jprof-cli/         `jprof` CLI, doctor, record, c2c, diff
 agent-jvmti/              C++ JVMTI agent
 scripts/                  build, gate, bundle, install, preflight
 packaging/                systemd unit, sysusers, tmpfiles
 bench-java/               InlineBench, JUring, JMH, false-sharing, blind test
+bench-c/                  native ring + USDT custom-probe gate workloads
 docs/                     USAGE, DEPLOYMENT, REMOTE, WORKLOADS, reference material
 SPEC.md                   normative data contracts
 REFERENCE.md              full development log and measurement evidence
@@ -537,6 +593,8 @@ REFERENCE.md              full development log and measurement evidence
   upgrade/uninstall, bare-metal checklist.
 - [docs/REMOTE.md](docs/REMOTE.md) — portable bundle, remote MCP over SSH,
   offline DB analysis, JUring on another machine.
+- [docs/CUSTOM_PROBES.md](docs/CUSTOM_PROBES.md) — declarative probe schema,
+  uprobe/kprobe/tracepoint/USDT recipes, latency pairs, histograms and limits.
 - [docs/WORKLOADS.md](docs/WORKLOADS.md) — DPDK/AF_XDP/IPC coverage, exact
   handoff semantics, and what first-class datapath probes would require.
 - [REFERENCE.md](REFERENCE.md) — full design, gates and observed evidence.
@@ -548,10 +606,16 @@ REFERENCE.md              full development log and measurement evidence
 
 Phases 0–4 are implemented and tested. The live gates pass in root QEMU/KVM;
 a real Fedora/AMD host run after `setcap` produced `BAREMETAL: PASS` with real
-IPC, c2c HITM, JFR, futex, 17 MCP tools and `dropped_events=0`. The workspace
-test suite currently passes 173 tests.
+IPC, c2c HITM, JFR, futex, 22 MCP tools and `dropped_events=0`. The workspace
+test suite currently passes 187 tests.
 
 The SPEC's implemented scope ends at Phase 4. DPDK/AF_XDP packet-level probes
 and application-level IPC markers are not part of this release; see
 [Workload coverage](#workload-coverage) and
 [docs/WORKLOADS.md](docs/WORKLOADS.md).
+
+A post-Phase-4 declarative custom-probe layer is included: uprobe/uretprobe,
+kprobe/kretprobe, tracepoint/raw tracepoint and USDT probes with typed args,
+filters, stacks, argument histograms and start/end latency pairs.  The live
+root-VM gate (`scripts/custom-probe-gate.sh`) verifies all six kinds, a ring
+latency pair, histograms/outliers, and MCP configure/capture/query.

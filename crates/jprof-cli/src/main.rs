@@ -13,17 +13,20 @@ use clap::{Args, Parser, Subcommand};
 use jprof_bpf::collector::{capture, ProbeConfig, MAX_CAPTURE_SECS};
 use jprof_common::{
     c2c_config_value, capture_c2c, create_session_at, detect_c2c_availability, diff_sessions,
-    expand_process_group, finish_session, insert_folded_stacks, insert_handoff_latency,
-    insert_methods, insert_uring_histograms, insert_uring_outliers, load_c2c_hotspots,
-    load_env_snapshot, load_folded_stacks, load_handoff_latency, load_pmu_window, load_session,
-    mono_now_ns, normalize_target_pids, open_db, persist_pmu_window, replace_c2c_hotspots,
-    require_alive, session_target_pids, update_session_c2c_config, wall_iso8601_now, EnvSnapshot,
-    JfrCapture, JfrSession, PmuSession, SessionRecord, DEFAULT_C2C_CAPTURE_SECS,
-    MAX_C2C_CAPTURE_SECS, MAX_JFR_METHODS,
+    expand_process_group, finish_session, insert_custom_probe_rows, insert_folded_stacks,
+    insert_handoff_latency, insert_methods, insert_uring_histograms, insert_uring_outliers,
+    load_c2c_hotspots, load_custom_probe_histograms, load_custom_probe_latency,
+    load_custom_probe_outliers, load_custom_probes, load_env_snapshot, load_folded_stacks,
+    load_handoff_latency, load_pmu_window, load_session, mono_now_ns, normalize_target_pids,
+    open_db, persist_pmu_window, replace_c2c_hotspots, require_alive, session_target_pids,
+    update_session_c2c_config, wall_iso8601_now, CustomProbeSpec, EnvSnapshot, JfrCapture,
+    JfrSession, PmuSession, SessionRecord, DEFAULT_C2C_CAPTURE_SECS, MAX_C2C_CAPTURE_SECS,
+    MAX_CUSTOM_PROBES, MAX_JFR_METHODS,
 };
 use jprof_daemon::pipeline::{
-    build_folded_rows, build_handoff_rows, build_uring_histogram_rows, build_uring_outlier_rows,
-    futex_summary_json, load_symbolizers, methods_from_symbolizers, uring_summary_json,
+    build_custom_probe_rows, build_folded_rows, build_handoff_rows, build_uring_histogram_rows,
+    build_uring_outlier_rows, futex_summary_json, load_symbolizers, methods_from_symbolizers,
+    uring_summary_json,
 };
 use serde_json::{json, Value};
 
@@ -173,6 +176,11 @@ struct RecordArgs {
     /// Emit an individual io_uring outlier only at/above this latency (us).
     #[arg(long, default_value_t = 1000)]
     uring_min_latency_us: u32,
+
+    /// Declarative custom-probe JSON file (array, or an object with a
+    /// `probes` array). Repeatable; all files are concatenated.
+    #[arg(long = "probe-spec", action = clap::ArgAction::Append, value_name = "PATH")]
+    probe_spec: Vec<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -387,6 +395,7 @@ fn run_record(args: RecordArgs) -> Result<()> {
         }
     }
 
+    let custom_probes = load_custom_probe_specs(&args.probe_spec)?;
     let config = ProbeConfig {
         target_pids: target_pids.clone(),
         sample_hz: args.sample_hz,
@@ -396,10 +405,11 @@ fn run_record(args: RecordArgs) -> Result<()> {
         enable_block_io: args.block_io,
         enable_futex: !args.no_futex,
         uring_min_latency_us: args.uring_min_latency_us,
+        custom_probes,
     };
     config.validate()?;
 
-    let env = EnvSnapshot::collect(primary_pid)
+    let env = EnvSnapshot::collect_allow_non_jvm(primary_pid)
         .with_context(|| format!("collecting environment for pid {primary_pid}"))?;
 
     let start_wall_iso = wall_iso8601_now();
@@ -443,6 +453,7 @@ fn run_record(args: RecordArgs) -> Result<()> {
     let uring_histograms = build_uring_histogram_rows(&window);
     let uring_outliers = build_uring_outlier_rows(&window, &symbolizers);
     let handoffs = build_handoff_rows(&window);
+    let custom = build_custom_probe_rows(&window, &symbolizers);
     let uring_summary = uring_summary_json(&window);
     let futex_summary = futex_summary_json(&window);
 
@@ -467,6 +478,29 @@ fn run_record(args: RecordArgs) -> Result<()> {
         "futex": futex_summary,
         "pmu": pmu_capture.to_json(),
         "jfr": jfr_capture.to_json(),
+        "custom_probes": {
+            "count": custom.probes.len(),
+            "probes": custom.probes.iter().map(|probe| json!({
+                "probe_id": probe.probe_id,
+                "name": probe.name,
+                "kind": probe.kind,
+                "count": probe.count,
+                "seen": probe.seen,
+                "filtered": probe.filtered,
+                "stack_rows": probe.stack_rows,
+                "dropped_events": probe.dropped_events,
+            })).collect::<Vec<_>>(),
+            "pairs": custom.latency.iter().map(|pair| json!({
+                "pair_id": pair.pair_id,
+                "pair_name": pair.pair_name,
+                "count": pair.count,
+                "total_ns": pair.total_ns,
+                "max_ns": pair.max_ns,
+                "orphan_ends": pair.orphan_ends,
+                "dropped_events": pair.dropped_events,
+            })).collect::<Vec<_>>(),
+            "outlier_rows": custom.outliers.len(),
+        },
     });
     let session = create_session_at(
         &mut conn,
@@ -482,6 +516,7 @@ fn run_record(args: RecordArgs) -> Result<()> {
     insert_handoff_latency(&mut conn, &session.id, &handoffs)?;
     insert_uring_histograms(&mut conn, &session.id, &uring_histograms)?;
     insert_uring_outliers(&mut conn, &session.id, &uring_outliers)?;
+    insert_custom_probe_rows(&mut conn, &session.id, &custom)?;
     persist_pmu_window(&mut conn, &session.id, &pmu_capture)?;
     finish_session(
         &conn,
@@ -566,6 +601,47 @@ fn run_record(args: RecordArgs) -> Result<()> {
         "handoff_probe: candidates={} matches={} dropped={}",
         window.handoff_candidates, window.handoff_matches, window.handoff_dropped_events
     );
+    println!(
+        "custom_probes: probes={} events={} pairs={} outliers={} dropped={}",
+        custom.probes.len(),
+        custom.probes.iter().map(|probe| probe.count).sum::<i64>(),
+        custom.latency.len(),
+        custom.outliers.len(),
+        window
+            .custom
+            .as_ref()
+            .map(|capture| capture.dropped_events)
+            .unwrap_or(0)
+    );
+    for probe in custom.probes.iter().take(10) {
+        println!(
+            "  probe[{}] {} kind={} recorded={} seen={} filtered={} stacks={} dropped={}",
+            probe.probe_id,
+            probe.name,
+            probe.kind,
+            probe.count,
+            probe.seen,
+            probe.filtered,
+            probe.stack_rows,
+            probe.dropped_events
+        );
+    }
+    for pair in custom.latency.iter().take(10) {
+        println!(
+            "  pair[{}] {} count={} avg={:.3} us max={:.3} us p50={:?} ns p99={:?} ns",
+            pair.pair_id,
+            pair.pair_name,
+            pair.count,
+            if pair.count > 0 {
+                pair.total_ns as f64 / pair.count as f64 / 1_000.0
+            } else {
+                0.0
+            },
+            pair.max_ns as f64 / 1_000.0,
+            jprof_common::handoff_percentile_ns(&pair.histogram, 50.0),
+            jprof_common::handoff_percentile_ns(&pair.histogram, 99.0),
+        );
+    }
     println!("dropped_events: {}", window.dropped_events);
     println!(
         "stack_failures: user={} kernel={}",
@@ -589,6 +665,47 @@ fn run_record(args: RecordArgs) -> Result<()> {
         session.id
     );
     Ok(())
+}
+
+/// Load one or more declarative probe-spec files.  A file may be a JSON array
+/// of probes or an object with a `probes` array.
+fn load_custom_probe_specs(paths: &[PathBuf]) -> Result<Vec<CustomProbeSpec>> {
+    let mut probes = Vec::new();
+    for path in paths {
+        let text = std::fs::read_to_string(path)
+            .with_context(|| format!("reading probe spec {}", path.display()))?;
+        let value: Value = serde_json::from_str(&text)
+            .with_context(|| format!("parsing probe spec {}", path.display()))?;
+        let array = match value {
+            Value::Array(array) => array,
+            Value::Object(mut object) => object
+                .remove("probes")
+                .and_then(|value| value.as_array().cloned())
+                .with_context(|| {
+                    format!(
+                        "probe spec {} must be a JSON array or an object with a `probes` array",
+                        path.display()
+                    )
+                })?,
+            _ => bail!(
+                "probe spec {} must be a JSON array or an object with a `probes` array",
+                path.display()
+            ),
+        };
+        for spec in array {
+            probes.push(
+                serde_json::from_value::<CustomProbeSpec>(spec)
+                    .with_context(|| format!("parsing a probe in {}", path.display()))?,
+            );
+        }
+    }
+    if probes.len() > MAX_CUSTOM_PROBES {
+        bail!(
+            "{} custom probes were provided; at most {MAX_CUSTOM_PROBES} are allowed",
+            probes.len()
+        );
+    }
+    Ok(probes)
 }
 
 /// Merge repeated `--pid`, comma-separated `--pids`, and `--pgid` into one
@@ -915,6 +1032,60 @@ fn run_summarize(args: SummarizeArgs) -> Result<()> {
             row.max_ns as f64 / 1_000.0,
             jprof_common::handoff_percentile_ns(&row.histogram, 50.0),
             jprof_common::handoff_percentile_ns(&row.histogram, 99.0),
+        );
+    }
+
+    let custom_probes = load_custom_probes(&conn, &args.session)?;
+    let custom_latency = load_custom_probe_latency(&conn, &args.session, None)?;
+    let custom_hist = load_custom_probe_histograms(&conn, &args.session, None)?;
+    let custom_outliers = load_custom_probe_outliers(&conn, &args.session, None, 5, 0)?;
+    println!(
+        "\n[custom_probes] probes={} events={} pairs={} hist_rows={} outliers={}",
+        custom_probes.len(),
+        custom_probes.iter().map(|probe| probe.count).sum::<i64>(),
+        custom_latency.len(),
+        custom_hist.len(),
+        custom_outliers.len()
+    );
+    for probe in custom_probes.iter().take(20) {
+        println!(
+            "probe[{}] {} kind={} recorded={} seen={} filtered={} hist_count={} stacks={} dropped={}",
+            probe.probe_id,
+            probe.name,
+            probe.kind,
+            probe.count,
+            probe.seen,
+            probe.filtered,
+            probe.hist_count,
+            probe.stack_rows,
+            probe.dropped_events
+        );
+    }
+    for pair in custom_latency.iter().take(20) {
+        println!(
+            "pair[{}] {} count={} total={:.3} ms max={:.3} us p50={:?} ns p99={:?} ns orphan_ends={} overwrites={} dropped={}",
+            pair.pair_id,
+            pair.pair_name,
+            pair.count,
+            pair.total_ns as f64 / 1_000_000.0,
+            pair.max_ns as f64 / 1_000.0,
+            jprof_common::handoff_percentile_ns(&pair.histogram, 50.0),
+            jprof_common::handoff_percentile_ns(&pair.histogram, 99.0),
+            pair.orphan_ends,
+            pair.overwrites,
+            pair.dropped_events
+        );
+    }
+    for outlier in custom_outliers.iter().take(5) {
+        println!(
+            "outlier pair[{}] latency={:.3} us key={} start_tid={} end_tid={} start_stack={} end_stack={}",
+            outlier.pair_id,
+            outlier.latency_ns as f64 / 1_000.0,
+            outlier.key,
+            outlier.start_tid,
+            outlier.end_tid,
+            outlier.start_stack_text.as_deref().unwrap_or("<none>"),
+            outlier.end_stack_text.as_deref().unwrap_or("<none>")
         );
     }
 

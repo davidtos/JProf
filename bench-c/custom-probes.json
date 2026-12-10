@@ -1,0 +1,88 @@
+[
+  {
+    "name": "sched_raw",
+    "kind": "raw_tracepoint",
+    "event": "sys_enter"
+  },
+  {
+    "name": "ring_enqueue",
+    "kind": "uprobe",
+    "binary": "/opt/jprof/custom-ring-bench",
+    "symbol": "ring_enqueue",
+    "args": [
+      {
+        "name": "ring",
+        "index": 0,
+        "kind": "ptr"
+      },
+      {
+        "name": "seq",
+        "index": 1,
+        "kind": "u64"
+      }
+    ],
+    "arg_histogram": "seq",
+    "pair": {
+      "name": "ring",
+      "role": "start",
+      "key": "seq",
+      "threshold_ns": 50000
+    }
+  },
+  {
+    "name": "ring_dequeue",
+    "kind": "uprobe",
+    "binary": "/opt/jprof/custom-ring-bench",
+    "symbol": "ring_dequeue",
+    "args": [
+      {
+        "name": "ring",
+        "index": 0,
+        "kind": "ptr"
+      },
+      {
+        "name": "seq",
+        "index": 1,
+        "kind": "u64"
+      }
+    ],
+    "pair": {
+      "name": "ring",
+      "role": "end",
+      "key": "seq",
+      "threshold_ns": 50000
+    }
+  },
+  {
+    "name": "getpid_kprobe",
+    "kind": "kprobe",
+    "symbol": "__x64_sys_getpid"
+  },
+  {
+    "name": "getpid_tracepoint",
+    "kind": "tracepoint",
+    "category": "syscalls",
+    "event": "sys_enter_getpid",
+    "args": [
+      {
+        "name": "common_pid",
+        "field": "common_pid",
+        "kind": "i32"
+      }
+    ]
+  },
+  {
+    "name": "gc_begin",
+    "kind": "usdt",
+    "binary": "/opt/jdk/lib/server/libjvm.so",
+    "provider": "hotspot",
+    "probe": "gc__begin",
+    "args": [
+      {
+        "name": "full",
+        "index": 0,
+        "kind": "u8"
+      }
+    ]
+  }
+]

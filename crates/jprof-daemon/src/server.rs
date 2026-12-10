@@ -21,12 +21,12 @@ use jprof_bpf::collector::{
 };
 use jprof_common::{
     c2c_config_value, capture_c2c, create_session_at, detect_c2c_availability, diff_sessions,
-    expand_process_group, finish_session, insert_folded_stacks, insert_handoff_latency,
-    insert_methods, insert_uring_histograms, insert_uring_outliers, load_session, mono_now_ns,
-    normalize_target_pids, open_db, persist_pmu_window, replace_c2c_hotspots, require_alive,
-    session_target_pids, update_session_c2c_config, wall_iso8601_now, C2cAvailability, EnvSnapshot,
-    JfrCapture, JfrSession, PmuSession, DEFAULT_C2C_CAPTURE_SECS, MAX_C2C_CAPTURE_SECS,
-    MAX_JFR_METHODS,
+    expand_process_group, finish_session, insert_custom_probe_rows, insert_folded_stacks,
+    insert_handoff_latency, insert_methods, insert_uring_histograms, insert_uring_outliers,
+    load_session, mono_now_ns, normalize_target_pids, open_db, persist_pmu_window,
+    replace_c2c_hotspots, require_alive, session_target_pids, update_session_c2c_config,
+    wall_iso8601_now, C2cAvailability, CustomProbeSpec, EnvSnapshot, JfrCapture, JfrSession,
+    PmuSession, DEFAULT_C2C_CAPTURE_SECS, MAX_C2C_CAPTURE_SECS, MAX_CUSTOM_PROBES, MAX_JFR_METHODS,
 };
 
 use crate::c2c::{c2c_hotspots, evaluate_auto_c2c, load_pmu_reason, load_pmu_window};
@@ -34,8 +34,9 @@ use crate::overview::{
     folded_stacks, insert_psi_samples, session_overview, uring_outliers, DEFAULT_URING_OUTLIERS,
 };
 use crate::pipeline::{
-    build_folded_rows, build_handoff_rows, build_uring_histogram_rows, build_uring_outlier_rows,
-    futex_summary_json, load_symbolizers, methods_from_symbolizers, uring_summary_json,
+    build_custom_probe_rows, build_folded_rows, build_handoff_rows, build_uring_histogram_rows,
+    build_uring_outlier_rows, futex_summary_json, load_symbolizers, methods_from_symbolizers,
+    uring_summary_json,
 };
 use crate::psi;
 use crate::query::execute_query;
@@ -114,6 +115,9 @@ pub struct ConfigureProbesParams {
     pub enable_futex: Option<bool>,
     #[serde(default)]
     pub uring_min_latency_us: Option<u32>,
+    /// Declarative uprobe/kprobe/tracepoint/USDT probes for the next capture.
+    #[serde(default)]
+    pub custom_probes: Option<Vec<CustomProbeSpec>>,
 }
 
 /// Parameters of MCP tool #2 / daemon method `capture_window`.
@@ -225,6 +229,40 @@ struct GetHandoffsParams {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+struct CustomProbeStacksParams {
+    session_id: String,
+    #[serde(default)]
+    probe_id: Option<i64>,
+    #[serde(default)]
+    limit: Option<u32>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct CustomProbeHistParams {
+    session_id: String,
+    #[serde(default)]
+    probe_id: Option<i64>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct CustomProbeLatencyParams {
+    session_id: String,
+    #[serde(default)]
+    pair_id: Option<i64>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct CustomProbeOutliersParams {
+    session_id: String,
+    #[serde(default)]
+    pair_id: Option<i64>,
+    #[serde(default)]
+    limit: Option<u32>,
+    #[serde(default)]
+    offset: Option<u32>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
 struct GetPsiParams {
     session_id: String,
     #[serde(default)]
@@ -329,6 +367,13 @@ pub fn validate_configure_params(params: &ConfigureProbesParams) -> Result<Probe
     tids.sort_unstable();
     tids.dedup();
 
+    let custom_probes = params.custom_probes.clone().unwrap_or_default();
+    if custom_probes.len() > MAX_CUSTOM_PROBES {
+        bail!(
+            "custom_probes has {} entries; at most {MAX_CUSTOM_PROBES} are allowed",
+            custom_probes.len()
+        );
+    }
     let config = ProbeConfig {
         target_pids,
         sample_hz,
@@ -338,6 +383,7 @@ pub fn validate_configure_params(params: &ConfigureProbesParams) -> Result<Probe
         enable_block_io: params.enable_block_io.unwrap_or(false),
         enable_futex: params.enable_futex.unwrap_or(true),
         uring_min_latency_us,
+        custom_probes,
     };
     config.validate()?;
     Ok(config)
@@ -698,6 +744,50 @@ fn dispatch(
             )
             .map_err(map_query_error)
         }
+        "get_custom_probes" => {
+            let params: SessionParams = parse_params(params)?;
+            let conn = state.lock_db();
+            session_data::custom_probe_list(&conn, &params.session_id).map_err(map_query_error)
+        }
+        "get_custom_probe_stacks" => {
+            let params: CustomProbeStacksParams = parse_params(params)?;
+            let conn = state.lock_db();
+            session_data::custom_probe_stacks(
+                &conn,
+                &params.session_id,
+                params.probe_id,
+                params
+                    .limit
+                    .unwrap_or(session_data::DEFAULT_CUSTOM_STACK_LIMIT),
+            )
+            .map_err(map_query_error)
+        }
+        "get_custom_probe_histograms" => {
+            let params: CustomProbeHistParams = parse_params(params)?;
+            let conn = state.lock_db();
+            session_data::custom_probe_histograms(&conn, &params.session_id, params.probe_id)
+                .map_err(map_query_error)
+        }
+        "get_custom_probe_latency" => {
+            let params: CustomProbeLatencyParams = parse_params(params)?;
+            let conn = state.lock_db();
+            session_data::custom_probe_latency(&conn, &params.session_id, params.pair_id)
+                .map_err(map_query_error)
+        }
+        "get_custom_probe_outliers" => {
+            let params: CustomProbeOutliersParams = parse_params(params)?;
+            let conn = state.lock_db();
+            session_data::custom_probe_outliers(
+                &conn,
+                &params.session_id,
+                params.pair_id,
+                params
+                    .limit
+                    .unwrap_or(session_data::DEFAULT_CUSTOM_OUTLIER_LIMIT),
+                params.offset.unwrap_or(0),
+            )
+            .map_err(map_query_error)
+        }
         "get_psi" => {
             let params: GetPsiParams = parse_params(params)?;
             let conn = state.lock_db();
@@ -819,6 +909,13 @@ fn configure_probes(
         "enable_block_io": config.enable_block_io,
         "enable_futex": config.enable_futex,
         "uring_min_latency_us": config.uring_min_latency_us,
+        "custom_probes": config.custom_probes.iter().map(|probe| json!({
+            "name": probe.name,
+            "kind": probe.kind.as_str(),
+            "args": probe.args.len(),
+            "pair": probe.pair.as_ref().map(|pair| pair.name.clone()),
+            "histogram": probe.arg_histogram,
+        })).collect::<Vec<_>>(),
     }))
 }
 
@@ -1040,6 +1137,7 @@ fn capture_window(
         let uring_histograms = build_uring_histogram_rows(&window);
         let uring_outliers = build_uring_outlier_rows(&window, &symbolizers);
         let handoffs = build_handoff_rows(&window);
+        let custom = build_custom_probe_rows(&window, &symbolizers);
         let uring_summary = uring_summary_json(&window);
         let futex_summary = futex_summary_json(&window);
         let pmu_json = pmu_capture.to_json();
@@ -1108,6 +1206,32 @@ fn capture_window(
             "futex": futex_summary,
             "pmu": pmu_json,
             "jfr": jfr_json,
+            "custom_probes": {
+                "count": custom.probes.len(),
+                "probes": custom.probes.iter().map(|probe| json!({
+                    "probe_id": probe.probe_id,
+                    "name": probe.name,
+                    "kind": probe.kind,
+                    "count": probe.count,
+                    "seen": probe.seen,
+                    "filtered": probe.filtered,
+                    "hist_count": probe.hist_count,
+                    "hist_sum": probe.hist_sum,
+                    "stack_rows": probe.stack_rows,
+                    "dropped_events": probe.dropped_events,
+                })).collect::<Vec<_>>(),
+                "pairs": custom.latency.iter().map(|pair| json!({
+                    "pair_id": pair.pair_id,
+                    "pair_name": pair.pair_name,
+                    "count": pair.count,
+                    "total_ns": pair.total_ns,
+                    "max_ns": pair.max_ns,
+                    "orphan_ends": pair.orphan_ends,
+                    "dropped_events": pair.dropped_events,
+                })).collect::<Vec<_>>(),
+                "outlier_rows": custom.outliers.len(),
+                "dropped_events": window.custom.as_ref().map(|c| c.dropped_events).unwrap_or(0),
+            },
         });
 
         let session = {
@@ -1126,6 +1250,7 @@ fn capture_window(
             insert_handoff_latency(&mut conn, &session.id, &handoffs)?;
             insert_uring_histograms(&mut conn, &session.id, &uring_histograms)?;
             insert_uring_outliers(&mut conn, &session.id, &uring_outliers)?;
+            insert_custom_probe_rows(&mut conn, &session.id, &custom)?;
             insert_psi_samples(&mut conn, &session.id, &psi_samples)?;
             persist_pmu_window(&mut conn, &session.id, &pmu_capture)?;
             finish_session(&conn, &session.id, end_mono_ns, dropped_events)?;
@@ -1241,6 +1366,13 @@ fn capture_window(
             .filter(|row| row.async_worker_count > 0)
             .map(|row| row.count)
             .sum::<u64>(),
+        "custom_probes": {
+            "count": window.custom.as_ref().map(|c| c.probes.len()).unwrap_or(0),
+            "events": window.custom.as_ref().map(|c| c.probes.iter().map(|p| p.recorded).sum::<u64>()).unwrap_or(0),
+            "pairs": window.custom.as_ref().map(|c| c.pairs.len()).unwrap_or(0),
+            "outliers": window.custom.as_ref().map(|c| c.outliers.len()).unwrap_or(0),
+            "dropped_events": window.custom.as_ref().map(|c| c.dropped_events).unwrap_or(0),
+        },
         "c2c_auto": c2c_auto,
     }))
 }
@@ -1682,6 +1814,41 @@ mod tests {
         .unwrap();
         assert_eq!(stacks["total_outliers"], 0);
 
+        let custom = dispatch(&state, -1, "get_custom_probes", json!({"session_id": id})).unwrap();
+        assert_eq!(custom["count"], 0);
+        let custom_stacks = dispatch(
+            &state,
+            -1,
+            "get_custom_probe_stacks",
+            json!({"session_id": id, "limit": 5}),
+        )
+        .unwrap();
+        assert_eq!(custom_stacks["count"], 0);
+        let custom_hist = dispatch(
+            &state,
+            -1,
+            "get_custom_probe_histograms",
+            json!({"session_id": id}),
+        )
+        .unwrap();
+        assert_eq!(custom_hist["count"], 0);
+        let custom_latency = dispatch(
+            &state,
+            -1,
+            "get_custom_probe_latency",
+            json!({"session_id": id}),
+        )
+        .unwrap();
+        assert_eq!(custom_latency["count"], 0);
+        let custom_outliers = dispatch(
+            &state,
+            -1,
+            "get_custom_probe_outliers",
+            json!({"session_id": id, "limit": 5}),
+        )
+        .unwrap();
+        assert_eq!(custom_outliers["count"], 0);
+
         let missing =
             dispatch(&state, -1, "get_pmu", json!({"session_id": "missing"})).unwrap_err();
         assert_eq!(missing.code, -32602);
@@ -1689,6 +1856,43 @@ mod tests {
 
         let unknown = dispatch(&state, -1, "not_a_method", json!({})).unwrap_err();
         assert_eq!(unknown.code, -32601);
+    }
+
+    #[test]
+    fn configure_accepts_custom_probes() {
+        let config = validate_configure_params(&params(json!({
+            "pid": self_pid(),
+            "custom_probes": [
+                {
+                    "name": "main_entry",
+                    "kind": "uprobe",
+                    "binary": "/bin/true",
+                    "symbol": "main",
+                    "args": [{"name": "argc", "index": 0, "kind": "i32"}],
+                    "arg_histogram": "argc",
+                    "filters": [{"arg": "argc", "op": "ge", "value": 0}]
+                }
+            ]
+        })))
+        .unwrap();
+        assert_eq!(config.custom_probes.len(), 1);
+        assert_eq!(config.custom_probes[0].name, "main_entry");
+    }
+
+    #[test]
+    fn configure_rejects_two_raw_tracepoints() {
+        let err = validate_configure_params(&params(json!({
+            "pid": self_pid(),
+            "custom_probes": [
+                {"name": "a", "kind": "raw_tracepoint", "event": "sys_enter"},
+                {"name": "b", "kind": "raw_tracepoint", "event": "sched_switch"}
+            ]
+        })))
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("at most one raw_tracepoint"),
+            "{err}"
+        );
     }
 
     #[test]

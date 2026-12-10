@@ -43,13 +43,15 @@ set -e
 apt-get update -qq
 DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
     build-essential clang llvm libelf-dev zlib1g-dev libzstd-dev \
-    pkg-config cmake curl ca-certificates bpftool >/tmp/jprof-apt.log 2>&1
+    linux-libc-dev pkg-config cmake curl ca-certificates bpftool \
+    >/tmp/jprof-apt.log 2>&1
 curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs |
     sh -s -- -y --profile minimal --default-toolchain 1.89.0 >/tmp/jprof-rustup.log 2>&1
 . "$HOME/.cargo/env"
 rustup component add rustfmt >/tmp/jprof-rustfmt.log 2>&1
 export JPROF_BPFTOOL=/usr/sbin/bpftool
 export JPROF_CLANG=/usr/bin/clang
+export JPROF_BPF_INCLUDE=/usr/include/x86_64-linux-gnu
 cargo build --release -p jprof-cli
 '
 

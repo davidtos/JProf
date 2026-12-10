@@ -3,7 +3,8 @@
 Use jprof when a task needs evidence about a JVM or mixed Java/native Linux
 workload: CPU/off-CPU hot stacks with JVMTI `[inlined]` frames, lock/futex
 contention, io_uring or block-I/O latency, PSI, PMU/IPC, JFR execution samples,
-multi-process handoff latency, or cache-line contention.
+multi-process handoff latency, cache-line contention, or a declarative
+uprobe/kprobe/tracepoint/USDT probe.
 
 ## Read first
 
@@ -11,8 +12,8 @@ multi-process handoff latency, or cache-line contention.
    cheat sheet, interpretation, troubleshooting.
 2. `.dsh/skills/jprof/SKILL.md` — DSH skill with capture recipes and pitfalls.
 3. `README.md` — setup guide; `docs/WORKLOADS.md` — DPDK/AF_XDP/IPC
-   coverage and limits; `REFERENCE.md` — full reference; `SPEC.md` — data
-   contracts.
+   coverage and limits; `docs/CUSTOM_PROBES.md` — declarative probes;
+   `REFERENCE.md` — full reference; `SPEC.md` — data contracts.
 4. `docs/DEPLOYMENT.md` — systemd, capabilities, socket group, SELinux/AppArmor,
    upgrade/uninstall, bare-metal checklist.
 5. `docs/REMOTE.md` — portable benchmark-host bundle, MCP over SSH stdio,
@@ -42,7 +43,11 @@ Launch the target with:
 
 Then over MCP: `list_sessions` → `get_session_details` → `get_overview` →
 `get_folded_stacks` → `get_uring_outliers`/`get_outlier_stacks`/`get_jfr`/`get_pmu`/`get_handoffs` as
-needed. Use `query_sql` only for fields not exposed by a typed tool.
+needed. For a symbol, tracepoint or USDT target, add `custom_probes` to
+`configure_probes` and query `get_custom_probes`/`get_custom_probe_stacks`/
+`get_custom_probe_histograms`/`get_custom_probe_latency`/
+`get_custom_probe_outliers`. Use `query_sql` only for fields not exposed by a
+typed tool.
 
 ## Constraints
 

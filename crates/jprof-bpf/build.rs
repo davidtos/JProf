@@ -52,7 +52,7 @@ fn run() -> Result<()> {
         clang_args.push(format!("-I{}", PathBuf::from(include).display()));
     }
 
-    for name in ["placeholder", "sampler", "uring", "locks"] {
+    for name in ["placeholder", "sampler", "uring", "locks", "custom"] {
         let source = manifest_dir.join(format!("src/bpf/{name}.bpf.c"));
         println!("cargo:rerun-if-changed={}", source.display());
         libbpf_cargo::SkeletonBuilder::new()
@@ -62,10 +62,12 @@ fn run() -> Result<()> {
             .build_and_generate(out_dir.join(format!("{name}.skel.rs")))
             .with_context(|| format!("building BPF skeleton from {}", source.display()))?;
     }
-    println!(
-        "cargo:rerun-if-changed={}",
-        manifest_dir.join("src/bpf/config.h").display()
-    );
+    for header in ["config.h", "custom_config.h"] {
+        println!(
+            "cargo:rerun-if-changed={}",
+            manifest_dir.join(format!("src/bpf/{header}")).display()
+        );
+    }
 
     Ok(())
 }

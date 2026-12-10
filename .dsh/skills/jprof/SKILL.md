@@ -51,7 +51,7 @@ If `/run` is not writable, use any writable socket path and pass the same
 connect; `jprof mcp` itself needs no capabilities. The MCP client launches
 `jprof mcp` as a stdio server and speaks newline-delimited JSON-RPC 2.0.
 
-## Tools (17)
+## Tools (22)
 
 Capture:
 - `configure_probes(pid?|pids?|pgid?, sample_hz?, tids?, enable_offcpu?, enable_uring?, enable_block_io?, enable_futex?, uring_min_latency_us?)`
@@ -65,6 +65,8 @@ Inspect:
   folded totals, PSI, handoffs, io_uring summary/outliers, c2c, method count.
 - `get_overview`, `get_folded_stacks(kind, thread_filter?, frame_prefix?, min_pct?)`
 - `get_pmu`, `get_jfr`, `get_handoffs`, `get_psi`, `get_methods`
+- `get_custom_probes`, `get_custom_probe_stacks`, `get_custom_probe_histograms`,
+  `get_custom_probe_latency`, `get_custom_probe_outliers`
 - `get_uring_outliers(limit?, offset?)`, `get_outlier_stacks`
 - `get_c2c_hotspots`
 - `query_sql(session_id, sql)` — read-only, single SELECT/WITH/table-valued
@@ -79,6 +81,10 @@ Inspect:
   individually; histograms cover all.
 - Multi-process IPC: `configure_probes({pids:[producer,consumer]})` or `pgid`.
   `get_handoffs` reports producer→consumer wakeup-to-switch latency.
+- Custom probes: add `custom_probes:[...]` to `configure_probes` for
+  uprobe/uretprobe, kprobe/kretprobe, tracepoint/raw tracepoint or USDT with
+  typed args, filters, an argument histogram and a start/end latency pair.
+  Only one raw tracepoint per capture; see `docs/CUSTOM_PROBES.md`.
 - Cache-line contention: `capture_c2c` (or `auto_c2c:true` with PMU data).
   Intel PEBS/AMD IBS only; VMs usually return `available:false` with a reason.
 - Full Java stack through FFM stubs: start the target with
@@ -119,6 +125,7 @@ Inspect:
 - `docs/USAGE.md` — short human quickstart and tool cheat sheet.
 - `docs/WORKLOADS.md` — DPDK/AF_XDP/IPC coverage, handoff semantics and
   first-class datapath probe options.
+- `docs/CUSTOM_PROBES.md` — declarative probe schema and recipes.
 - `docs/DEPLOYMENT.md` — systemd unit, capabilities vs root, socket group for
   unprivileged MCP clients, SELinux/AppArmor, upgrade/uninstall, bare-metal
   checklist.

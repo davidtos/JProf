@@ -7,6 +7,7 @@
 //! * `locks.bpf.c` is the Phase 4 futex wait contention tracker.
 
 pub mod collector;
+pub mod custom_collector;
 
 /// Generated skeleton for `src/bpf/placeholder.bpf.c`.
 pub mod placeholder {
@@ -44,6 +45,16 @@ pub mod uring {
     include!(concat!(env!("OUT_DIR"), "/uring.skel.rs"));
 }
 
+/// Generated skeleton for `src/bpf/custom.bpf.c`.
+pub mod custom {
+    #![allow(clippy::all)]
+    #![allow(non_camel_case_types)]
+    #![allow(non_snake_case)]
+    #![allow(dead_code)]
+    include!(concat!(env!("OUT_DIR"), "/custom.skel.rs"));
+}
+
+pub use custom::CustomSkel;
 pub use locks::LocksSkel;
 pub use placeholder::PlaceholderSkel;
 pub use sampler::SamplerSkel;

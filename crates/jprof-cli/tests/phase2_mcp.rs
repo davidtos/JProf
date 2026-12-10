@@ -315,6 +315,11 @@ fn mcp_translates_tools_and_rejects_writes_and_handles_missing_bpf() {
             "get_pmu",
             "get_jfr",
             "get_handoffs",
+            "get_custom_probes",
+            "get_custom_probe_stacks",
+            "get_custom_probe_histograms",
+            "get_custom_probe_latency",
+            "get_custom_probe_outliers",
             "get_psi",
             "get_methods",
             "get_outlier_stacks"

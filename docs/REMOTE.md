@@ -41,7 +41,7 @@ The bundle contains:
 | `lib/jprof/libjprof_agent.so` | JVMTI agent |
 | `scripts/install-systemd.sh` | installer |
 | `packaging/` | systemd unit, sysusers, tmpfiles |
-| `share/doc/jprof/` | this guide, README, USAGE, DEPLOYMENT |
+| `share/doc/jprof/` | README, REFERENCE, SPEC, AGENTS and `docs/` (USAGE, DEPLOYMENT, REMOTE, WORKLOADS, CUSTOM_PROBES) |
 | `install.sh` | `sudo` entry point |
 
 It intentionally does **not** include a Rust/CMake toolchain or a database.

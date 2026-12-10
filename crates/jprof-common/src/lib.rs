@@ -11,6 +11,7 @@
 
 pub mod c2c;
 pub mod clock;
+pub mod custom_probe;
 pub mod db;
 pub mod diff;
 pub mod env;
@@ -29,6 +30,17 @@ pub use c2c::{
     MAX_C2C_CAPTURE_SECS, MAX_C2C_HOTSPOTS, MAX_C2C_HOTSPOTS_RETURNED,
 };
 pub use clock::{mono_now_ns, wall_iso8601_now};
+pub use custom_probe::{
+    custom_bucket_index, insert_custom_probe_rows, load_custom_probe_histograms,
+    load_custom_probe_latency, load_custom_probe_outliers, load_custom_probe_stacks,
+    load_custom_probes, CustomArgKind, CustomArgSource, CustomFilterOp, CustomProbeArg,
+    CustomProbeFilter, CustomProbeHistogramRow, CustomProbeKind, CustomProbeLatencyRow,
+    CustomProbeOutlierRow, CustomProbePair, CustomProbePlan, CustomProbeRow, CustomProbeRows,
+    CustomProbeSpec, CustomProbeStackRow, PairRole, PairScope, PlannedCustomPair,
+    PlannedCustomProbe, ResolvedFilter, ResolvedTraceField, CUSTOM_HIST_BUCKETS,
+    DEFAULT_PAIR_THRESHOLD_NS, MAX_CUSTOM_OUTLIERS, MAX_CUSTOM_PAIRS, MAX_CUSTOM_PROBES,
+    MAX_CUSTOM_PROBE_ARGS, MAX_CUSTOM_PROBE_FILTERS, MAX_PAIR_THRESHOLD_NS,
+};
 pub use db::{init_schema, open_db};
 pub use diff::{diff_sessions, STACK_KINDS};
 pub use env::EnvSnapshot;

@@ -17,8 +17,10 @@ use serde_json::{json, Value};
 
 use jprof_common::{
     aggregate_uring_outlier_stacks, aggregate_uring_outlier_stacks_top, async_wq_fallback_count,
-    load_env_snapshot, load_handoff_latency, load_session, load_uring_histograms,
-    UringOutlierAggregate,
+    handoff_percentile_ns, load_custom_probe_histograms, load_custom_probe_latency,
+    load_custom_probe_outliers, load_custom_probe_stacks, load_custom_probes, load_env_snapshot,
+    load_handoff_latency, load_session, load_uring_histograms, UringOutlierAggregate,
+    CUSTOM_HIST_BUCKETS,
 };
 
 use crate::c2c::c2c_overview;
@@ -48,6 +50,12 @@ pub const MAX_OUTLIER_STACK_LIMIT: u32 = 1_000;
 pub const DETAIL_PSI_SAMPLES: u32 = 60;
 pub const DETAIL_HANDOFF_PAIRS: u32 = 20;
 pub const DETAIL_C2C_HOTSPOTS: u32 = 5;
+/// Default / maximum rows for `get_custom_probe_stacks`.
+pub const DEFAULT_CUSTOM_STACK_LIMIT: u32 = 200;
+pub const MAX_CUSTOM_STACK_LIMIT: u32 = 2_000;
+/// Default / maximum rows for `get_custom_probe_outliers`.
+pub const DEFAULT_CUSTOM_OUTLIER_LIMIT: u32 = 200;
+pub const MAX_CUSTOM_OUTLIER_LIMIT: u32 = 2_000;
 
 const OFFSET_ERROR: &str = "offset must be at most 10000000";
 
@@ -468,6 +476,7 @@ pub fn session_details(conn: &Connection, session_id: &str) -> Result<Value> {
         "pmu": pmu_overview(conn, session_id, &session.config_json)?,
         "jfr": jfr_overview(&session.config_json),
         "handoffs": handoff_section(conn, session_id, DETAIL_HANDOFF_PAIRS)?,
+        "custom_probes": custom_probe_list(conn, session_id)?,
         "io_uring": uring_section(conn, session_id)?,
         "c2c": c2c_overview(conn, session_id)?,
         "methods": {
@@ -479,6 +488,7 @@ pub fn session_details(conn: &Connection, session_id: &str) -> Result<Value> {
             "handoff_pairs": DETAIL_HANDOFF_PAIRS,
             "c2c_hotspots": DETAIL_C2C_HOTSPOTS,
             "outlier_top_frames": jprof_common::MAX_OUTLIER_TOP_FRAMES,
+            "custom_probes": jprof_common::MAX_CUSTOM_PROBES,
             "methods_returned": 0,
             "note": "config_json and env_snapshot are returned verbatim; use get_psi/get_handoffs/get_methods/get_uring_outliers for paged access",
         },
@@ -508,6 +518,232 @@ pub fn jfr(conn: &Connection, session_id: &str) -> Result<Value> {
         map.insert("read_only".to_string(), json!(true));
     }
     Ok(value)
+}
+
+/// `get_custom_probes`: declarative probe definitions and their capture counts.
+pub fn custom_probe_list(conn: &Connection, session_id: &str) -> Result<Value> {
+    ensure_session(conn, session_id)?;
+    let probes = load_custom_probes(conn, session_id)?;
+    let pairs = load_custom_probe_latency(conn, session_id, None)?;
+    let probe_values: Vec<Value> = probes
+        .iter()
+        .map(|probe| {
+            let spec: Value = serde_json::from_str(&probe.spec_json)
+                .unwrap_or_else(|_| Value::String(probe.spec_json.clone()));
+            json!({
+                "probe_id": probe.probe_id,
+                "name": probe.name,
+                "kind": probe.kind,
+                "count": probe.count,
+                "seen": probe.seen,
+                "filtered": probe.filtered,
+                "hist_count": probe.hist_count,
+                "hist_sum": probe.hist_sum,
+                "stack_rows": probe.stack_rows,
+                "dropped_events": probe.dropped_events,
+                "spec": spec,
+            })
+        })
+        .collect();
+    let pair_values: Vec<Value> = pairs
+        .iter()
+        .map(|pair| {
+            json!({
+                "pair_id": pair.pair_id,
+                "pair_name": pair.pair_name,
+                "count": pair.count,
+                "total_ns": pair.total_ns,
+                "max_ns": pair.max_ns,
+                "avg_ns": if pair.count > 0 { pair.total_ns as f64 / pair.count as f64 } else { 0.0 },
+                "p50_ns": handoff_percentile_ns(&pair.histogram, 50.0),
+                "p99_ns": handoff_percentile_ns(&pair.histogram, 99.0),
+                "orphan_ends": pair.orphan_ends,
+                "overwrites": pair.overwrites,
+                "dropped_events": pair.dropped_events,
+            })
+        })
+        .collect();
+    Ok(json!({
+        "session_id": session_id,
+        "count": probe_values.len(),
+        "probes": probe_values,
+        "pair_count": pair_values.len(),
+        "pairs": pair_values,
+        "note": if probes.is_empty() {
+            "no declarative custom probes were configured for this session"
+        } else {
+            "count is the number of recorded events (after filters and sample_period); seen is the total event count before filters"
+        },
+    }))
+}
+
+/// `get_custom_probe_stacks`: bounded folded stacks for one or all probes.
+pub fn custom_probe_stacks(
+    conn: &Connection,
+    session_id: &str,
+    probe_id: Option<i64>,
+    limit: u32,
+) -> Result<Value> {
+    ensure_session(conn, session_id)?;
+    validate_limit(limit, MAX_CUSTOM_STACK_LIMIT)?;
+    let total: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM custom_probe_stacks
+         WHERE session_id = ?1 AND (?2 IS NULL OR probe_id = ?2)",
+        params![session_id, probe_id],
+        |row| row.get(0),
+    )?;
+    let rows = load_custom_probe_stacks(conn, session_id, probe_id, limit as usize)?;
+    let values: Vec<Value> = rows
+        .iter()
+        .map(|row| {
+            json!({
+                "probe_id": row.probe_id,
+                "tid": row.tid,
+                "tgid": row.tgid,
+                "thread_name": row.thread_name,
+                "stack_text": row.stack_text,
+                "count": row.count,
+                "last_ts_ns": row.last_ts_ns,
+            })
+        })
+        .collect();
+    Ok(json!({
+        "session_id": session_id,
+        "probe_id": probe_id,
+        "limit": limit,
+        "count": values.len(),
+        "total_rows": total,
+        "truncated": total > values.len() as i64,
+        "stacks": values,
+        "ranking": "highest event count first, then most recent timestamp",
+    }))
+}
+
+/// `get_custom_probe_histograms`: log2 argument buckets for one or all probes.
+pub fn custom_probe_histograms(
+    conn: &Connection,
+    session_id: &str,
+    probe_id: Option<i64>,
+) -> Result<Value> {
+    ensure_session(conn, session_id)?;
+    let rows = load_custom_probe_histograms(conn, session_id, probe_id)?;
+    let values: Vec<Value> = rows
+        .iter()
+        .map(|row| {
+            json!({
+                "probe_id": row.probe_id,
+                "arg_name": row.arg_name,
+                "arg_index": row.arg_index,
+                "bucket": row.bucket,
+                "range": bucket_range(row.bucket),
+                "count": row.count,
+            })
+        })
+        .collect();
+    Ok(json!({
+        "session_id": session_id,
+        "probe_id": probe_id,
+        "buckets": CUSTOM_HIST_BUCKETS,
+        "count": values.len(),
+        "histograms": values,
+        "note": "bucket i covers [2^i, 2^(i+1)) for unsigned values; 0 and 1 are bucket 0",
+    }))
+}
+
+fn bucket_range(bucket: i64) -> Value {
+    if !(0..CUSTOM_HIST_BUCKETS as i64).contains(&bucket) {
+        return Value::Null;
+    }
+    let lower = if bucket == 0 { 0u64 } else { 1u64 << bucket };
+    let upper = 1u64 << (bucket + 1);
+    json!([lower, upper])
+}
+
+/// `get_custom_probe_latency`: per-pair exact histograms and percentiles.
+pub fn custom_probe_latency(
+    conn: &Connection,
+    session_id: &str,
+    pair_id: Option<i64>,
+) -> Result<Value> {
+    ensure_session(conn, session_id)?;
+    let rows = load_custom_probe_latency(conn, session_id, pair_id)?;
+    let values: Vec<Value> = rows
+        .iter()
+        .map(|pair| {
+            json!({
+                "pair_id": pair.pair_id,
+                "pair_name": pair.pair_name,
+                "count": pair.count,
+                "total_ns": pair.total_ns,
+                "max_ns": pair.max_ns,
+                "avg_ns": if pair.count > 0 { pair.total_ns as f64 / pair.count as f64 } else { 0.0 },
+                "p50_ns": handoff_percentile_ns(&pair.histogram, 50.0),
+                "p99_ns": handoff_percentile_ns(&pair.histogram, 99.0),
+                "histogram": pair.histogram,
+                "orphan_ends": pair.orphan_ends,
+                "overwrites": pair.overwrites,
+                "dropped_events": pair.dropped_events,
+            })
+        })
+        .collect();
+    Ok(json!({
+        "session_id": session_id,
+        "pair_id": pair_id,
+        "count": values.len(),
+        "pairs": values,
+        "percentile_estimation": "log2(ns) buckets with linear interpolation, same as handoff latency",
+    }))
+}
+
+/// `get_custom_probe_outliers`: paged latency-gated pair outliers.
+pub fn custom_probe_outliers(
+    conn: &Connection,
+    session_id: &str,
+    pair_id: Option<i64>,
+    limit: u32,
+    offset: u32,
+) -> Result<Value> {
+    ensure_session(conn, session_id)?;
+    validate_limit(limit, MAX_CUSTOM_OUTLIER_LIMIT)?;
+    validate_offset(offset)?;
+    let total: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM custom_probe_outliers
+         WHERE session_id = ?1 AND (?2 IS NULL OR pair_id = ?2)",
+        params![session_id, pair_id],
+        |row| row.get(0),
+    )?;
+    let rows =
+        load_custom_probe_outliers(conn, session_id, pair_id, limit as usize, offset as usize)?;
+    let values: Vec<Value> = rows
+        .iter()
+        .map(|row| {
+            json!({
+                "pair_id": row.pair_id,
+                "latency_ns": row.latency_ns,
+                "latency_us": row.latency_ns as f64 / 1_000.0,
+                "start_ts_ns": row.start_ts_ns,
+                "end_ts_ns": row.end_ts_ns,
+                "key": row.key,
+                "start_tid": row.start_tid,
+                "start_tgid": row.start_tgid,
+                "end_tid": row.end_tid,
+                "end_tgid": row.end_tgid,
+                "start_stack_text": row.start_stack_text,
+                "end_stack_text": row.end_stack_text,
+            })
+        })
+        .collect();
+    Ok(json!({
+        "session_id": session_id,
+        "pair_id": pair_id,
+        "limit": limit,
+        "offset": offset,
+        "count": values.len(),
+        "total_outliers": total,
+        "next_offset": if offset as i64 + values.len() as i64 >= total { Value::Null } else { json!(offset + values.len() as u32) },
+        "outliers": values,
+        "ranking": "slowest latency first, then earliest start",
+    }))
 }
 
 /// `get_handoffs`: bounded page of the highest-count handoff pairs.
@@ -620,9 +856,11 @@ mod tests {
     use crate::overview::insert_psi_samples;
     use crate::psi::{PsiReading, PsiSample};
     use jprof_common::{
-        create_session_at, finish_session, init_schema, insert_c2c_hotspots, insert_folded_stacks,
-        insert_handoff_latency, insert_methods, insert_uring_histograms, insert_uring_outliers,
-        C2cHotspotRow, EnvSnapshot, FoldedStackRow, HandoffLatencyRow, MethodRow,
+        create_session_at, finish_session, init_schema, insert_c2c_hotspots,
+        insert_custom_probe_rows, insert_folded_stacks, insert_handoff_latency, insert_methods,
+        insert_uring_histograms, insert_uring_outliers, C2cHotspotRow, CustomProbeHistogramRow,
+        CustomProbeLatencyRow, CustomProbeOutlierRow, CustomProbeRow, CustomProbeRows,
+        CustomProbeStackRow, EnvSnapshot, FoldedStackRow, HandoffLatencyRow, MethodRow,
         UringHistogramRow, UringOutlierRow, HANDOFF_BUCKETS,
     };
     use rusqlite::Connection;
@@ -1263,5 +1501,96 @@ mod tests {
                 "unexpected error: {err:#}"
             );
         }
+    }
+    #[test]
+    fn custom_probe_queries_expose_rows_and_respect_bounds() {
+        let mut conn = db();
+        let id = create(
+            &mut conn,
+            100,
+            Some("custom"),
+            &json!({"target_pids": [100]}),
+            0,
+        );
+        let rows = CustomProbeRows {
+            probes: vec![CustomProbeRow {
+                probe_id: 0,
+                name: "ring".into(),
+                kind: "uprobe".into(),
+                spec_json: json!({"name":"ring","kind":"uprobe"}).to_string(),
+                count: 10,
+                seen: 12,
+                filtered: 2,
+                hist_count: 10,
+                hist_sum: 55,
+                stack_rows: 1,
+                dropped_events: 0,
+            }],
+            stacks: vec![CustomProbeStackRow {
+                probe_id: 0,
+                tid: 1,
+                tgid: 100,
+                thread_name: "worker".into(),
+                stack_text: "a;b".into(),
+                count: 10,
+                last_ts_ns: 9,
+            }],
+            histograms: vec![CustomProbeHistogramRow {
+                probe_id: 0,
+                arg_name: "seq".into(),
+                arg_index: 0,
+                bucket: 3,
+                count: 10,
+            }],
+            latency: vec![CustomProbeLatencyRow {
+                pair_id: 0,
+                pair_name: "ring".into(),
+                count: 10,
+                total_ns: 10_000,
+                max_ns: 2_000,
+                histogram: vec![0, 0, 0, 10],
+                orphan_ends: 1,
+                overwrites: 0,
+                dropped_events: 0,
+            }],
+            outliers: vec![CustomProbeOutlierRow {
+                pair_id: 0,
+                start_ts_ns: 1,
+                end_ts_ns: 2_000,
+                latency_ns: 1_999,
+                key: 7,
+                start_tid: 1,
+                start_tgid: 100,
+                end_tid: 2,
+                end_tgid: 200,
+                start_stack_text: Some("a".into()),
+                end_stack_text: Some("b".into()),
+            }],
+        };
+        insert_custom_probe_rows(&mut conn, &id, &rows).unwrap();
+
+        let list = custom_probe_list(&conn, &id).unwrap();
+        assert_eq!(list["count"], 1);
+        assert_eq!(list["probes"][0]["hist_sum"], 55);
+        assert_eq!(list["pairs"][0]["pair_name"], "ring");
+        assert!(list["pairs"][0]["p50_ns"].is_number());
+
+        let stacks = custom_probe_stacks(&conn, &id, Some(0), 10).unwrap();
+        assert_eq!(stacks["count"], 1);
+        assert_eq!(stacks["stacks"][0]["stack_text"], "a;b");
+        assert!(custom_probe_stacks(&conn, &id, None, 0).is_err());
+
+        let hist = custom_probe_histograms(&conn, &id, None).unwrap();
+        assert_eq!(hist["count"], 1);
+        assert_eq!(hist["histograms"][0]["range"], json!([8, 16]));
+
+        let latency = custom_probe_latency(&conn, &id, Some(0)).unwrap();
+        assert_eq!(latency["count"], 1);
+        assert_eq!(latency["pairs"][0]["orphan_ends"], 1);
+
+        let outliers = custom_probe_outliers(&conn, &id, None, 10, 0).unwrap();
+        assert_eq!(outliers["count"], 1);
+        assert_eq!(outliers["outliers"][0]["key"], 7);
+        assert!(custom_probe_outliers(&conn, &id, None, 0, 0).is_err());
     }
 }

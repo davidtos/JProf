@@ -135,6 +135,80 @@ CREATE TABLE IF NOT EXISTS c2c_hotspots (
 
 CREATE INDEX IF NOT EXISTS idx_c2c_hotspots_hitm
     ON c2c_hotspots(session_id, remote_hitm DESC, local_hitm DESC);
+
+-- Declarative custom probes (uprobe/kprobe/tracepoint/USDT).  The probe spec is
+-- stored verbatim so a session is self-describing; counts and attachment
+-- diagnostics live here as well.
+CREATE TABLE IF NOT EXISTS custom_probes (
+    session_id TEXT NOT NULL REFERENCES sessions(id),
+    probe_id INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    spec_json TEXT NOT NULL,
+    count INTEGER NOT NULL,
+    seen INTEGER NOT NULL,
+    filtered INTEGER NOT NULL,
+    hist_count INTEGER NOT NULL,
+    hist_sum INTEGER NOT NULL,
+    stack_rows INTEGER NOT NULL,
+    dropped_events INTEGER NOT NULL,
+    PRIMARY KEY (session_id, probe_id)
+);
+
+CREATE TABLE IF NOT EXISTS custom_probe_stacks (
+    session_id TEXT NOT NULL REFERENCES sessions(id),
+    probe_id INTEGER NOT NULL,
+    tid INTEGER NOT NULL,
+    tgid INTEGER NOT NULL,
+    thread_name TEXT NOT NULL,
+    stack_text TEXT NOT NULL,
+    count INTEGER NOT NULL,
+    last_ts_ns INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_custom_probe_stacks
+    ON custom_probe_stacks(session_id, probe_id, count DESC);
+
+CREATE TABLE IF NOT EXISTS custom_probe_arg_histograms (
+    session_id TEXT NOT NULL REFERENCES sessions(id),
+    probe_id INTEGER NOT NULL,
+    arg_name TEXT NOT NULL,
+    arg_index INTEGER NOT NULL,
+    bucket INTEGER NOT NULL,
+    count INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_custom_probe_hist
+    ON custom_probe_arg_histograms(session_id, probe_id, arg_index, bucket);
+
+CREATE TABLE IF NOT EXISTS custom_probe_latency (
+    session_id TEXT NOT NULL REFERENCES sessions(id),
+    pair_id INTEGER NOT NULL,
+    pair_name TEXT NOT NULL,
+    count INTEGER NOT NULL,
+    total_ns INTEGER NOT NULL,
+    max_ns INTEGER NOT NULL,
+    histogram_json TEXT NOT NULL,
+    orphan_ends INTEGER NOT NULL,
+    overwrites INTEGER NOT NULL,
+    dropped_events INTEGER NOT NULL,
+    PRIMARY KEY (session_id, pair_id)
+);
+
+CREATE TABLE IF NOT EXISTS custom_probe_outliers (
+    session_id TEXT NOT NULL REFERENCES sessions(id),
+    pair_id INTEGER NOT NULL,
+    start_ts_ns INTEGER NOT NULL,
+    end_ts_ns INTEGER NOT NULL,
+    latency_ns INTEGER NOT NULL,
+    key INTEGER NOT NULL,
+    start_tid INTEGER NOT NULL,
+    start_tgid INTEGER NOT NULL,
+    end_tid INTEGER NOT NULL,
+    end_tgid INTEGER NOT NULL,
+    start_stack_text TEXT,
+    end_stack_text TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_custom_probe_outliers_lat
+    ON custom_probe_outliers(session_id, pair_id, latency_ns DESC);
 "#;
 
 /// Open (creating if needed) a session database, enforce WAL + NORMAL, and
@@ -286,6 +360,11 @@ mod tests {
             .unwrap();
         for expected in [
             "c2c_hotspots",
+            "custom_probe_arg_histograms",
+            "custom_probe_latency",
+            "custom_probe_outliers",
+            "custom_probe_stacks",
+            "custom_probes",
             "env_snapshot",
             "folded_stacks",
             "handoff_latency",

@@ -5,7 +5,8 @@ one SQLite session. A privileged daemon collects; an unprivileged MCP server
 exposes the data. This guide is the short entry point. `README.md` is the setup guide; `REFERENCE.md` is the full
 development reference and `SPEC.md` holds the data contracts. For DPDK,
 AF_XDP and process-to-process IPC coverage, see
-[WORKLOADS.md](WORKLOADS.md).
+[WORKLOADS.md](WORKLOADS.md). For declarative uprobe/kprobe/tracepoint/USDT
+probes, see [CUSTOM_PROBES.md](CUSTOM_PROBES.md).
 
 ## 1. Build
 
@@ -104,6 +105,9 @@ From an MCP client, a minimal CPU/JFR capture is:
 
 For io_uring and block I/O add `enable_uring:true, enable_block_io:true,
 uring_min_latency_us:1000`. For multi-process IPC use `pids:[a,b]` or `pgid`.
+For a symbol, tracepoint or USDT probe, add a `custom_probes` array (see
+[CUSTOM_PROBES.md](CUSTOM_PROBES.md)); `jprof record --probe-spec file.json` is
+the CLI equivalent.
 For full Java submit stacks through FFM stubs, launch the target with
 `-agentpath:...=break=com.example.Submit.method`.
 
@@ -123,6 +127,11 @@ method count.
 | Java hot methods/stacks | `get_jfr` |
 | IPC/hardware counters | `get_pmu` |
 | Producer→consumer wakeup latency | `get_handoffs` |
+| Custom probe definitions/counts | `get_custom_probes` |
+| Custom probe stacks | `get_custom_probe_stacks` |
+| Custom probe argument histogram | `get_custom_probe_histograms` |
+| Custom probe entry→exit latency | `get_custom_probe_latency` |
+| Custom probe slow pairs | `get_custom_probe_outliers` |
 | PSI pressure | `get_psi` |
 | Method metadata | `get_methods` |
 | Cache-line contention | `get_c2c_hotspots`, `capture_c2c` |

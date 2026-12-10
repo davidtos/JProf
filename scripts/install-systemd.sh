@@ -156,11 +156,31 @@ if [ -f "$ROOT/scripts/host-preflight.sh" ]; then
     install -m 0755 "$ROOT/scripts/host-preflight.sh" "$PREFIX/bin/jprof-host-preflight"
 fi
 install -m 0644 "$AGENT_SRC" "$PREFIX/lib/jprof/libjprof_agent.so"
-for doc in DEPLOYMENT.md USAGE.md REMOTE.md README.md REFERENCE.md AGENTS.md; do
+install -d -m 0755 "$PREFIX/share/doc/jprof/docs"
+# Bundle layout: DOC_DIR contains README.md/REFERENCE.md/AGENTS.md/SPEC.md plus
+# docs/*.md.  Source layout: DOC_DIR is the repo docs directory and the root
+# docs live at $ROOT.  Support both without breaking old flat bundles.
+for doc in README.md REFERENCE.md AGENTS.md SPEC.md; do
     if [ -f "$DOC_DIR/$doc" ]; then
         install -m 0644 "$DOC_DIR/$doc" "$PREFIX/share/doc/jprof/$doc"
+    elif [ -f "$ROOT/$doc" ]; then
+        install -m 0644 "$ROOT/$doc" "$PREFIX/share/doc/jprof/$doc"
     fi
 done
+for doc in DEPLOYMENT.md USAGE.md REMOTE.md WORKLOADS.md CUSTOM_PROBES.md; do
+    if [ -f "$DOC_DIR/docs/$doc" ]; then
+        install -m 0644 "$DOC_DIR/docs/$doc" "$PREFIX/share/doc/jprof/docs/$doc"
+    elif [ -f "$DOC_DIR/$doc" ]; then
+        install -m 0644 "$DOC_DIR/$doc" "$PREFIX/share/doc/jprof/docs/$doc"
+    fi
+done
+if [ -f "$DOC_DIR/.dsh/skills/jprof/SKILL.md" ]; then
+    install -D -m 0644 "$DOC_DIR/.dsh/skills/jprof/SKILL.md" \
+        "$PREFIX/share/doc/jprof/.dsh/skills/jprof/SKILL.md"
+elif [ -f "$ROOT/.dsh/skills/jprof/SKILL.md" ]; then
+    install -D -m 0644 "$ROOT/.dsh/skills/jprof/SKILL.md" \
+        "$PREFIX/share/doc/jprof/.dsh/skills/jprof/SKILL.md"
+fi
 
 echo "== installing system user/group and tmpfiles =="
 install -d -m 0755 /usr/lib/sysusers.d /usr/lib/tmpfiles.d
