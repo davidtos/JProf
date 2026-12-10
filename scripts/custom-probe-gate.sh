@@ -58,6 +58,15 @@ grep -aq "probe\[.*getpid_tracepoint.*recorded=[1-9]" "$CONSOLE" || fail "typed 
 grep -aq "probe\[.*sched_raw.*recorded=[1-9]" "$CONSOLE" || fail "raw tracepoint had no events"
 grep -aq "pair\[.*ring.*count=[1-9]" "$CONSOLE" || fail "ring latency pair had no completions"
 
+grep -aq 'probe\[.*gc_begin.*recorded=[1-9]' "$CONSOLE" || fail "USDT probe had no events"
+grep -aq 'probe\[.*ring_enqueue_ret.*recorded=[1-9]' "$CONSOLE" || fail "uretprobe had no events"
+grep -aq 'probe\[.*getpid_kretprobe.*recorded=[1-9]' "$CONSOLE" || fail "kretprobe had no events"
+grep -aq 'hist_rows=[1-9]' "$CONSOLE" || fail "argument histogram rows were not persisted"
+grep -aq 'outliers=[1-9]' "$CONSOLE" || fail "latency outliers were not persisted"
+grep -aq 'outlier pair\[' "$CONSOLE" || fail "outlier preview missing from summarize"
+grep -aq 'CUSTOM-MCP: PASS' "$CONSOLE" || fail "MCP custom-probe query gate failed"
+grep -aq 'MCP-CAPTURE: PASS' "$CONSOLE" || fail "MCP custom-probe configure/capture gate failed"
+
 echo "== custom probe evidence =="
 grep -aE "GUEST-CUSTOM|probe\[|pair\[|custom_probes:" "$CONSOLE" | head -40
 echo "CUSTOM-PROBE-GATE: PASS (root VM)"
