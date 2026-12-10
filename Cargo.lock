@@ -416,7 +416,7 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "jprof-bpf"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "jprof-common",
@@ -428,7 +428,7 @@ dependencies = [
 
 [[package]]
 name = "jprof-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -445,7 +445,7 @@ dependencies = [
 
 [[package]]
 name = "jprof-common"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "libc",
@@ -457,7 +457,7 @@ dependencies = [
 
 [[package]]
 name = "jprof-daemon"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "jprof-bpf",
@@ -471,7 +471,7 @@ dependencies = [
 
 [[package]]
 name = "jprof-mcp"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "serde_json",
@@ -479,7 +479,7 @@ dependencies = [
 
 [[package]]
 name = "jprof-symbolizer"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "blazesym",

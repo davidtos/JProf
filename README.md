@@ -127,11 +127,11 @@ Download the prebuilt bundle from
 
 ```sh
 # Public repository:
-curl -fLO https://github.com/davidtos/JProf/releases/download/v0.1.0/jprof-0.1.0-x86_64-linux.tar.gz
-curl -fLO https://github.com/davidtos/JProf/releases/download/v0.1.0/jprof-0.1.0-x86_64-linux.tar.gz.sha256
+curl -fLO https://github.com/davidtos/JProf/releases/download/v0.2.0/jprof-0.2.0-x86_64-linux.tar.gz
+curl -fLO https://github.com/davidtos/JProf/releases/download/v0.2.0/jprof-0.2.0-x86_64-linux.tar.gz.sha256
 
 # Private repository (after `gh auth login`):
-gh release download v0.1.0 -R davidtos/JProf --pattern 'jprof-0.1.0-*'
+gh release download v0.2.0 -R davidtos/JProf --pattern 'jprof-0.2.0-*'
 ```
 
 Or build one on the development machine:
@@ -144,12 +144,12 @@ bash scripts/package-release.sh    # dist/jprof-<version>-<arch>-linux.tar.gz
 Copy it to the benchmark host:
 
 ```sh
-scp dist/jprof-0.1.0-x86_64-linux.tar.gz bench-host:
+scp dist/jprof-0.2.0-x86_64-linux.tar.gz bench-host:
 ssh bench-host
 
-sha256sum -c jprof-0.1.0-x86_64-linux.tar.gz.sha256
-tar xzf jprof-0.1.0-x86_64-linux.tar.gz
-cd jprof-0.1.0-x86_64-linux
+sha256sum -c jprof-0.2.0-x86_64-linux.tar.gz.sha256
+tar xzf jprof-0.2.0-x86_64-linux.tar.gz
+cd jprof-0.2.0-x86_64-linux
 bash scripts/host-preflight.sh
 sudo ./install.sh --service-user "$USER"
 ```

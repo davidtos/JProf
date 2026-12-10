@@ -280,7 +280,7 @@ fn main() -> Result<()> {
         json!({
             "protocolVersion": "2024-11-05",
             "capabilities": {},
-            "clientInfo": {"name": "jprof-jmh-probe", "version": "0.1.0"}
+            "clientInfo": {"name": "jprof-jmh-probe", "version": "0.2.0"}
         }),
     )?;
     let protocol = init["protocolVersion"]
