@@ -23,7 +23,7 @@ The normative data contracts remain in [SPEC.md](../SPEC.md).
 | Generic native process | CPU/off-CPU stacks, PMU/IPC, cache-line contention, scheduler handoff | application-level latency unless the app exposes markers |
 | DPDK | CPU stacks for EAL/PMD threads, PMU/IPC, c2c ring-buffer false sharing | per-packet/burst/queue latency, descriptor and drop counters, PMD/NIC tracepoints |
 | AF_XDP | CPU/off-CPU stacks, PMU, c2c, scheduler handoff when the consumer blocks | `xsk_*`/XDP/NAPI latency, per-packet queue latency, busy-poll handoff |
-| IPC (process-to-process) | up to 16 PIDs on one timeline, producer wakeup → consumer switch latency, c2c shared-memory rings | application enqueue/dequeue or per-message latency, queue depth, backpressure |
+| IPC ring / channel between two apps | up to 16 PIDs on one timeline, producer wakeup → consumer switch latency, c2c shared-memory rings | application enqueue/dequeue or per-message latency, ring occupancy, queue depth, backpressure |
 
 PMU and `perf c2c` are host-dependent. In a VM they often return
 `available:false` with a reason; jprof does not substitute zero.
@@ -141,18 +141,45 @@ For shared-memory IPC, use `jprof c2c` on both PIDs to find cache lines being
 bounced between producer and consumer. This is often the more actionable signal
 for ring-buffer throughput than scheduler handoff.
 
-What is **not** available:
+### Ring between two applications
 
-- application-level enqueue/dequeue timestamps or per-message end-to-end
-  latency,
-- queue depth, backpressure, bytes/messages in flight,
-- a mapping from a handoff to a particular queue or message,
-- exact attribution when the consumer is already runnable or spinning.
+For a shared-memory SPSC/MPSC ring between two apps, the current release gives
+you three independent views:
 
-If per-message latency is required, the application needs markers. The usual
-options are USDT probes or stable noinline functions that BPF uprobes can
-attach to; jprof does not currently define or consume an application marker
-ABI.
+1. **CPU/off-CPU stacks for both apps** — the producer's enqueue path, the
+   consumer's dequeue path, and any spin/wait loop. Run with repeated `--pid`
+   so both processes are in one session.
+2. **`perf c2c` HITM rows** — find the cache line containing the ring head,
+   tail, sequence counters or hot slot metadata that both apps keep
+   invalidating. This is sampled contention evidence, not a per-message trace.
+3. **Producer wakeup → consumer switch** — only if the consumer actually
+   sleeps and is woken (futex, eventfd, pipe, socket, condvar). It measures
+   scheduler handoff latency, not ring residence time.
+
+```sh
+jprof record --pid "$PRODUCER" --pid "$CONSUMER" --duration 10 \
+  --db /tmp/jprof-ring.db --label ring
+jprof c2c --pid "$PRODUCER" --pid "$CONSUMER" --duration 3 \
+  --db /tmp/jprof-ring.db --label ring-c2c
+```
+
+A lock-free ring with both sides busy-spinning will produce **zero**
+`get_handoffs` rows. That is expected: no `sched_wakeup`/`sched_switch` pair
+exists. It does not mean the capture failed.
+
+What is still missing for rings:
+
+- enqueue/dequeue timestamps and per-message ring residence time,
+- ring occupancy, head/tail distance, wrap count, backpressure,
+- dropped/full/empty events,
+- a message or slot identifier tying a wakeup to a specific ring entry.
+
+Measuring those requires application markers at enqueue/dequeue (USDT, or
+stable noinline functions for uprobes) plus a correlation key such as a
+sequence number or ring slot. jprof does not currently define that marker ABI.
+For a Java ring library, the same information needs either a JFR custom event
+or a JVMTI/native marker; jprof's current JFR support does not ingest custom
+application events.
 
 ## Instructions per cycle (also abbreviated IPC)
 

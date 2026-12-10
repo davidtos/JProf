@@ -64,7 +64,7 @@ handoff apply to native processes as well.
 | io_uring | submit → complete latency, histograms, outliers, block-I/O stitching | block latency when issued by io-wq/filesystem kworkers |
 | DPDK | CPU stacks, PMU/IPC, c2c ring-buffer false sharing | per-packet/burst/queue latency, descriptor/drop counters, PMD/NIC probes |
 | AF_XDP | CPU/off-CPU stacks, PMU, c2c, scheduler handoff when the consumer sleeps | `xsk_*`/XDP/NAPI probes, per-packet queue latency, busy-poll handoff |
-| IPC (process-to-process) | up to 16 PIDs on one timeline, producer wakeup → consumer switch, c2c rings | application enqueue/dequeue or per-message latency, queue depth, backpressure |
+| IPC ring / channel between two apps | up to 16 PIDs on one timeline, producer wakeup → consumer switch, c2c shared-memory rings | application enqueue/dequeue or per-message latency, ring occupancy, queue depth, backpressure |
 
 For DPDK/AF_XDP, the current release gives you CPU, off-CPU (only when the
 thread blocks), PMU and cache-line contention evidence. It does **not** invent
