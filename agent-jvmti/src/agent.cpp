@@ -7,6 +7,15 @@
 //     type 2 METHOD_LOAD  (CompiledMethodLoad, with JVMTI_CMLR_INLINE_INFO)
 //     type 3 METHOD_UNLOAD
 //     type 4 METHOD_ENTER (optional Java-boundary breakpoint capture; extension)
+//     type 5 METHOD_CODE  (compiled machine-code bytes; extension)
+//
+// Agent options:
+//   break=Class.method[;Class.method...]  Java-boundary breakpoint capture
+//   include=pkg[;pkg...]                  only dump code for these class/package
+//                                         prefixes (default: non-JDK methods)
+//   filter=pkg[;pkg...]                   only profile a JVM whose main class
+//                                         (or -jar path) matches one of these;
+//                                         wrapper JVMs disable the agent
 //
 // All integers are little-endian. Every record is serialized into a complete
 // buffer and written under one mutex, because HotSpot invokes
@@ -24,6 +33,7 @@
 #include <jvmti.h>
 #include <jvmticmlr.h>
 
+#include <cctype>
 #include <cerrno>
 #include <cinttypes>
 #include <cstdio>
@@ -37,6 +47,7 @@
 
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -47,11 +58,29 @@ jvmtiEnv *g_jvmti = nullptr;
 int g_fd = -1;
 bool g_write_failed = false;
 std::unordered_set<uintptr_t> g_methods;
+std::unordered_map<uintptr_t, std::string> g_method_classes;
+
+// Code dumping is enabled for application methods by default.  An explicit
+// `include=` list narrows it to those class/package prefixes.  `filter=` is a
+// wrapper-JVM skip list: when this JVM's main class (or -jar path) matches, the
+// agent never opens /tmp/jprof-<pid>.jitbin at all.
+std::vector<std::string> g_include_prefixes;
+std::vector<std::string> g_filter_prefixes;
+bool g_code_budget_exhausted = false;
+size_t g_code_bytes_written = 0;
+std::unordered_set<uintptr_t> g_code_dumped;
 
 constexpr uint8_t kRecMethodDef = 1;
 constexpr uint8_t kRecMethodLoad = 2;
 constexpr uint8_t kRecMethodUnload = 3;
 constexpr uint8_t kRecMethodEnter = 4;
+constexpr uint8_t kRecMethodCode = 5;
+
+// Machine-code dump bounds.  The default filter already excludes JDK classes;
+// these caps keep a long-running JIT-heavy process from filling /tmp.
+constexpr jint kMaxCodeBytesPerRegion = 256 * 1024;
+constexpr size_t kMaxCodeBytesTotal = 16 * 1024 * 1024;
+constexpr size_t kMaxCodeMethods = 4096;
 
 // Maximum Java frames captured per breakpoint. GetStackTrace returns frames
 // top-first; the symbolizer reverses them to the folded bottom->top order.
@@ -97,6 +126,234 @@ void log_jvmti_error(const char *what, jvmtiError error) {
     }
 }
 
+bool starts_with(const std::string &text, const std::string &prefix) {
+    return text.size() >= prefix.size() &&
+           text.compare(0, prefix.size(), prefix) == 0;
+}
+
+std::string trim_ascii(const std::string &value) {
+    const size_t first = value.find_first_not_of(" \t\r\n");
+    if (first == std::string::npos) {
+        return std::string();
+    }
+    const size_t last = value.find_last_not_of(" \t\r\n");
+    return value.substr(first, last - first + 1);
+}
+
+// True when the comma at `comma` begins another `key=` agent option rather
+// than being part of a prefix list.
+bool comma_starts_option(const std::string &text, size_t comma) {
+    size_t pos = comma + 1;
+    if (pos >= text.size()) {
+        return false;
+    }
+    const unsigned char first = static_cast<unsigned char>(text[pos]);
+    if (!std::isalpha(first) && first != '_') {
+        return false;
+    }
+    while (pos < text.size()) {
+        const unsigned char c = static_cast<unsigned char>(text[pos]);
+        if (!std::isalnum(c) && c != '_' && c != '-') {
+            break;
+        }
+        ++pos;
+    }
+    return pos < text.size() && text[pos] == '=';
+}
+
+void split_prefix_list(const std::string &value, std::vector<std::string> &out) {
+    size_t start = 0;
+    while (start <= value.size()) {
+        size_t stop = value.find_first_of(";,", start);
+        if (stop == std::string::npos) {
+            stop = value.size();
+        }
+        std::string item = trim_ascii(value.substr(start, stop - start));
+        for (char &c : item) {
+            if (c == '/') {
+                c = '.';
+            }
+        }
+        if (!item.empty()) {
+            bool duplicate = false;
+            for (const auto &existing : out) {
+                if (existing == item) {
+                    duplicate = true;
+                    break;
+                }
+            }
+            if (!duplicate) {
+                out.push_back(item);
+            }
+        }
+        start = stop == std::string::npos ? value.size() + 1 : stop + 1;
+    }
+}
+
+// Parse `include=` / `filter=` values.  Values may be separated by ';' or ',';
+// a comma only ends the value when the following token is another `key=`.
+void parse_prefix_option(const std::string &text, const char *key,
+                         std::vector<std::string> &out) {
+    const std::string needle(key);
+    size_t pos = 0;
+    while ((pos = text.find(needle, pos)) != std::string::npos) {
+        pos += needle.size();
+        size_t end = pos;
+        while (end < text.size()) {
+            if (text[end] == ',' && comma_starts_option(text, end)) {
+                break;
+            }
+            ++end;
+        }
+        split_prefix_list(text.substr(pos, end - pos), out);
+        pos = end;
+    }
+}
+
+bool is_jdk_class(const std::string &class_name) {
+    static const char *kExcluded[] = {
+        "java.",          "javax.",       "jdk.",         "sun.",
+        "com.sun.",       "oracle.",      "jdk.internal.", "java/lang/",
+    };
+    for (const char *prefix : kExcluded) {
+        if (starts_with(class_name, prefix)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool should_dump_code(const std::string &class_name) {
+    if (class_name.empty() || class_name[0] == '[') {
+        return false;
+    }
+    if (!g_include_prefixes.empty()) {
+        for (const auto &prefix : g_include_prefixes) {
+            if (starts_with(class_name, prefix)) {
+                return true;
+            }
+        }
+        return false;
+    }
+    return !is_jdk_class(class_name);
+}
+
+// Read NUL-separated /proc/self/cmdline and return the JVM's main class or
+// -jar path.  JVM options (including -cp/-classpath values) are skipped.
+std::string jvm_main_target() {
+    FILE *file = std::fopen("/proc/self/cmdline", "rb");
+    if (file == nullptr) {
+        return std::string();
+    }
+    std::string data;
+    char buffer[4096];
+    size_t read = 0;
+    while ((read = std::fread(buffer, 1, sizeof(buffer), file)) > 0) {
+        data.append(buffer, read);
+    }
+    std::fclose(file);
+
+    std::vector<std::string> args;
+    size_t start = 0;
+    while (start < data.size()) {
+        size_t end = data.find('\0', start);
+        if (end == std::string::npos) {
+            end = data.size();
+        }
+        if (end > start) {
+            args.push_back(data.substr(start, end - start));
+        }
+        start = end + 1;
+    }
+    if (args.size() <= 1) {
+        return std::string();
+    }
+    for (size_t i = 1; i < args.size(); ++i) {
+        const std::string &arg = args[i];
+        if (arg == "-jar" || arg == "--jar") {
+            if (i + 1 < args.size()) {
+                return args[i + 1];
+            }
+            return std::string();
+        }
+        if (arg == "-cp" || arg == "-classpath" || arg == "--class-path") {
+            ++i; // skip the classpath value
+            continue;
+        }
+        if (!arg.empty() && arg[0] == '-') {
+            continue;
+        }
+        // First non-option token after the launcher options is the main class.
+        return arg;
+    }
+    return std::string();
+}
+
+// `filter=` is a positive main-class/package selector: when it is set, only a
+// JVM whose main class (or -jar path) matches a prefix keeps the agent enabled.
+// Wrapper JVMs (Gradle/Maven daemons) launched through JAVA_TOOL_OPTIONS fail
+// the test and exit the agent before any jitbin is created.
+bool jvm_allowed_by_filter() {
+    if (g_filter_prefixes.empty()) {
+        return true;
+    }
+    const std::string target = jvm_main_target();
+    if (target.empty()) {
+        std::fprintf(stderr,
+                     "[jprof-agent] filter is set but the JVM main class could not "
+                     "be determined from /proc/self/cmdline; agent disabled "
+                     "(no jitbin written)\n");
+        return false;
+    }
+    std::string basename = target;
+    const size_t slash = basename.find_last_of('/');
+    if (slash != std::string::npos) {
+        basename = basename.substr(slash + 1);
+    }
+    // `filter=org.gradle` is a positive main-class selector; `filter=!org.gradle`
+    // is an explicit exclusion.  Both forms are useful: a positive filter keeps
+    // only the real target, an exclusion drops a known wrapper while profiling
+    // everything else.
+    bool has_positive = false;
+    bool matched_positive = false;
+    for (const auto &raw : g_filter_prefixes) {
+        const bool exclude = !raw.empty() && raw[0] == '!';
+        const std::string prefix = exclude ? raw.substr(1) : raw;
+        if (prefix.empty()) {
+            continue;
+        }
+        const bool matched =
+            starts_with(target, prefix) || starts_with(basename, prefix);
+        if (exclude) {
+            if (matched) {
+                std::fprintf(stderr,
+                             "[jprof-agent] filter=!%s matched JVM main target %s; "
+                             "wrapper JVM skipped (no jitbin written)\n",
+                             prefix.c_str(), target.c_str());
+                return false;
+            }
+            continue;
+        }
+        has_positive = true;
+        if (matched) {
+            matched_positive = true;
+        }
+    }
+    if (has_positive && !matched_positive) {
+        std::fprintf(stderr,
+                     "[jprof-agent] filter did not match JVM main target %s; "
+                     "wrapper JVM skipped (no jitbin written)\n",
+                     target.c_str());
+        return false;
+    }
+    if (matched_positive) {
+        std::fprintf(stderr, "[jprof-agent] filter matched JVM main target %s; "
+                             "agent enabled\n",
+                     target.c_str());
+    }
+    return true;
+}
+
 // Parse `break=Class.method[;Class.method...]` out of the Agent_OnLoad options.
 //
 // The value may be separated by semicolons (the documented form) or commas;
@@ -108,6 +365,8 @@ void parse_agent_options(const char *options) {
         return;
     }
     const std::string text(options);
+    parse_prefix_option(text, "include=", g_include_prefixes);
+    parse_prefix_option(text, "filter=", g_filter_prefixes);
     const std::string key = "break=";
     size_t pos = 0;
     while ((pos = text.find(key, pos)) != std::string::npos) {
@@ -183,6 +442,18 @@ void parse_agent_options(const char *options) {
     for (const auto &target : g_breakpoint_targets) {
         std::fprintf(stderr, "[jprof-agent] breakpoint target: %s.%s\n",
                      target.class_name.c_str(), target.method_name.c_str());
+    }
+    if (!g_include_prefixes.empty()) {
+        for (const auto &prefix : g_include_prefixes) {
+            std::fprintf(stderr, "[jprof-agent] code dump include: %s\n",
+                         prefix.c_str());
+        }
+    }
+    if (!g_filter_prefixes.empty()) {
+        for (const auto &prefix : g_filter_prefixes) {
+            std::fprintf(stderr, "[jprof-agent] main-class filter: %s\n",
+                         prefix.c_str());
+        }
     }
 }
 
@@ -584,6 +855,7 @@ void ensure_method_def_locked(jmethodID method) {
     }
 
     emit_record_locked(kRecMethodDef, payload);
+    g_method_classes[raw] = info.class_name;
     g_methods.insert(raw);
 }
 
@@ -660,12 +932,76 @@ void on_compiled_method_load(jvmtiEnv *jvmti_env, jmethodID method,
     payload.insert(payload.end(), pc_payload.begin(), pc_payload.end());
 
     emit_record_locked(kRecMethodLoad, payload);
+
+    // Machine-code bytes are written as an additive METHOD_CODE record right
+    // after the METHOD_LOAD that describes the region.  The default policy
+    // keeps /tmp bounded: only application (non-JDK) methods, include= narrows
+    // it further, and both per-region and total byte budgets apply.
+    const uintptr_t method_raw = reinterpret_cast<uintptr_t>(method);
+    const auto class_it = g_method_classes.find(method_raw);
+    if (class_it == g_method_classes.end() || !should_dump_code(class_it->second)) {
+        return;
+    }
+    const uintptr_t code_raw = reinterpret_cast<uintptr_t>(code_addr);
+    const size_t bytes = code_size > 0 ? static_cast<size_t>(code_size) : 0;
+    if (code_raw == 0 || bytes == 0) {
+        return;
+    }
+    if (bytes > static_cast<size_t>(kMaxCodeBytesPerRegion)) {
+        static bool logged_region_cap = false;
+        if (!logged_region_cap) {
+            logged_region_cap = true;
+            std::fprintf(stderr,
+                         "[jprof-agent] code dump skipped a %zu-byte region "
+                         "(per-region cap %d); larger methods stay symbolized "
+                         "but not disassembled\n",
+                         bytes, static_cast<int>(kMaxCodeBytesPerRegion));
+        }
+        return;
+    }
+    if (g_code_dumped.count(code_raw) != 0) {
+        return;
+    }
+    if (g_code_dumped.size() >= kMaxCodeMethods) {
+        if (!g_code_budget_exhausted) {
+            g_code_budget_exhausted = true;
+            std::fprintf(stderr,
+                         "[jprof-agent] code dump method cap reached (%zu); "
+                         "further compiled methods get PC maps only\n",
+                         kMaxCodeMethods);
+        }
+        return;
+    }
+    if (g_code_bytes_written + bytes > kMaxCodeBytesTotal) {
+        if (!g_code_budget_exhausted) {
+            g_code_budget_exhausted = true;
+            std::fprintf(stderr,
+                         "[jprof-agent] code dump byte budget reached (%zu bytes); "
+                         "further compiled methods get PC maps only\n",
+                         kMaxCodeBytesTotal);
+        }
+        return;
+    }
+
+    std::vector<uint8_t> code_payload;
+    code_payload.reserve(12 + bytes);
+    put_u64(code_payload, static_cast<uint64_t>(code_raw));
+    put_u32(code_payload, static_cast<uint32_t>(bytes));
+    const auto *start = reinterpret_cast<const uint8_t *>(code_addr);
+    code_payload.insert(code_payload.end(), start, start + bytes);
+    emit_record_locked(kRecMethodCode, code_payload);
+    g_code_bytes_written += bytes;
+    g_code_dumped.insert(code_raw);
 }
 
 void on_compiled_method_unload(jvmtiEnv *jvmti_env, jmethodID method,
                                const void *code_addr) {
     (void)jvmti_env;
     std::lock_guard<std::mutex> lock(g_mutex);
+
+    // Allow a future compilation at the same (reused) code address to dump its
+    // own bytes; the byte budget itself is intentionally monotonic.
+    g_code_dumped.erase(reinterpret_cast<uintptr_t>(code_addr));
 
     std::vector<uint8_t> payload;
     put_u64(payload, mono_now_ns());
@@ -765,6 +1101,10 @@ extern "C" JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM *vm, char *options,
 
     parse_agent_options(options);
 
+    if (!jvm_allowed_by_filter()) {
+        return JNI_OK;
+    }
+
     if (vm->GetEnv(reinterpret_cast<void **>(&g_jvmti), JVMTI_VERSION_1_2) !=
             JNI_OK ||
         g_jvmti == nullptr) {
@@ -834,6 +1174,12 @@ extern "C" JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM *vm, char *options,
     std::fprintf(stderr,
                  "[jprof-agent] capturing compiled-method/inline events to %s",
                  path);
+    if (!g_include_prefixes.empty()) {
+        std::fprintf(stderr, " (code include=%zu prefix(es))",
+                     g_include_prefixes.size());
+    } else {
+        std::fprintf(stderr, " (code: non-JDK application methods only)");
+    }
     if (!g_breakpoint_targets.empty()) {
         std::fprintf(stderr, " (+%zu Java-boundary breakpoint target(s))",
                      g_breakpoint_targets.size());

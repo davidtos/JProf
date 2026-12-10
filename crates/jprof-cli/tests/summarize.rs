@@ -8,8 +8,8 @@ use std::process::Command;
 
 use jprof_common::{
     create_session, finish_session, insert_folded_stacks, insert_handoff_latency, open_db,
-    parse_jfr_summary_with_execution, EnvSnapshot, FoldedStackRow, HandoffLatencyRow, JfrCapture,
-    JfrPidCapture, HANDOFF_BUCKETS,
+    parse_jfr_custom_series, parse_jfr_summary_with_execution, EnvSnapshot, FoldedStackRow,
+    HandoffLatencyRow, JfrCapture, JfrPidCapture, JfrSeriesSpec, HANDOFF_BUCKETS,
 };
 
 fn test_env() -> EnvSnapshot {
@@ -46,6 +46,22 @@ fn summarize_prints_aggregated_stacks_and_dropped_events() {
             summary: depth.clone(),
         }];
         jfr.summary = depth;
+        let series_spec = JfrSeriesSpec {
+            name: "backlog".into(),
+            event: "com.example.QueueEnqueue".into(),
+            field: "occupancy".into(),
+            group_by: Some("queue".into()),
+            bucket_ms: Some(100),
+        };
+        jfr.summary.custom_series = parse_jfr_custom_series(
+            include_str!("../../../crates/jprof-common/tests/fixtures/jfr-custom-events.json"),
+            std::slice::from_ref(&series_spec),
+            1_000_000_000,
+        )
+        .unwrap();
+        jfr.custom_series_requested = vec![series_spec];
+        jfr.custom_series_available = true;
+        jfr.custom_series_reason = Some("parsed 2 series samples".into());
         let config = serde_json::json!({"command": "test", "jfr": jfr.to_json()});
         let session = create_session(
             &mut conn,
@@ -118,6 +134,14 @@ fn summarize_prints_aggregated_stacks_and_dropped_events() {
     assert!(stdout.contains("pkg.C.m(C.java:1)"), "{stdout}");
     assert!(stdout.contains("[cpu] rows=1 samples=30"), "{stdout}");
     assert!(stdout.contains("[off_cpu] rows=1 samples=2"), "{stdout}");
+    assert!(
+        stdout.contains("[jfr] custom_series: available=true"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("[jfr] custom_series_group: backlog/ring-0 count=2"),
+        "{stdout}"
+    );
     assert!(stdout.contains("dropped_events  = 7"), "{stdout}");
     assert!(stdout.contains("target_pids     = [4242]"), "{stdout}");
     assert!(stdout.contains("[handoffs] pairs=1 count=3"), "{stdout}");

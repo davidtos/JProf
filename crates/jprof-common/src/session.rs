@@ -1,5 +1,7 @@
 //! Session row creation and read-back.
 
+use std::collections::BTreeMap;
+
 use anyhow::{bail, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::Value;
@@ -157,6 +159,82 @@ pub fn load_env_snapshot(conn: &Connection, session_id: &str) -> Result<EnvSnaps
         Some(snapshot) => Ok(snapshot),
         None => bail!("env_snapshot for session {session_id} not found"),
     }
+}
+
+/// Insert or replace one additive metadata value for a session.
+///
+/// `key` names the consumer (`hardware`, `jmh`, ...).  The value is stored as
+/// canonical JSON so readers never have to know a per-key schema.
+pub fn upsert_session_metadata(
+    conn: &Connection,
+    session_id: &str,
+    key: &str,
+    value: &Value,
+) -> Result<()> {
+    if key.trim().is_empty() {
+        bail!("session metadata key must not be empty");
+    }
+    conn.execute(
+        "INSERT INTO session_metadata (session_id, key, value_json, updated_mono_ns)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(session_id, key) DO UPDATE SET
+             value_json = excluded.value_json,
+             updated_mono_ns = excluded.updated_mono_ns",
+        params![session_id, key, value.to_string(), mono_now_ns()],
+    )
+    .with_context(|| format!("upserting session metadata {key} for {session_id}"))?;
+    Ok(())
+}
+
+/// Load one additive metadata value; `None` means it was never recorded.
+pub fn load_session_metadata_value(
+    conn: &Connection,
+    session_id: &str,
+    key: &str,
+) -> Result<Option<Value>> {
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT value_json FROM session_metadata WHERE session_id = ?1 AND key = ?2",
+            params![session_id, key],
+            |row| row.get(0),
+        )
+        .optional()
+        .with_context(|| format!("loading session metadata {key} for {session_id}"))?;
+    match raw {
+        None => Ok(None),
+        Some(raw) => {
+            let value = serde_json::from_str(&raw)
+                .with_context(|| format!("parsing session metadata {key} for {session_id}"))?;
+            Ok(Some(value))
+        }
+    }
+}
+
+/// Load every additive metadata value for a session, keyed by metadata key.
+pub fn load_session_metadata(
+    conn: &Connection,
+    session_id: &str,
+) -> Result<BTreeMap<String, Value>> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT key, value_json FROM session_metadata
+             WHERE session_id = ?1 ORDER BY key",
+        )
+        .context("preparing session_metadata query")?;
+    let rows = stmt
+        .query_map(params![session_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .with_context(|| format!("querying session_metadata for {session_id}"))?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .context("reading session_metadata rows")?;
+    let mut metadata = BTreeMap::new();
+    for (key, raw) in rows {
+        let value = serde_json::from_str(&raw)
+            .with_context(|| format!("parsing session metadata {key} for {session_id}"))?;
+        metadata.insert(key, value);
+    }
+    Ok(metadata)
 }
 
 /// One row for the `methods` table.

@@ -1,3 +1,5 @@
+#![recursion_limit = "256"]
+
 //! `jprof-common` — shared data contracts for the jprof collector.
 //!
 //! This crate owns:
@@ -9,6 +11,7 @@
 //! Wire formats (the JVMTI binary log and daemon IPC) are deliberately not
 //! `#[repr(C)]` transmutations; they are encoded explicitly, byte by byte.
 
+pub mod asm;
 pub mod c2c;
 pub mod clock;
 pub mod cpu_accounting;
@@ -19,11 +22,17 @@ pub mod env;
 pub mod handoff;
 pub mod jfr;
 pub mod jfr_custom;
+pub mod jfr_series;
 pub mod pmu;
 pub mod session;
 pub mod targets;
 pub mod uring;
 
+pub use asm::{
+    count_method_asm, insert_method_asm, load_method_asm, load_method_asm_summaries,
+    normalize_method_key, session_has_method_asm, MethodAsmRow, MAX_ASM_INSTRUCTIONS_PERSISTED,
+    MAX_METHOD_ASM_ROWS,
+};
 pub use c2c::{
     annotate_mappings, c2c_config_json, c2c_config_value, capture_c2c, detect_c2c_availability,
     detect_c2c_with, insert_c2c_hotspots, load_c2c_hotspots, parse_c2c_report,
@@ -53,7 +62,7 @@ pub use custom_probe::{
 };
 pub use db::{init_schema, open_db};
 pub use diff::{diff_sessions, STACK_KINDS};
-pub use env::EnvSnapshot;
+pub use env::{parse_cpu_list, read_affinity, EnvSnapshot, HardwareSnapshot};
 pub use handoff::{
     bucket_bounds as handoff_bucket_bounds, bucket_index as handoff_bucket_index,
     insert_handoff_latency, load_handoff_latency, percentile_ns as handoff_percentile_ns,
@@ -81,13 +90,20 @@ pub use jfr_custom::{
     MAX_JFR_PAIR_EVENTS, MAX_JFR_PAIR_INFLIGHT, MAX_JFR_PAIR_KEY_FIELDS, MAX_JFR_PAIR_OUTLIERS,
     MAX_JFR_PAIR_SPECS,
 };
+pub use jfr_series::{
+    normalize_jfr_series_specs, parse_jfr_custom_series, JfrSeriesBucket, JfrSeriesGroup,
+    JfrSeriesSpec, JfrSeriesSummary, DEFAULT_JFR_SERIES_BUCKET_MS, MAX_JFR_SERIES_BUCKETS,
+    MAX_JFR_SERIES_BUCKET_MS, MAX_JFR_SERIES_EVENTS, MAX_JFR_SERIES_GROUPS, MAX_JFR_SERIES_SPECS,
+    MIN_JFR_SERIES_BUCKET_MS, OTHER_GROUP,
+};
 pub use pmu::{
     load_pmu_window, persist_pmu_window, pmu_config_from_json, PerfEventAttr, PmuAvailability,
     PmuCapture, PmuCounter, PmuCounterStatus, PmuCounters, PmuSession, PmuWindowRow,
 };
 pub use session::{
     create_session, create_session_at, finish_session, insert_folded_stacks, insert_methods,
-    load_env_snapshot, load_folded_stacks, load_session, FoldedStackRow, MethodRow, SessionRecord,
+    load_env_snapshot, load_folded_stacks, load_session, load_session_metadata,
+    load_session_metadata_value, upsert_session_metadata, FoldedStackRow, MethodRow, SessionRecord,
 };
 pub use targets::{
     expand_process_group, normalize_target_pids, parse_proc_stat_pgrp, process_alive,

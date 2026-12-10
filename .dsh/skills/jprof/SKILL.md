@@ -51,7 +51,7 @@ If `/run` is not writable, use any writable socket path and pass the same
 connect; `jprof mcp` itself needs no capabilities. The MCP client launches
 `jprof mcp` as a stdio server and speaks newline-delimited JSON-RPC 2.0.
 
-## Tools (24)
+## Tools (25)
 
 Capture:
 - `configure_probes(pid?|pids?|pgid?, sample_hz?, tids?, enable_offcpu?, enable_uring?, enable_block_io?, enable_futex?, uring_min_latency_us?)`
@@ -64,11 +64,12 @@ Inspect:
 - `get_session_details(session_id)` — best first call; includes env, PMU, JFR,
   folded totals, PSI, handoffs, io_uring summary/outliers, c2c, method count.
 - `get_overview`, `get_folded_stacks(kind, thread_filter?, frame_prefix?, min_pct?)`
+  (`kind` also accepts `jfr_cpu` for JEP 509 CPU-time stacks)
 - `get_pmu`, `get_jfr`, `get_handoffs`, `get_syscalls`, `get_cpu_accounting`,
-  `get_psi`, `get_methods`
+  `get_psi`, `get_methods`, `get_method_asm(session_id, method)`
   (`get_jfr` includes `execution_samples`, `allocation_samples`,
-  `monitor_enter`, `virtual_thread_pinned`, `heap`, `custom_events` and
-  `custom_pairs`)
+  `monitor_enter`, `virtual_thread_pinned`, `heap`, `custom_events`,
+  `custom_pairs` and `custom_series`)
 - `get_custom_probes`, `get_custom_probe_stacks`, `get_custom_probe_histograms`,
   `get_custom_probe_latency`, `get_custom_probe_outliers`
 - `get_uring_outliers(limit?, offset?)`, `get_outlier_stacks`
@@ -103,15 +104,17 @@ Inspect:
 
 1. `get_session_details(session_id)` for the complete bounded picture.
 2. `get_overview` for KPIs and top threads.
-3. `get_folded_stacks(kind:"cpu"|"off_cpu"|"futex", min_pct:0.5)` for hot
+3. `get_folded_stacks(kind:"cpu"|"off_cpu"|"futex"|"jfr_cpu", min_pct:0.5)` for hot
    stacks; `[inlined]` and `file:line` are intentional.
 4. `get_outlier_stacks` / `get_uring_outliers` for slow I/O; check
    `submit_stack_source` and `submit_stack_sources` (BPF vs JVMTI entry).
 5. `get_jfr` for Java self/inclusive methods, execution stacks, allocation
    sites, monitor contention, virtual-thread pinning, heap/live-memory and
    old-object leak suspects, generic `custom_events` from
-   `jfr_events`/`--jfr-event`, and configurable `custom_pairs` from
-   `jfr_pairs`/`--jfr-pair-spec` when the native stack is incomplete.
+   `jfr_events`/`--jfr-event`, configurable `custom_pairs` from
+   `jfr_pairs`/`--jfr-pair-spec`, and per-group `custom_series` from
+   `jfr_series`/`--jfr-series` for occupancy/backpressure when the native
+   stack is incomplete.
    `available:false` on a channel is a real answer with a reason.
 6. `get_pmu`, `get_cpu_accounting`, `get_handoffs`, `get_psi` for hardware/IPC,
    OS CPU/context-switch, IPC-handoff and PSI data.

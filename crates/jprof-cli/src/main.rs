@@ -6,7 +6,10 @@
 mod doctor;
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::Command as StdCommand;
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
@@ -20,12 +23,13 @@ use jprof_common::{
     load_custom_probe_histograms, load_custom_probe_latency, load_custom_probe_outliers,
     load_custom_probe_pair_threads, load_custom_probes, load_env_snapshot, load_folded_stacks,
     load_handoff_latency, load_pmu_window, load_session, load_thread_cpu, mono_now_ns,
-    normalize_jfr_event_names, normalize_jfr_pair_specs, normalize_target_pids, open_db,
-    persist_pmu_window, replace_c2c_hotspots, require_alive, session_target_pids,
-    thread_cpu_totals, update_session_c2c_config, wall_iso8601_now, CpuAccountingSession,
-    CustomProbeSpec, EnvSnapshot, JfrCapture, JfrPairSpec, JfrSession, PmuSession, SessionRecord,
+    normalize_jfr_event_names, normalize_jfr_pair_specs, normalize_jfr_series_specs,
+    normalize_target_pids, open_db, persist_pmu_window, replace_c2c_hotspots, require_alive,
+    session_target_pids, thread_cpu_totals, update_session_c2c_config, upsert_session_metadata,
+    wall_iso8601_now, CpuAccountingSession, CustomProbeSpec, EnvSnapshot, HardwareSnapshot,
+    JfrCapture, JfrPairSpec, JfrSeriesSpec, JfrSession, PmuSession, SessionRecord,
     DEFAULT_C2C_CAPTURE_SECS, MAX_C2C_CAPTURE_SECS, MAX_CUSTOM_PROBES, MAX_JFR_METHODS,
-    MAX_JFR_PAIR_SPECS,
+    MAX_JFR_PAIR_SPECS, MAX_JFR_SERIES_SPECS,
 };
 use jprof_daemon::pipeline::{
     build_custom_probe_rows, build_folded_rows, build_handoff_rows, build_uring_histogram_rows,
@@ -64,6 +68,8 @@ enum Command {
     C2c(C2cArgs),
     /// Check this host and JVM toolchain for a bare-metal validation run.
     Doctor(DoctorArgs),
+    /// Run a command under the JVMTI agent and capture it through the daemon.
+    Run(RunArgs),
 }
 
 #[derive(Debug, Args)]
@@ -182,6 +188,12 @@ struct RecordArgs {
     #[arg(long = "jfr-pair-spec", action = clap::ArgAction::Append, value_name = "PATH")]
     jfr_pair_spec: Vec<PathBuf>,
 
+    /// JSON file with bounded numeric time-series specs (array, or an object
+    /// with a `series` array). Requires --jfr. Each spec names an event, a
+    /// numeric field, an optional `group_by` field and an optional bucket_ms.
+    #[arg(long = "jfr-series", action = clap::ArgAction::Append, value_name = "PATH")]
+    jfr_series: Vec<PathBuf>,
+
     /// Attach io_uring tracepoints and aggregate completion latency.
     #[arg(long)]
     uring: bool,
@@ -277,6 +289,47 @@ struct DoctorArgs {
 }
 
 #[derive(Debug, Args)]
+struct RunArgs {
+    /// Capture duration in seconds (1..=60).
+    #[arg(long, default_value_t = 10)]
+    duration: u64,
+
+    /// Seconds to wait after spawning the child before capture starts
+    /// (JVM startup / benchmark warmup; fractional values are accepted).
+    #[arg(long, default_value_t = 0.0)]
+    delay: f64,
+
+    /// Only profile a JVM whose main class/package matches this prefix via the
+    /// agent `filter=` option. Wrapper JVMs launched under JAVA_TOOL_OPTIONS
+    /// (Gradle/Maven daemons) then disable the agent without writing a
+    /// .jitbin, e.g. --filter com.example.Bench.
+    #[arg(long, value_name = "PKG")]
+    filter: Option<String>,
+
+    /// Optional human-readable session label.
+    #[arg(long, value_name = "NAME")]
+    label: Option<String>,
+
+    /// Daemon Unix socket used to start the capture.
+    #[arg(long, default_value = jprof_daemon::DEFAULT_SOCKET, value_name = "PATH")]
+    socket: PathBuf,
+
+    /// JVMTI agent .so injected through JAVA_TOOL_OPTIONS. Defaults to
+    /// $JPROF_AGENT, then /usr/local/lib/jprof/libjprof_agent.so.
+    #[arg(long, value_name = "PATH")]
+    agent: Option<PathBuf>,
+
+    /// Print the capture result as one JSON line instead of the terminal
+    /// summary.
+    #[arg(long)]
+    json: bool,
+
+    /// Command to run, after `--`, e.g. `jprof run -- java -jar bench.jar`.
+    #[arg(last = true, required = true, value_name = "COMMAND")]
+    command: Vec<String>,
+}
+
+#[derive(Debug, Args)]
 struct McpArgs {
     /// Unix domain socket of a running `jprof daemon`.
     #[arg(long, default_value = jprof_daemon::DEFAULT_SOCKET, value_name = "PATH")]
@@ -342,6 +395,7 @@ fn main() -> Result<()> {
         Command::Diff(args) => run_diff(args),
         Command::C2c(args) => run_c2c(args),
         Command::Doctor(args) => run_doctor(args),
+        Command::Run(args) => run_run(args),
     }
 }
 
@@ -370,6 +424,290 @@ fn run_doctor(args: DoctorArgs) -> Result<()> {
     Ok(())
 }
 
+/// Default installed agent path; `--agent` or `$JPROF_AGENT` override it for
+/// in-tree development.
+const DEFAULT_AGENT_PATH: &str = "/usr/local/lib/jprof/libjprof_agent.so";
+
+/// Minimal newline-delimited JSON-RPC client for the daemon socket.
+struct DaemonRpc {
+    reader: BufReader<UnixStream>,
+    writer: UnixStream,
+    next_id: u64,
+}
+
+impl DaemonRpc {
+    fn connect(path: &Path) -> Result<Self> {
+        let stream = UnixStream::connect(path)
+            .with_context(|| format!("connecting to jprof daemon at {}", path.display()))?;
+        let reader = BufReader::new(stream.try_clone().context("cloning daemon socket")?);
+        Ok(Self {
+            reader,
+            writer: stream,
+            next_id: 1,
+        })
+    }
+
+    fn call(&mut self, method: &str, params: Value) -> Result<Value> {
+        let id = self.next_id;
+        self.next_id += 1;
+        let request = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        });
+        let line = serde_json::to_string(&request).context("serializing daemon request")?;
+        self.writer
+            .write_all(line.as_bytes())
+            .and_then(|_| self.writer.write_all(b"\n"))
+            .and_then(|_| self.writer.flush())
+            .with_context(|| format!("writing daemon request {method}"))?;
+        let mut response_line = String::new();
+        let read = self
+            .reader
+            .read_line(&mut response_line)
+            .with_context(|| format!("reading daemon response for {method}"))?;
+        if read == 0 {
+            bail!("jprof daemon closed the connection before responding to {method}");
+        }
+        let response: Value =
+            serde_json::from_str(&response_line).context("parsing daemon response")?;
+        if let Some(error) = response.get("error") {
+            let code = error.get("code").and_then(Value::as_i64).unwrap_or(0);
+            let message = error
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown daemon error");
+            bail!("daemon error {code}: {message}");
+        }
+        Ok(response.get("result").cloned().unwrap_or(Value::Null))
+    }
+}
+
+fn validate_filter(filter: &str) -> Result<()> {
+    if filter.is_empty()
+        || filter
+            .chars()
+            .any(|c| c.is_whitespace() || c == ',' || c == '=' || c == ';')
+    {
+        bail!(
+            "--filter must be a non-empty class/package prefix without whitespace, ',', '=' or ';'"
+        );
+    }
+    Ok(())
+}
+
+/// Build the JAVA_TOOL_OPTIONS value injected into the child.
+///
+/// The existing value (if any) is preserved and our flags are appended, so a
+/// later `-agentpath:` wins over an earlier one in the JVM's option processing.
+fn merged_java_tool_options(
+    existing: Option<&str>,
+    agent: &Path,
+    filter: Option<&str>,
+) -> Result<String> {
+    let mut agent_option = format!("-agentpath:{}", agent.display());
+    if let Some(filter) = filter {
+        validate_filter(filter)?;
+        agent_option.push_str(&format!("=filter={filter}"));
+    }
+    let flags = format!(
+        "-XX:+PreserveFramePointer -XX:+UnlockDiagnosticVMOptions \
+         -XX:+DebugNonSafepoints {agent_option}"
+    );
+    match existing.map(str::trim).filter(|value| !value.is_empty()) {
+        Some(existing) => {
+            // Drop a previous jprof agent from an inherited JAVA_TOOL_OPTIONS;
+            // loading two copies would race on the same /tmp/jitbin.  Other
+            // agents are preserved.
+            let kept: Vec<&str> = existing
+                .split_whitespace()
+                .filter(|token| !(token.starts_with("-agentpath:") && token.contains("jprof")))
+                .collect();
+            if kept.is_empty() {
+                Ok(flags)
+            } else {
+                Ok(format!("{} {flags}", kept.join(" ")))
+            }
+        }
+        None => Ok(flags),
+    }
+}
+
+fn resolve_agent_path(explicit: Option<PathBuf>) -> Result<PathBuf> {
+    let path = explicit
+        .or_else(|| std::env::var_os("JPROF_AGENT").map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_AGENT_PATH));
+    if !path.is_file() {
+        bail!(
+            "JVMTI agent {} not found; install it at {DEFAULT_AGENT_PATH}, pass --agent, \
+             or set JPROF_AGENT",
+            path.display()
+        );
+    }
+    Ok(path)
+}
+
+fn run_run(args: RunArgs) -> Result<()> {
+    if !(1..=MAX_CAPTURE_SECS).contains(&args.duration) {
+        bail!("--duration must be in 1..={MAX_CAPTURE_SECS} seconds");
+    }
+    if !args.delay.is_finite() || args.delay < 0.0 {
+        bail!("--delay must be a finite non-negative number of seconds");
+    }
+    if args.command.is_empty() {
+        bail!("jprof run requires a command after `--`");
+    }
+    let agent = resolve_agent_path(args.agent)?;
+    let tool_options = merged_java_tool_options(
+        std::env::var("JAVA_TOOL_OPTIONS").ok().as_deref(),
+        &agent,
+        args.filter.as_deref(),
+    )?;
+
+    eprintln!(
+        "jprof run: launching {} with the JVMTI agent; capture starts in {}s for {}s",
+        args.command.join(" "),
+        args.delay,
+        args.duration
+    );
+    let mut child = StdCommand::new(&args.command[0])
+        .args(&args.command[1..])
+        .env("JAVA_TOOL_OPTIONS", &tool_options)
+        .spawn()
+        .with_context(|| format!("spawning {}", args.command[0]))?;
+    let pid = child.id();
+
+    if args.delay > 0.0 {
+        std::thread::sleep(Duration::from_secs_f64(args.delay));
+    }
+    if let Some(status) = child.try_wait().context("polling child process")? {
+        bail!(
+            "child exited ({status}) before the capture started; nothing was captured for pid {pid}"
+        );
+    }
+
+    let mut rpc = match DaemonRpc::connect(&args.socket) {
+        Ok(rpc) => rpc,
+        Err(err) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(err);
+        }
+    };
+    let mut capture_params = json!({
+        "pid": pid,
+        "duration_sec": args.duration,
+    });
+    if let Some(label) = &args.label {
+        capture_params["label"] = Value::String(label.clone());
+    }
+    let capture = match rpc.call("capture_window", capture_params) {
+        Ok(capture) => capture,
+        Err(err) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(err.context("capture_window failed"));
+        }
+    };
+    let Some(session_id) = capture
+        .get("session_id")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned)
+    else {
+        let _ = child.kill();
+        let _ = child.wait();
+        bail!("daemon returned no session_id");
+    };
+
+    let stacks = rpc
+        .call(
+            "get_folded_stacks",
+            json!({"session_id": session_id, "kind": "cpu", "min_pct": 1.0}),
+        )
+        .ok();
+
+    if args.json {
+        println!(
+            "{}",
+            serde_json::to_string(&json!({
+                "session_id": session_id,
+                "capture": capture,
+            }))?
+        );
+    } else {
+        print_run_summary(&session_id, &capture, stacks.as_ref());
+    }
+
+    // The benchmark may legitimately outlive the capture window.  Wait for it
+    // so the wrapper is a drop-in replacement for running the command.
+    match child.wait() {
+        Ok(status) if !status.success() => {
+            eprintln!("jprof run: child exited with {status}");
+        }
+        Ok(_) => {}
+        Err(err) => eprintln!("jprof run: waiting for child failed: {err:#}"),
+    }
+    Ok(())
+}
+
+fn print_run_summary(session_id: &str, capture: &Value, stacks: Option<&Value>) {
+    let number = |key: &str| {
+        capture
+            .get(key)
+            .and_then(Value::as_u64)
+            .map(|value| value.to_string())
+            .unwrap_or_else(|| "n/a".to_string())
+    };
+    println!("session_id: {session_id}");
+    println!("pid: {}", number("pid"));
+    println!(
+        "duration_ms: {:.1}",
+        capture
+            .get("duration_ms")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0)
+    );
+    println!("cpu_samples: {}", number("cpu_samples"));
+    println!("off_cpu_waits: {}", number("off_cpu_waits"));
+    println!("handoff_count: {}", number("handoff_count"));
+    println!(
+        "jfr: available={} reason={}",
+        capture
+            .pointer("/jfr/available")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        capture
+            .pointer("/jfr/reason")
+            .and_then(Value::as_str)
+            .unwrap_or("not requested"),
+    );
+    println!(
+        "cputime(lost_samples): {}",
+        capture
+            .pointer("/jfr/cputime/lost_samples")
+            .and_then(Value::as_u64)
+            .map(|value| value.to_string())
+            .unwrap_or_else(|| "n/a".to_string())
+    );
+    if capture.get("stopped").and_then(Value::as_bool) == Some(true) {
+        println!("stopped: true");
+    }
+    if let Some(lines) = stacks
+        .and_then(|stacks| stacks.get("lines"))
+        .and_then(Value::as_array)
+    {
+        if !lines.is_empty() {
+            println!("top CPU stacks (min 1%):");
+            for line in lines.iter().take(5) {
+                if let Some(line) = line.as_str() {
+                    println!("  {line}");
+                }
+            }
+        }
+    }
+}
+
 fn run_env(args: EnvArgs) -> Result<()> {
     eprintln!(
         "jprof env: collecting environment for pid {} (jcmd VM.flags, sysfs, procfs)",
@@ -377,11 +715,13 @@ fn run_env(args: EnvArgs) -> Result<()> {
     );
     let env = EnvSnapshot::collect(args.pid)
         .with_context(|| format!("collecting environment for pid {}", args.pid))?;
+    let hardware = HardwareSnapshot::collect(&[args.pid], &[]);
 
     let mut conn = open_db(&args.db)?;
     let config = json!({
         "command": "env",
-        "spec_version": 1,
+        "spec_version": 2,
+        "hardware": hardware.to_json(),
     });
     let created = create_session_at(
         &mut conn,
@@ -392,6 +732,7 @@ fn run_env(args: EnvArgs) -> Result<()> {
         mono_now_ns(),
         &wall_iso8601_now(),
     )?;
+    upsert_session_metadata(&conn, &created.id, "hardware", &hardware.to_json())?;
 
     let session = load_session(&conn, &created.id)?;
     let snapshot = load_env_snapshot(&conn, &created.id)?;
@@ -410,6 +751,9 @@ fn run_record(args: RecordArgs) -> Result<()> {
     let target_pids = resolve_record_targets(&args.pid, &args.pids, args.pgid)?;
     require_alive(&target_pids)?;
     let primary_pid = target_pids[0];
+    // Clock/governor/affinity hygiene is sampled before the BPF window, like
+    // the daemon path; the values are persisted as session metadata.
+    let hardware = HardwareSnapshot::collect(&target_pids, &args.tids);
     if args.jfr_methods.len() > MAX_JFR_METHODS {
         bail!(
             "--jfr-method was given {} times; JEP 520 method timing is capped at {MAX_JFR_METHODS}              methods per capture",
@@ -433,6 +777,11 @@ fn run_record(args: RecordArgs) -> Result<()> {
         bail!("--jfr-pair-spec requires --jfr");
     }
     let jfr_pairs = normalize_jfr_pair_specs(&jfr_pairs)?;
+    let jfr_series = load_jfr_series_specs(&args.jfr_series)?;
+    if !jfr_series.is_empty() && !args.jfr {
+        bail!("--jfr-series requires --jfr");
+    }
+    let jfr_series = normalize_jfr_series_specs(&jfr_series)?;
 
     let mut custom_probes = load_custom_probe_specs(&args.probe_spec)?;
     custom_probes.extend(build_syscall_probe_specs(
@@ -483,6 +832,7 @@ fn run_record(args: RecordArgs) -> Result<()> {
             &args.jfr_methods,
             &jfr_events,
             &jfr_pairs,
+            &jfr_series,
         ))
     } else {
         None
@@ -529,6 +879,7 @@ fn run_record(args: RecordArgs) -> Result<()> {
         "jfr_methods": args.jfr_methods,
         "jfr_events": jfr_events,
         "jfr_pairs": jfr_pairs,
+        "jfr_series": jfr_series,
         "syscalls": args.syscalls,
         "tids": args.tids,
         "uring_min_latency_us": config.uring_min_latency_us,
@@ -572,6 +923,7 @@ fn run_record(args: RecordArgs) -> Result<()> {
         start_mono_ns,
         &start_wall_iso,
     )?;
+    upsert_session_metadata(&conn, &session.id, "hardware", &hardware.to_json())?;
     insert_methods(&mut conn, &session.id, &methods)?;
     insert_folded_stacks(&mut conn, &session.id, &folded)?;
     insert_handoff_latency(&mut conn, &session.id, &handoffs)?;
@@ -795,6 +1147,45 @@ fn load_jfr_pair_specs(paths: &[PathBuf]) -> Result<Vec<JfrPairSpec>> {
         );
     }
     Ok(pairs)
+}
+
+fn load_jfr_series_specs(paths: &[PathBuf]) -> Result<Vec<JfrSeriesSpec>> {
+    let mut series = Vec::new();
+    for path in paths {
+        let text = std::fs::read_to_string(path)
+            .with_context(|| format!("reading JFR series spec {}", path.display()))?;
+        let value: Value = serde_json::from_str(&text)
+            .with_context(|| format!("parsing JFR series spec {}", path.display()))?;
+        let array = match value {
+            Value::Array(array) => array,
+            Value::Object(mut object) => object
+                .remove("series")
+                .and_then(|value| value.as_array().cloned())
+                .with_context(|| {
+                    format!(
+                        "JFR series spec {} must be a JSON array or an object with a `series` array",
+                        path.display()
+                    )
+                })?,
+            _ => bail!(
+                "JFR series spec {} must be a JSON array or an object with a `series` array",
+                path.display()
+            ),
+        };
+        for spec in array {
+            series.push(
+                serde_json::from_value::<JfrSeriesSpec>(spec)
+                    .with_context(|| format!("parsing a series in {}", path.display()))?,
+            );
+        }
+    }
+    if series.len() > MAX_JFR_SERIES_SPECS {
+        bail!(
+            "{} JFR series specs were provided; at most {MAX_JFR_SERIES_SPECS} are allowed",
+            series.len()
+        );
+    }
+    Ok(series)
 }
 
 fn load_custom_probe_specs(paths: &[PathBuf]) -> Result<Vec<CustomProbeSpec>> {
@@ -1597,6 +1988,74 @@ fn run_summarize(args: SummarizeArgs) -> Result<()> {
                 println!("[jfr] custom_pairs_reason: {reason}");
             }
         }
+        if let Some(series) = jfr.get("custom_series") {
+            let series_map = series
+                .get("series")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            let samples: u64 = series_map
+                .values()
+                .map(|summary| summary.get("events").and_then(Value::as_u64).unwrap_or(0))
+                .sum();
+            println!(
+                "[jfr] custom_series: available={} requested={} specs={} samples={}",
+                series
+                    .get("available")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                series
+                    .get("requested")
+                    .and_then(Value::as_array)
+                    .map(|values| values.len())
+                    .unwrap_or(0),
+                series_map.len(),
+                samples
+            );
+            for (name, summary) in series_map.iter().take(8) {
+                println!(
+                    "[jfr] custom_series_spec: {name} event={} field={} group_by={:?} bucket_ms={:?} events={} coalesced={} truncated={}",
+                    summary
+                        .get("event")
+                        .and_then(Value::as_str)
+                        .unwrap_or("<unknown>"),
+                    summary
+                        .get("field")
+                        .and_then(Value::as_str)
+                        .unwrap_or("<unknown>"),
+                    summary.get("group_by").and_then(Value::as_str),
+                    summary.get("bucket_ms").and_then(Value::as_f64),
+                    summary.get("events").and_then(Value::as_u64).unwrap_or(0),
+                    summary
+                        .get("coalesced")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                    summary
+                        .get("events_truncated")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                );
+                if let Some(groups) = summary.get("groups").and_then(Value::as_object) {
+                    for (group, aggregate) in groups.iter().take(8) {
+                        println!(
+                            "[jfr] custom_series_group: {name}/{group} count={} min={:?} max={:?} avg={:?} last={} points={}",
+                            aggregate.get("count").and_then(Value::as_u64).unwrap_or(0),
+                            aggregate.get("min").and_then(Value::as_i64),
+                            aggregate.get("max").and_then(Value::as_i64),
+                            aggregate.get("avg").and_then(Value::as_f64),
+                            aggregate.get("last").and_then(Value::as_i64).unwrap_or(0),
+                            aggregate
+                                .get("points")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(0),
+                        );
+                    }
+                }
+            }
+            if let Some(reason) = series.get("reason").and_then(Value::as_str) {
+                println!("[jfr] custom_series_reason: {reason}");
+            }
+        }
         if let Some(custom) = jfr.get("custom_events") {
             let event_types = custom
                 .get("event_types")
@@ -1770,6 +2229,7 @@ mod tests {
             load_ts_ns: 1_000,
             unload_ts_ns: u64::MAX,
             root_method_id: 100,
+            code: None,
             pcs: vec![PcEntry {
                 pc: 0x1010,
                 frames: vec![
@@ -1785,6 +2245,40 @@ mod tests {
             }],
         });
         Symbolizer::with_jit(1, log)
+    }
+
+    #[test]
+    fn run_java_tool_options_include_agent_filter_and_preserve_existing() {
+        let agent = std::path::Path::new("/usr/local/lib/jprof/libjprof_agent.so");
+        let options =
+            merged_java_tool_options(Some("-Dfoo=bar"), agent, Some("com.example.Bench")).unwrap();
+        assert!(options.starts_with("-Dfoo=bar "), "{options}");
+        for flag in [
+            "-XX:+PreserveFramePointer",
+            "-XX:+UnlockDiagnosticVMOptions",
+            "-XX:+DebugNonSafepoints",
+            "-agentpath:/usr/local/lib/jprof/libjprof_agent.so=filter=com.example.Bench",
+        ] {
+            assert!(options.contains(flag), "missing {flag} in {options}");
+        }
+        // An inherited jprof agent is replaced, not loaded twice.
+        let options = merged_java_tool_options(
+            Some("-agentpath:/old/libjprof_agent.so -Dkeep=1"),
+            agent,
+            None,
+        )
+        .unwrap();
+        assert!(!options.contains("/old/libjprof_agent.so"), "{options}");
+        assert!(options.contains("-Dkeep=1"), "{options}");
+        // No existing value: the injected flags stand alone.
+        let options = merged_java_tool_options(None, agent, None).unwrap();
+        assert!(!options.starts_with(' '));
+        assert!(!options.contains("filter="));
+        assert!(validate_filter("com.example.Bench").is_ok());
+        assert!(validate_filter("!org.gradle").is_ok());
+        for bad in ["", "a b", "a,b", "a=b"] {
+            assert!(validate_filter(bad).is_err(), "{bad:?} should be rejected");
+        }
     }
 
     #[test]

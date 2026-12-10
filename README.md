@@ -21,7 +21,7 @@ code → rebuild → compare sessions**.
   other process; packet- and queue-level latency for those datapaths is not
   implemented yet. See [Workload coverage](#workload-coverage).
 - Sessions are ordinary SQLite, so they can be copied, diffed and queried later.
-- The MCP server has 23 typed tools; it is a profiling API, **not** a code
+- The MCP server has 25 typed tools; it is a profiling API, **not** a code
   editor. An AI agent edits code with its own shell/editor tools.
 - The custom-probe layer lets an AI supply declarative uprobe/kprobe/
   tracepoint/USDT specs (with args, filters, histograms and latency pairs)
@@ -70,7 +70,7 @@ handoff apply to native processes as well.
 | io_uring | submit → complete latency, histograms, outliers, block-I/O stitching | block latency when issued by io-wq/filesystem kworkers |
 | DPDK | CPU stacks, PMU/IPC, c2c ring-buffer false sharing | per-packet/burst/queue latency, descriptor/drop counters, PMD/NIC probes |
 | AF_XDP | CPU/off-CPU stacks, PMU, c2c, scheduler handoff when the consumer sleeps | `xsk_*`/XDP/NAPI probes, per-packet queue latency, busy-poll handoff |
-| IPC ring / channel between two apps | up to 16 PIDs on one timeline, producer wakeup → consumer switch, c2c shared-memory rings, generic custom JFR event aggregates, configurable enqueue/dequeue pairing | app-defined occupancy/backpressure metrics, automatic marker ABI |
+| IPC ring / channel between two apps | up to 16 PIDs on one timeline, producer wakeup → consumer switch, c2c shared-memory rings, generic custom JFR event aggregates, configurable enqueue/dequeue pairing, bounded per-queue occupancy/backpressure time series | automatic marker ABI, per-message latency without application-emitted events |
 
 For DPDK/AF_XDP, the current release gives you CPU, off-CPU (only when the
 thread blocks), PMU and cache-line contention evidence. It does **not** invent
@@ -129,11 +129,11 @@ Download the prebuilt bundle from
 
 ```sh
 # Public repository:
-curl -fLO https://github.com/davidtos/JProf/releases/download/v0.5.0/jprof-0.5.0-x86_64-linux.tar.gz
-curl -fLO https://github.com/davidtos/JProf/releases/download/v0.5.0/jprof-0.5.0-x86_64-linux.tar.gz.sha256
+curl -fLO https://github.com/davidtos/JProf/releases/download/v0.6.0/jprof-0.6.0-x86_64-linux.tar.gz
+curl -fLO https://github.com/davidtos/JProf/releases/download/v0.6.0/jprof-0.6.0-x86_64-linux.tar.gz.sha256
 
 # Private repository (after `gh auth login`):
-gh release download v0.5.0 -R davidtos/JProf --pattern 'jprof-0.5.0-*'
+gh release download v0.6.0 -R davidtos/JProf --pattern 'jprof-0.6.0-*'
 ```
 
 Or build one on the development machine:
@@ -146,12 +146,12 @@ bash scripts/package-release.sh    # dist/jprof-<version>-<arch>-linux.tar.gz
 Copy it to the benchmark host:
 
 ```sh
-scp dist/jprof-0.5.0-x86_64-linux.tar.gz bench-host:
+scp dist/jprof-0.6.0-x86_64-linux.tar.gz bench-host:
 ssh bench-host
 
-sha256sum -c jprof-0.5.0-x86_64-linux.tar.gz.sha256
-tar xzf jprof-0.5.0-x86_64-linux.tar.gz
-cd jprof-0.5.0-x86_64-linux
+sha256sum -c jprof-0.6.0-x86_64-linux.tar.gz.sha256
+tar xzf jprof-0.6.0-x86_64-linux.tar.gz
+cd jprof-0.6.0-x86_64-linux
 bash scripts/host-preflight.sh
 sudo ./install.sh --service-user "$USER"
 ```
@@ -195,6 +195,8 @@ Artifacts:
 
 - `target/release/jprof`
 - `agent-jvmti/build/libjprof_agent.so`
+- `jmh-jprof/target/jmh-jprof-0.6.0.jar` (optional JMH external profiler;
+  `mvn -f jmh-jprof/pom.xml package`)
 
 `jprof-bpf` generates `vmlinux.h` from the running kernel's BTF and compiles
 CO-RE programs with `bpftool` and `clang`. Override them with `JPROF_BTF`,
@@ -311,6 +313,32 @@ breakpoints:
 
 This is opt-in and adds overhead; omit it when you need the lowest possible
 benchmark distortion.
+
+Compiled machine-code bytes are also written to the same `.jitbin` (an additive
+`METHOD_CODE` record) for non-JDK/application methods by default. Use
+`include=com.example` to narrow the dump to one package. `filter=com.example`
+is a positive main-class selector: under `JAVA_TOOL_OPTIONS`, only a JVM whose
+main class or `-jar` path matches the prefix keeps the agent; wrapper JVMs
+(Gradle/Maven daemons) exit without writing a `.jitbin`. Prefix a filter with `!` to exclude a known wrapper instead:
+
+```sh
+-agentpath:/usr/local/lib/jprof/libjprof_agent.so=include=com.example
+-agentpath:/usr/local/lib/jprof/libjprof_agent.so=filter=com.example.Bench
+-agentpath:/usr/local/lib/jprof/libjprof_agent.so=filter=!org.gradle
+```
+
+One-shot local wrapper (spawn, wait for startup, capture through the daemon):
+
+```sh
+jprof run --duration 15 --delay 3 --label baseline -- java -jar target/benchmarks.jar
+```
+
+`jprof run` injects `JAVA_TOOL_OPTIONS` with
+`-XX:+PreserveFramePointer -XX:+UnlockDiagnosticVMOptions
+-XX:+DebugNonSafepoints -agentpath:/usr/local/lib/jprof/libjprof_agent.so`,
+connects to `/run/jprof/daemon.sock`, and prints the session id plus a summary.
+Use `--agent`/`$JPROF_AGENT` for an in-tree agent and `--socket` for a
+non-default daemon socket.
 
 A direct CLI capture (requires caps/root):
 
@@ -433,7 +461,7 @@ schema, semantics and limits.
 
 ---
 
-## MCP tools (24)
+## MCP tools (25)
 
 Capture:
 
@@ -441,7 +469,7 @@ Capture:
   enable_uring?, enable_block_io?, enable_futex?, uring_min_latency_us?,
   custom_probes?, syscalls?, syscall_stacks?, syscall_threshold_us?)`
 - `capture_window(duration_sec, pid?, label?, auto_c2c?, enable_jfr?,
-  jfr_methods?, jfr_events?, jfr_pairs?)`
+  jfr_methods?, jfr_events?, jfr_pairs?, jfr_series?)`
 - `capture_c2c(pid?|pids?|pgid?, duration_sec?, session_id?)`
 - `diff_sessions(baseline_id, candidate_id, kind?, min_delta_pct?)`
 
@@ -451,8 +479,10 @@ Inspect:
 - `get_session_details(session_id)` — start here for a new session
 - `get_overview(session_id)`
 - `get_folded_stacks(session_id, kind?, thread_filter?, frame_prefix?, min_pct?)`
+  — `kind` is `cpu`, `off_cpu`, `syscall`, `futex`, or `jfr_cpu` (JEP 509)
 - `get_pmu(session_id)`
-- `get_jfr(session_id)` — standard channels, `heap`, `custom_events` and `custom_pairs`
+- `get_jfr(session_id)` — standard channels, `heap`, `cputime` (JEP 509),
+  `custom_events`, `custom_pairs` and `custom_series`
 - `get_handoffs(session_id)`
 - `get_syscalls(session_id)` — per-syscall latency and per-thread slices
 - `get_cpu_accounting(session_id, limit?, offset?)` — per-thread utime/stime
@@ -464,6 +494,8 @@ Inspect:
 - `get_custom_probe_outliers(session_id, pair_id?, limit?, offset?)`
 - `get_psi(session_id)`
 - `get_methods(session_id, limit?)`
+- `get_method_asm(session_id, method)` — persisted x86_64 JIT disassembly with
+  inline Java/BCI annotations and bounds-check / barrier / safepoint counts
 - `get_uring_outliers(session_id, limit?, offset?)`
 - `get_outlier_stacks(session_id, limit?)`
 - `get_c2c_hotspots(session_id, limit?)`
@@ -625,7 +657,7 @@ crates/jprof-common/      data model, SQLite, PMU/JFR/PSI/uring/handoff/c2c/cust
 crates/jprof-bpf/         eBPF C + libbpf-rs collector
 crates/jprof-symbolizer/  JVMTI log parser, inlines, blazesym native/kernel
 crates/jprof-daemon/      privileged JSON-RPC daemon and queries
-crates/jprof-mcp/         MCP stdio server (24 tools)
+crates/jprof-mcp/         MCP stdio server (25 tools)
 crates/jprof-cli/         `jprof` CLI, doctor, record, c2c, diff
 agent-jvmti/              C++ JVMTI agent
 scripts/                  build, gate, bundle, install, preflight

@@ -17,6 +17,9 @@ pub const REC_METHOD_UNLOAD: u8 = 3;
 /// Additive extension to the version-1 format: one Java stack captured on a
 /// breakpoint at method entry (see `agent-jvmti/src/agent.cpp`).
 pub const REC_METHOD_ENTER: u8 = 4;
+/// Additive extension: the compiled machine-code bytes for the immediately
+/// preceding `METHOD_LOAD` region (`code_addr`, `code_size`, bytes).
+pub const REC_METHOD_CODE: u8 = 5;
 
 /// Sentinel for a compiled region that has not been unloaded yet.
 pub const LIVE: u64 = u64::MAX;
@@ -106,6 +109,10 @@ pub struct CompiledRegion {
     pub unload_ts_ns: u64,
     pub root_method_id: u64,
     pub pcs: Vec<PcEntry>,
+    /// Compiled machine-code bytes from an optional `METHOD_CODE` record.
+    /// `None` means the agent did not dump this region (default
+    /// application-method filter, `include=` mismatch, or an older agent).
+    pub code: Option<Vec<u8>>,
 }
 
 impl CompiledRegion {
@@ -365,6 +372,10 @@ impl<'a> Parser<'a> {
                 REC_METHOD_ENTER => {
                     log.method_enters.push(parse_method_enter(payload)?);
                 }
+                REC_METHOD_CODE => {
+                    let (code_addr, code_size, bytes) = parse_method_code(payload)?;
+                    apply_code(&mut log.regions, code_addr, code_size, bytes);
+                }
                 other => bail!("unknown record type {other} at offset {}", self.offset),
             }
         }
@@ -499,7 +510,42 @@ fn parse_method_load(payload: &[u8]) -> Result<CompiledRegion> {
         unload_ts_ns: LIVE,
         root_method_id,
         pcs,
+        code: None,
     })
+}
+
+fn parse_method_code(payload: &[u8]) -> Result<(u64, u32, Vec<u8>)> {
+    let mut cursor = Parser::new(payload);
+    let code_addr = cursor.read_u64()?;
+    let code_size = cursor.read_u32()?;
+    let bytes = cursor.take(code_size as usize)?.to_vec();
+    if cursor.offset != payload.len() {
+        bail!(
+            "METHOD_CODE payload length mismatch: consumed {} of {} (declared code_size {})",
+            cursor.offset,
+            payload.len(),
+            code_size
+        );
+    }
+    Ok((code_addr, code_size, bytes))
+}
+
+/// Attach code bytes to the newest matching live region.  The agent writes
+/// `METHOD_LOAD` immediately before `METHOD_CODE`; matching on the address is
+/// sufficient because HotSpot does not overlap two live code regions.
+fn apply_code(regions: &mut [CompiledRegion], code_addr: u64, code_size: u32, bytes: Vec<u8>) {
+    let mut best: Option<usize> = None;
+    for (index, region) in regions.iter().enumerate() {
+        if region.code_addr != code_addr || region.code_size != code_size {
+            continue;
+        }
+        if best.is_none_or(|current| region.load_ts_ns >= regions[current].load_ts_ns) {
+            best = Some(index);
+        }
+    }
+    if let Some(index) = best {
+        regions[index].code = Some(bytes);
+    }
 }
 
 fn parse_method_unload(payload: &[u8]) -> Result<(u64, u64, u64)> {
@@ -816,6 +862,37 @@ mod tests {
     }
 
     #[test]
+    fn parses_method_code_and_attaches_it_to_the_matching_region() {
+        let method = method(7, "pkg.C", "hot", 1);
+        let mut bytes = MAGIC.to_vec();
+        bytes.extend_from_slice(&VERSION.to_le_bytes());
+        bytes.extend_from_slice(&method_def_bytes(&method));
+        bytes.extend_from_slice(&method_load_bytes(10, 0x3000, 4, 7, &[]));
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&0x3000u64.to_le_bytes());
+        payload.extend_from_slice(&4u32.to_le_bytes());
+        payload.extend_from_slice(&[0x48, 0x89, 0xe5, 0xc3]);
+        bytes.extend_from_slice(&envelope(REC_METHOD_CODE, &payload));
+
+        let log = JitLog::from_bytes(&bytes).unwrap();
+        assert_eq!(
+            log.regions[0].code.as_deref(),
+            Some(&[0x48, 0x89, 0xe5, 0xc3][..])
+        );
+
+        // A malformed METHOD_CODE payload (declared size larger than the
+        // record) is a hard parse error, not a silently truncated method.
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&0x3000u64.to_le_bytes());
+        payload.extend_from_slice(&8u32.to_le_bytes());
+        payload.extend_from_slice(&[0xc3]);
+        let mut bad = MAGIC.to_vec();
+        bad.extend_from_slice(&VERSION.to_le_bytes());
+        bad.extend_from_slice(&envelope(REC_METHOD_CODE, &payload));
+        assert!(JitLog::from_bytes(&bad).is_err());
+    }
+
+    #[test]
     fn parses_method_enter_records_and_orders_by_tid_then_ts() {
         let root = method(300, "pkg.Bench", "run", 10);
         let helper = method(301, "pkg.JUring", "submit", 42);
@@ -967,6 +1044,7 @@ mod java_frame_tests {
             load_ts_ns: 1,
             unload_ts_ns: LIVE,
             root_method_id: 1,
+            code: None,
             pcs: vec![PcEntry {
                 pc: 0x401000,
                 frames: vec![InlineFrame {

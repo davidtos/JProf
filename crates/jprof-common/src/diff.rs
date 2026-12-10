@@ -17,17 +17,20 @@
 //! * per-thread PMU counters compare cycles/instructions/IPC per native tid,
 //! * c2c rows compare HITM plus resolved `/proc/<pid>/maps` mappings.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{bail, Context, Result};
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
 
+use crate::asm::{
+    load_method_asm_summaries, normalize_method_key, MethodAsmRow, MAX_METHOD_ASM_ROWS,
+};
 use crate::cpu_accounting::{count_thread_cpu, load_thread_cpu, thread_cpu_totals};
 use crate::custom_probe::{load_custom_probe_latency, load_syscall_pair_threads};
 use crate::handoff::{load_handoff_latency, percentile_ns, HandoffLatencyRow, HANDOFF_BUCKETS};
 use crate::pmu::PmuCounters;
-use crate::session::load_session;
+use crate::session::{load_session, load_session_metadata_value};
 use crate::uring::{
     async_wq_fallback_count, histogram_total, load_uring_histograms, percentile_us,
 };
@@ -116,11 +119,15 @@ pub fn diff_sessions(
     let baseline = SessionKpis::load(conn, baseline_id)?;
     let candidate = SessionKpis::load(conn, candidate_id)?;
 
+    let (hardware, warnings) = hardware_block(conn, baseline_id, candidate_id)?;
+    let method_asm = method_asm_block(conn, baseline_id, candidate_id)?;
+    let benchmark = benchmark_block(conn, baseline_id, candidate_id)?;
     let stacks = differential_stacks(conn, baseline_id, candidate_id, kind, min_delta_pct)?;
     let futex = futex_block(&baseline, &candidate);
     let handoffs = handoff_block(&baseline, &candidate);
     let custom_events = custom_events_block(&baseline, &candidate);
     let custom_pairs = custom_pairs_block(&baseline, &candidate);
+    let custom_series = custom_series_block(&baseline, &candidate);
     let syscalls = syscalls_block(&baseline, &candidate);
     let pmu = pmu_block(&baseline, &candidate);
     let cpu_accounting = cpu_accounting_block(&baseline, &candidate);
@@ -131,6 +138,11 @@ pub fn diff_sessions(
         "candidate_id": candidate_id,
         "kind": kind,
         "min_delta_pct": min_delta_pct,
+        // Explicit guardrail warnings (clocksource/governor/affinity).  An
+        // empty array means the metadata was present and clean, not that the
+        // checks were skipped; `hardware.baseline_available` says which.
+        "warnings": warnings,
+        "hardware": hardware,
         "kpis": {
             "cpu_samples": Kpi::both(baseline.cpu_samples, candidate.cpu_samples).to_json(),
             "cpu_total_ms": Kpi::both(baseline.cpu_total_ms, candidate.cpu_total_ms).to_json(),
@@ -160,10 +172,497 @@ pub fn diff_sessions(
         "jfr": {
             "custom_events": custom_events,
             "custom_pairs": custom_pairs,
+            "custom_series": custom_series,
         },
         "c2c": c2c,
+        "method_asm": method_asm,
+        "benchmark": benchmark,
         "stacks": stacks,
     }))
+}
+
+/// JMH benchmark metadata attached by the external profiler, compared
+/// alongside the profiler deltas.
+fn benchmark_block(conn: &Connection, baseline_id: &str, candidate_id: &str) -> Result<Value> {
+    let baseline = load_session_metadata_value(conn, baseline_id, "jmh")?;
+    let candidate = load_session_metadata_value(conn, candidate_id, "jmh")?;
+    if baseline.is_none() && candidate.is_none() {
+        return Ok(json!({
+            "available": false,
+            "reason": "neither session has JMH benchmark metadata; run the benchmark with the jmh-jprof ExternalProfiler to attach @Param values and scores",
+            "baseline": Value::Null,
+            "candidate": Value::Null,
+        }));
+    }
+    let score = |value: &Option<Value>| {
+        value
+            .as_ref()
+            .and_then(|value| value.pointer("/primary/score"))
+            .and_then(Value::as_f64)
+    };
+    let unit = |value: &Option<Value>| {
+        value
+            .as_ref()
+            .and_then(|value| value.pointer("/primary/score_unit"))
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned)
+    };
+    let benchmark_name = |value: &Option<Value>| {
+        value
+            .as_ref()
+            .and_then(|value| value.get("benchmark"))
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned)
+    };
+    let params = |value: &Option<Value>| {
+        value
+            .as_ref()
+            .and_then(|value| value.get("params"))
+            .cloned()
+            .unwrap_or(Value::Null)
+    };
+    let baseline_score = score(&baseline);
+    let candidate_score = score(&candidate);
+    let baseline_unit = unit(&baseline);
+    let candidate_unit = unit(&candidate);
+    let baseline_params = params(&baseline);
+    let candidate_params = params(&candidate);
+    let params_match =
+        (baseline.is_some() && candidate.is_some()).then(|| baseline_params == candidate_params);
+    let benchmark_match = (baseline.is_some() && candidate.is_some())
+        .then(|| benchmark_name(&baseline) == benchmark_name(&candidate));
+
+    Ok(json!({
+        "available": true,
+        "baseline": baseline,
+        "candidate": candidate,
+        "benchmark": {
+            "baseline": benchmark_name(&baseline),
+            "candidate": benchmark_name(&candidate),
+            "same": benchmark_match,
+        },
+        "score": Kpi::optional(baseline_score, candidate_score).to_json(),
+        "score_unit": {
+            "baseline": baseline_unit,
+            "candidate": candidate_unit,
+            "same": match (&baseline_unit, &candidate_unit) {
+                (Some(a), Some(b)) => Some(a == b),
+                _ => None,
+            },
+        },
+        "params": {
+            "baseline": baseline_params,
+            "candidate": candidate_params,
+            "same": params_match,
+        },
+        "note": "score is JMH's primary result (throughput or latency); params are the @Param values attached by jmh-jprof. A mismatched params/basis means the profiler deltas are not a controlled comparison.",
+    }))
+}
+
+/// Compare persisted JIT disassembly for hot methods present in both sessions.
+///
+/// Only methods with `available = true` in both sessions contribute a count
+/// delta.  A method that was persisted but had no machine-code bytes is listed
+/// under `unavailable` with its reason; it is never compared as "0
+/// instructions".
+fn method_asm_block(conn: &Connection, baseline_id: &str, candidate_id: &str) -> Result<Value> {
+    let baseline = load_method_asm_summaries(conn, baseline_id, MAX_METHOD_ASM_ROWS)?;
+    let candidate = load_method_asm_summaries(conn, candidate_id, MAX_METHOD_ASM_ROWS)?;
+    if baseline.is_empty() && candidate.is_empty() {
+        return Ok(json!({
+            "available": false,
+            "reason": "no JIT method disassembly was persisted for either session; capture with the code-enabled JVMTI agent to enable assembly diffs",
+            "methods": [],
+        }));
+    }
+
+    let baseline_by_key: BTreeMap<String, &MethodAsmRow> = baseline
+        .iter()
+        .map(|row| (normalize_method_key(&row.method), row))
+        .collect();
+    let candidate_by_key: BTreeMap<String, &MethodAsmRow> = candidate
+        .iter()
+        .map(|row| (normalize_method_key(&row.method), row))
+        .collect();
+
+    let mut methods = Vec::new();
+    let mut unavailable = Vec::new();
+    for (key, baseline_row) in &baseline_by_key {
+        let Some(candidate_row) = candidate_by_key.get(key) else {
+            continue;
+        };
+        if !baseline_row.available || !candidate_row.available {
+            unavailable.push(json!({
+                "method": baseline_row.method,
+                "baseline_reason": baseline_row.reason,
+                "candidate_reason": candidate_row.reason,
+            }));
+            continue;
+        }
+        let added = key_instruction_set(&candidate_row.key_json)
+            .difference(&key_instruction_set(&baseline_row.key_json))
+            .cloned()
+            .collect::<Vec<_>>();
+        let removed = key_instruction_set(&baseline_row.key_json)
+            .difference(&key_instruction_set(&candidate_row.key_json))
+            .cloned()
+            .collect::<Vec<_>>();
+        let changed = baseline_row.instruction_count != candidate_row.instruction_count
+            || baseline_row.bounds_checks != candidate_row.bounds_checks
+            || baseline_row.memory_barriers != candidate_row.memory_barriers
+            || baseline_row.safepoint_polls != candidate_row.safepoint_polls
+            || baseline_row.null_checks != candidate_row.null_checks
+            || !added.is_empty()
+            || !removed.is_empty();
+        methods.push(json!({
+            "method": baseline_row.method,
+            "samples": Kpi::both(
+                baseline_row.samples as f64,
+                candidate_row.samples as f64,
+            ).to_json(),
+            "instruction_count": count_kpi(
+                baseline_row.instruction_count,
+                candidate_row.instruction_count,
+            ),
+            "bounds_checks": count_kpi(
+                baseline_row.bounds_checks,
+                candidate_row.bounds_checks,
+            ),
+            "memory_barriers": count_kpi(
+                baseline_row.memory_barriers,
+                candidate_row.memory_barriers,
+            ),
+            "safepoint_polls": count_kpi(
+                baseline_row.safepoint_polls,
+                candidate_row.safepoint_polls,
+            ),
+            "null_checks": count_kpi(
+                baseline_row.null_checks,
+                candidate_row.null_checks,
+            ),
+            "changed": changed,
+            "key_differences": {
+                "added": added.into_iter().take(16).collect::<Vec<_>>(),
+                "removed": removed.into_iter().take(16).collect::<Vec<_>>(),
+            },
+            "instructions_truncated": {
+                "baseline": baseline_row
+                    .instruction_count
+                    .map(|count| count > baseline_row.instruction_limit),
+                "candidate": candidate_row
+                    .instruction_count
+                    .map(|count| count > candidate_row.instruction_limit),
+            },
+        }));
+    }
+    // Hot methods first, then a stable name order for equal sample counts.
+    methods.sort_by(|a, b| {
+        let samples_a = a["samples"]["baseline"].as_f64().unwrap_or(0.0);
+        let samples_b = b["samples"]["baseline"].as_f64().unwrap_or(0.0);
+        samples_b
+            .partial_cmp(&samples_a)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| {
+                a["method"]
+                    .as_str()
+                    .unwrap_or("")
+                    .cmp(b["method"].as_str().unwrap_or(""))
+            })
+    });
+    methods.truncate(16);
+    unavailable.truncate(16);
+
+    let baseline_only = baseline_by_key
+        .keys()
+        .filter(|key| !candidate_by_key.contains_key(*key))
+        .count();
+    let candidate_only = candidate_by_key
+        .keys()
+        .filter(|key| !baseline_by_key.contains_key(*key))
+        .count();
+    Ok(json!({
+        "available": true,
+        "common_methods": methods.len(),
+        "baseline_methods": baseline.len(),
+        "candidate_methods": candidate.len(),
+        "baseline_only": baseline_only,
+        "candidate_only": candidate_only,
+        "methods": methods,
+        "unavailable": unavailable,
+        "note": "instruction counts describe the decoded region; key_differences compares the classified bounds-check / memory-barrier / safepoint-poll / null-check instruction text (addresses are ignored)",
+    }))
+}
+
+fn count_kpi(baseline: Option<u64>, candidate: Option<u64>) -> Value {
+    Kpi::optional(
+        baseline.map(|value| value as f64),
+        candidate.map(|value| value as f64),
+    )
+    .to_json()
+}
+
+fn key_instruction_set(key_json: &str) -> BTreeSet<String> {
+    let Ok(value) = serde_json::from_str::<Value>(key_json) else {
+        return BTreeSet::new();
+    };
+    value
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    let kind = item.get("kind").and_then(Value::as_str)?;
+                    let text = item.get("text").and_then(Value::as_str)?;
+                    Some(format!("{kind}: {text}"))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Hardware/clock guardrail comparison for two sessions.
+///
+/// Returns the evidence block plus an explicit warning list.  Missing metadata
+/// is reported as a warning instead of being treated as "clean": a diff that
+/// cannot verify the clocksource or governor must say so.
+fn hardware_block(
+    conn: &Connection,
+    baseline_id: &str,
+    candidate_id: &str,
+) -> Result<(Value, Vec<Value>)> {
+    let baseline = load_session_metadata_value(conn, baseline_id, "hardware")?;
+    let candidate = load_session_metadata_value(conn, candidate_id, "hardware")?;
+    let mut warnings = Vec::new();
+
+    for (role, value) in [("baseline", &baseline), ("candidate", &candidate)] {
+        let Some(value) = value else {
+            warnings.push(json!({
+                "code": "hardware_metadata_unavailable",
+                "severity": "warning",
+                "role": role,
+                "message": format!(
+                    "{role} session {id} has no hardware/clock snapshot; clocksource, \
+                     cpufreq governor and CPU-affinity guardrails could not be checked",
+                    id = if role == "baseline" { baseline_id } else { candidate_id }
+                ),
+            }));
+            continue;
+        };
+
+        match value
+            .get("clocksource")
+            .or_else(|| value.get("current_clocksource"))
+            .and_then(Value::as_str)
+        {
+            Some("tsc") => {}
+            Some(other) => warnings.push(json!({
+                "code": "clocksource_not_tsc",
+                "severity": "warning",
+                "role": role,
+                "clocksource": other,
+                "message": format!(
+                    "{role} session ran with clocksource {other:?}, not \"tsc\"; a \
+                     non-TSC clocksource (for example hpet) has coarse resolution and can \
+                     skew sub-microsecond latency and handoff measurements"
+                ),
+            })),
+            None => warnings.push(json!({
+                "code": "clocksource_unavailable",
+                "severity": "warning",
+                "role": role,
+                "reason": value.get("clocksource_reason").cloned().unwrap_or(Value::Null),
+                "message": format!(
+                    "{role} session did not record the current clocksource; the TSC \
+                     guardrail could not be evaluated"
+                ),
+            })),
+        }
+
+        let active = hardware_active_cpus(value);
+        let governors = hardware_governors(value);
+        let mut non_performance = Vec::new();
+        let mut missing = Vec::new();
+        for cpu in &active {
+            match governors.get(cpu) {
+                Some(Some(governor)) if governor == "performance" => {}
+                Some(Some(governor)) => non_performance.push(format!("{cpu}={governor}")),
+                _ => missing.push(*cpu),
+            }
+        }
+        if !non_performance.is_empty() {
+            warnings.push(json!({
+                "code": "non_performance_governor",
+                "severity": "warning",
+                "role": role,
+                "cpus": non_performance,
+                "message": format!(
+                    "{role} session had active CPU(s) {} outside the performance governor; \
+                     frequency scaling adds variance to short latency measurements",
+                    non_performance.join(", ")
+                ),
+            }));
+        }
+        if !missing.is_empty() && !active.is_empty() {
+            warnings.push(json!({
+                "code": "governor_unavailable",
+                "severity": "warning",
+                "role": role,
+                "cpus": missing,
+                "reason": value.get("governor_reason").cloned().unwrap_or(Value::Null),
+                "message": format!(
+                    "{role} session could not read scaling_governor for active CPU(s) {}; \
+                     the performance-governor guardrail could not be evaluated",
+                    missing.iter().map(u32::to_string).collect::<Vec<_>>().join(", ")
+                ),
+            }));
+        }
+    }
+
+    if let (Some(baseline_value), Some(candidate_value)) = (&baseline, &candidate) {
+        let baseline_governors = hardware_governors(baseline_value);
+        let candidate_governors = hardware_governors(candidate_value);
+        let mut mismatches = Vec::new();
+        for (cpu, baseline_governor) in &baseline_governors {
+            let Some(candidate_governor) = candidate_governors.get(cpu) else {
+                continue;
+            };
+            if let (Some(baseline_governor), Some(candidate_governor)) =
+                (baseline_governor, candidate_governor)
+            {
+                if baseline_governor != candidate_governor {
+                    mismatches.push(format!(
+                        "cpu{cpu}: {baseline_governor} -> {candidate_governor}"
+                    ));
+                }
+            }
+        }
+        if !mismatches.is_empty() {
+            warnings.push(json!({
+                "code": "governor_mismatch",
+                "severity": "warning",
+                "cpus": mismatches,
+                "message": format!(
+                    "baseline and candidate sessions ran with different cpufreq governors \
+                     ({}); their latency numbers are not directly comparable",
+                    mismatches.join(", ")
+                ),
+            }));
+        }
+
+        let baseline_affinity = hardware_active_cpus(baseline_value);
+        let candidate_affinity = hardware_active_cpus(candidate_value);
+        if !baseline_affinity.is_empty()
+            && !candidate_affinity.is_empty()
+            && baseline_affinity != candidate_affinity
+        {
+            warnings.push(json!({
+                "code": "affinity_mismatch",
+                "severity": "warning",
+                "baseline_cpus": baseline_affinity,
+                "candidate_cpus": candidate_affinity,
+                "message": format!(
+                    "baseline and candidate sessions ran with different CPU affinity masks \
+                     (baseline {} vs candidate {}); scheduler placement, LLC locality and \
+                     migration differ between the runs",
+                    summarize_cpu_list(&baseline_affinity),
+                    summarize_cpu_list(&candidate_affinity),
+                ),
+            }));
+        }
+    }
+
+    Ok((
+        json!({
+            "baseline": baseline.clone().unwrap_or(Value::Null),
+            "candidate": candidate.clone().unwrap_or(Value::Null),
+            "baseline_available": baseline.is_some(),
+            "candidate_available": candidate.is_some(),
+            "checks": [
+                "clocksource must be tsc",
+                "active CPUs must use the performance governor",
+                "baseline/candidate governors and affinity masks must match",
+            ],
+        }),
+        warnings,
+    ))
+}
+
+fn hardware_governors(value: &Value) -> BTreeMap<u32, Option<String>> {
+    let mut governors = BTreeMap::new();
+    let Some(object) = value
+        .get("cpu_governors")
+        .or_else(|| value.get("governors"))
+        .and_then(Value::as_object)
+    else {
+        return governors;
+    };
+    for (cpu, governor) in object {
+        let Ok(cpu) = cpu.parse::<u32>() else {
+            continue;
+        };
+        governors.insert(cpu, governor.as_str().map(ToOwned::to_owned));
+    }
+    governors
+}
+
+fn hardware_active_cpus(value: &Value) -> Vec<u32> {
+    if let Some(cpus) = value.get("active_cpus").and_then(Value::as_array) {
+        let mut cpus: Vec<u32> = cpus
+            .iter()
+            .filter_map(|cpu| cpu.as_u64().and_then(|cpu| u32::try_from(cpu).ok()))
+            .collect();
+        cpus.sort_unstable();
+        cpus.dedup();
+        if !cpus.is_empty() {
+            return cpus;
+        }
+    }
+    if let Some(affinity) = value
+        .get("affinity")
+        .or_else(|| value.get("affinity_masks"))
+        .and_then(Value::as_object)
+    {
+        let mut cpus: Vec<u32> = affinity
+            .values()
+            .filter_map(Value::as_array)
+            .flatten()
+            .filter_map(|cpu| cpu.as_u64().and_then(|cpu| u32::try_from(cpu).ok()))
+            .collect();
+        cpus.sort_unstable();
+        cpus.dedup();
+        if !cpus.is_empty() {
+            return cpus;
+        }
+    }
+    let online: Vec<u32> = value
+        .get("online_cpus")
+        .and_then(Value::as_array)
+        .map(|cpus| {
+            cpus.iter()
+                .filter_map(|cpu| cpu.as_u64().and_then(|cpu| u32::try_from(cpu).ok()))
+                .collect()
+        })
+        .unwrap_or_default();
+    if !online.is_empty() {
+        return online;
+    }
+    hardware_governors(value).keys().copied().collect()
+}
+
+fn summarize_cpu_list(cpus: &[u32]) -> String {
+    if cpus.len() <= 12 {
+        cpus.iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(",")
+    } else {
+        format!(
+            "{}-{} ({} CPUs)",
+            cpus.first().copied().unwrap_or(0),
+            cpus.last().copied().unwrap_or(0),
+            cpus.len()
+        )
+    }
 }
 
 impl Kpi {
@@ -220,6 +719,19 @@ struct CustomPairKpis {
     unmatched_starts: f64,
     unmatched_ends: f64,
     inflight_overflow: f64,
+}
+
+#[derive(Debug, Clone, Default)]
+struct CustomSeriesKpis {
+    events: u64,
+    groups: BTreeMap<String, CustomSeriesGroupKpis>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct CustomSeriesGroupKpis {
+    count: u64,
+    max: i64,
+    last: i64,
 }
 
 /// One configured `syscall_<name>` custom-probe latency pair.
@@ -331,6 +843,7 @@ struct SessionKpis {
     cross_process_handoffs: HandoffAggregate,
     custom_events: BTreeMap<String, u64>,
     custom_pairs: BTreeMap<String, CustomPairKpis>,
+    custom_series: BTreeMap<String, CustomSeriesKpis>,
     syscalls: BTreeMap<String, SyscallKpis>,
     syscall_threads: BTreeMap<(String, u32), SyscallThreadKpis>,
     pmu_available: Option<bool>,
@@ -348,7 +861,7 @@ impl SessionKpis {
         let ipc = ipc_for_session(conn, session_id)?;
         let config: Value = serde_json::from_str(&session.config_json).unwrap_or(Value::Null);
         let (futex_waits, futex_total_ms) = futex_kpis(&config);
-        let (custom_events, custom_pairs) = custom_kpis(&config);
+        let (custom_events, custom_pairs, custom_series) = custom_kpis(&config);
         let (handoffs, cross_process_handoffs) = handoff_kpis(conn, session_id)?;
         let syscalls = syscall_kpis(conn, session_id)?;
         let syscall_threads = syscall_thread_kpis(conn, session_id)?;
@@ -372,6 +885,7 @@ impl SessionKpis {
             cross_process_handoffs,
             custom_events,
             custom_pairs,
+            custom_series,
             syscalls,
             syscall_threads,
             pmu_available,
@@ -558,6 +1072,70 @@ fn custom_pairs_block(baseline: &SessionKpis, candidate: &SessionKpis) -> Value 
         "candidate_pairs": candidate.custom_pairs.keys().collect::<Vec<_>>(),
         "pairs": pairs,
         "note": "custom_pairs residence comes from sessions.config_json.jfr.custom_pairs; latency is the application's start/end interval, not scheduler handoff.",
+    })
+}
+
+fn custom_series_block(baseline: &SessionKpis, candidate: &SessionKpis) -> Value {
+    let mut names: Vec<&String> = baseline
+        .custom_series
+        .keys()
+        .chain(candidate.custom_series.keys())
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    let mut series = serde_json::Map::new();
+    for name in names {
+        let baseline_series = baseline.custom_series.get(name);
+        let candidate_series = candidate.custom_series.get(name);
+        let mut group_names: Vec<&String> = baseline_series
+            .into_iter()
+            .flat_map(|series| series.groups.keys())
+            .chain(
+                candidate_series
+                    .into_iter()
+                    .flat_map(|series| series.groups.keys()),
+            )
+            .collect();
+        group_names.sort_unstable();
+        group_names.dedup();
+        let mut groups = serde_json::Map::new();
+        for group in group_names {
+            let baseline_group = baseline_series.and_then(|series| series.groups.get(group));
+            let candidate_group = candidate_series.and_then(|series| series.groups.get(group));
+            groups.insert(
+                group.clone(),
+                json!({
+                    "count": Kpi::optional(
+                        baseline_group.map(|group| group.count as f64),
+                        candidate_group.map(|group| group.count as f64),
+                    ).to_json(),
+                    "max": Kpi::optional(
+                        baseline_group.map(|group| group.max as f64),
+                        candidate_group.map(|group| group.max as f64),
+                    ).to_json(),
+                    "last": Kpi::optional(
+                        baseline_group.map(|group| group.last as f64),
+                        candidate_group.map(|group| group.last as f64),
+                    ).to_json(),
+                }),
+            );
+        }
+        series.insert(
+            name.clone(),
+            json!({
+                "events": Kpi::optional(
+                    baseline_series.map(|series| series.events as f64),
+                    candidate_series.map(|series| series.events as f64),
+                ).to_json(),
+                "groups": groups,
+            }),
+        );
+    }
+    json!({
+        "baseline_series": baseline.custom_series.keys().collect::<Vec<_>>(),
+        "candidate_series": candidate.custom_series.keys().collect::<Vec<_>>(),
+        "series": series,
+        "note": "custom_series comes from sessions.config_json.jfr.custom_series; max/last are per group and a group absent from one session is null, not zero. Compare the series in get_jfr for the bucket curve.",
     })
 }
 
@@ -921,7 +1499,13 @@ fn futex_kpis(config: &Value) -> (Option<f64>, Option<f64>) {
     (waits, total_ms)
 }
 
-fn custom_kpis(config: &Value) -> (BTreeMap<String, u64>, BTreeMap<String, CustomPairKpis>) {
+fn custom_kpis(
+    config: &Value,
+) -> (
+    BTreeMap<String, u64>,
+    BTreeMap<String, CustomPairKpis>,
+    BTreeMap<String, CustomSeriesKpis>,
+) {
     let mut events = BTreeMap::new();
     if let Some(event_types) = config
         .pointer("/jfr/custom_events/event_types")
@@ -965,7 +1549,35 @@ fn custom_kpis(config: &Value) -> (BTreeMap<String, u64>, BTreeMap<String, Custo
             );
         }
     }
-    (events, pairs)
+    let mut series = BTreeMap::new();
+    if let Some(series_map) = config
+        .pointer("/jfr/custom_series/series")
+        .and_then(Value::as_object)
+    {
+        for (name, summary) in series_map {
+            let mut groups = BTreeMap::new();
+            if let Some(group_map) = summary.get("groups").and_then(Value::as_object) {
+                for (group, aggregate) in group_map {
+                    groups.insert(
+                        group.clone(),
+                        CustomSeriesGroupKpis {
+                            count: aggregate.get("count").and_then(Value::as_u64).unwrap_or(0),
+                            max: aggregate.get("max").and_then(Value::as_i64).unwrap_or(0),
+                            last: aggregate.get("last").and_then(Value::as_i64).unwrap_or(0),
+                        },
+                    );
+                }
+            }
+            series.insert(
+                name.clone(),
+                CustomSeriesKpis {
+                    events: summary.get("events").and_then(Value::as_u64).unwrap_or(0),
+                    groups,
+                },
+            );
+        }
+    }
+    (events, pairs, series)
 }
 
 fn handoff_kpis(
@@ -1265,12 +1877,16 @@ fn stack_counts(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::asm::{insert_method_asm, MethodAsmRow, MAX_ASM_INSTRUCTIONS_PERSISTED};
     use crate::c2c::{insert_c2c_hotspots, C2cHotspotRow};
     use crate::cpu_accounting::{insert_thread_cpu, CpuAccountingRow};
     use crate::db::init_schema;
     use crate::env::EnvSnapshot;
     use crate::handoff::{bucket_index, insert_handoff_latency};
-    use crate::session::{create_session, finish_session, insert_folded_stacks, FoldedStackRow};
+    use crate::session::{
+        create_session, finish_session, insert_folded_stacks, upsert_session_metadata,
+        FoldedStackRow,
+    };
     use crate::uring::{insert_uring_histograms, UringHistogramRow};
 
     fn env() -> EnvSnapshot {
@@ -1496,6 +2112,10 @@ mod tests {
                 "custom_pairs": {"pairs": {"ring": {
                     "matched": 10, "p50_us": 100.0, "p99_us": 200.0, "max_us": 250.0,
                     "unmatched_starts": 1, "unmatched_ends": 0, "inflight_overflow": 0
+                }}},
+                "custom_series": {"series": {"backlog": {
+                    "events": 100,
+                    "groups": {"ring-0": {"count": 100, "max": 65536, "last": 1024}}
                 }}}
             }
         });
@@ -1511,6 +2131,10 @@ mod tests {
                 "custom_pairs": {"pairs": {"ring": {
                     "matched": 20, "p50_us": 50.0, "p99_us": 75.0, "max_us": 100.0,
                     "unmatched_starts": 0, "unmatched_ends": 2, "inflight_overflow": 1
+                }}},
+                "custom_series": {"series": {"backlog": {
+                    "events": 200,
+                    "groups": {"ring-0": {"count": 200, "max": 32768, "last": 512}}
                 }}}
             }
         });
@@ -1574,6 +2198,19 @@ mod tests {
         assert_eq!(
             report["jfr"]["custom_pairs"]["pairs"]["ring"]["unmatched_ends"]["delta"],
             2.0
+        );
+        assert_eq!(
+            report["jfr"]["custom_series"]["series"]["backlog"]["events"]["delta"],
+            100.0
+        );
+        assert_eq!(
+            report["jfr"]["custom_series"]["series"]["backlog"]["groups"]["ring-0"]["max"]["delta"],
+            -32768.0
+        );
+        assert_eq!(
+            report["jfr"]["custom_series"]["series"]["backlog"]["groups"]["ring-0"]["last"]
+                ["delta"],
+            -512.0
         );
         assert_eq!(report["c2c"]["remote_hitm"]["baseline"], 3.0);
         assert_eq!(report["c2c"]["remote_hitm"]["candidate"], 1.0);
@@ -1863,6 +2500,221 @@ mod tests {
         assert!(diff_sessions(&conn, &baseline, "missing", None, None).is_err());
         assert!(diff_sessions(&conn, &baseline, "missing", Some("nope"), None).is_err());
         assert!(diff_sessions(&conn, &baseline, "missing", None, Some(101.0)).is_err());
+    }
+
+    fn asm_row(
+        method: &str,
+        samples: u64,
+        instructions: u64,
+        bounds: u64,
+        barriers: u64,
+        safepoints: u64,
+        key: serde_json::Value,
+    ) -> MethodAsmRow {
+        MethodAsmRow {
+            method: method.into(),
+            code_addr: 0x1000,
+            code_size: 0x100,
+            load_ts_ns: 10,
+            instruction_count: Some(instructions),
+            bounds_checks: Some(bounds),
+            memory_barriers: Some(barriers),
+            safepoint_polls: Some(safepoints),
+            null_checks: Some(0),
+            available: true,
+            bytes_available: true,
+            samples,
+            instruction_limit: MAX_ASM_INSTRUCTIONS_PERSISTED as u64,
+            instructions_json: "[]".into(),
+            key_json: key.to_string(),
+            reason: None,
+        }
+    }
+
+    #[test]
+    fn diff_compares_jmh_scores_and_params() {
+        let (conn, baseline, candidate) = db();
+        upsert_session_metadata(
+            &conn,
+            &baseline,
+            "jmh",
+            &json!({
+                "benchmark": "pkg.Bench.run",
+                "params": {"threads": "4", "size": "1024"},
+                "primary": {"label": "throughput", "score": 1000.0, "score_unit": "ops/s"},
+            }),
+        )
+        .unwrap();
+        upsert_session_metadata(
+            &conn,
+            &candidate,
+            "jmh",
+            &json!({
+                "benchmark": "pkg.Bench.run",
+                "params": {"threads": "4", "size": "2048"},
+                "primary": {"label": "throughput", "score": 1250.0, "score_unit": "ops/s"},
+            }),
+        )
+        .unwrap();
+        let report = diff_sessions(&conn, &baseline, &candidate, None, None).unwrap();
+        let benchmark = &report["benchmark"];
+        assert_eq!(benchmark["available"], true);
+        assert_eq!(benchmark["score"]["baseline"], 1000.0);
+        assert_eq!(benchmark["score"]["candidate"], 1250.0);
+        assert_eq!(benchmark["score"]["delta_pct"], 25.0);
+        assert_eq!(benchmark["benchmark"]["same"], true);
+        assert_eq!(benchmark["params"]["same"], false);
+        assert_eq!(benchmark["params"]["candidate"]["size"], "2048");
+    }
+
+    #[test]
+    fn diff_compares_hot_method_assembly_counts_and_keys() {
+        let (mut conn, baseline, candidate) = db();
+        insert_method_asm(
+            &mut conn,
+            &baseline,
+            &[
+                asm_row(
+                    "pkg.C.hot",
+                    20,
+                    100,
+                    2,
+                    0,
+                    3,
+                    json!([
+                        {"kind": "bounds_check", "text": "cmp rdx,[rax+10h]"},
+                        {"kind": "safepoint_poll", "text": "test [r15+20h],eax"}
+                    ]),
+                ),
+                asm_row("pkg.C.baseline_only", 1, 10, 0, 0, 0, json!([])),
+            ],
+        )
+        .unwrap();
+        insert_method_asm(
+            &mut conn,
+            &candidate,
+            &[
+                asm_row(
+                    "pkg.C.hot",
+                    20,
+                    120,
+                    1,
+                    2,
+                    4,
+                    json!([
+                        {"kind": "memory_barrier", "text": "lock add [rdi],1"},
+                        {"kind": "safepoint_poll", "text": "test [r15+20h],eax"}
+                    ]),
+                ),
+                asm_row("pkg.C.candidate_only", 1, 10, 0, 0, 0, json!([])),
+            ],
+        )
+        .unwrap();
+
+        let report = diff_sessions(&conn, &baseline, &candidate, None, None).unwrap();
+        let asm = &report["method_asm"];
+        assert_eq!(asm["available"], true);
+        assert_eq!(asm["baseline_only"], 1);
+        assert_eq!(asm["candidate_only"], 1);
+        let methods = asm["methods"].as_array().unwrap();
+        assert_eq!(methods.len(), 1, "{methods:?}");
+        let hot = &methods[0];
+        assert_eq!(hot["method"], "pkg.C.hot");
+        assert_eq!(hot["changed"], true);
+        assert_eq!(hot["instruction_count"]["delta"], 20.0);
+        assert_eq!(hot["bounds_checks"]["baseline"], 2.0);
+        assert_eq!(hot["bounds_checks"]["candidate"], 1.0);
+        assert_eq!(hot["memory_barriers"]["delta"], 2.0);
+        let added = hot["key_differences"]["added"].as_array().unwrap();
+        assert!(added
+            .iter()
+            .any(|item| item.as_str().unwrap().contains("memory_barrier")));
+        let removed = hot["key_differences"]["removed"].as_array().unwrap();
+        assert!(!removed.is_empty());
+    }
+
+    #[test]
+    fn diff_emits_hardware_and_clock_warnings() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        init_schema(&conn).unwrap();
+        let baseline = seed(
+            &mut conn,
+            "baseline",
+            &[("App.read(App.java:10)", 20)],
+            0,
+            &[],
+            None,
+        );
+        let candidate = seed(
+            &mut conn,
+            "candidate",
+            &[("App.read(App.java:10)", 20)],
+            0,
+            &[],
+            None,
+        );
+        upsert_session_metadata(
+            &conn,
+            &baseline,
+            "hardware",
+            &json!({
+                "clocksource": "hpet",
+                "online_cpus": [0, 1],
+                "cpu_governors": {"0": "powersave", "1": "performance"},
+                "affinity": {"pid:1": [0]},
+                "active_cpus": [0],
+            }),
+        )
+        .unwrap();
+        upsert_session_metadata(
+            &conn,
+            &candidate,
+            "hardware",
+            &json!({
+                "clocksource": "tsc",
+                "online_cpus": [0, 1],
+                "cpu_governors": {"0": "performance", "1": "performance"},
+                "affinity": {"pid:1": [0, 1]},
+                "active_cpus": [0, 1],
+            }),
+        )
+        .unwrap();
+
+        let report = diff_sessions(&conn, &baseline, &candidate, None, None).unwrap();
+        let warnings = report["warnings"].as_array().unwrap();
+        let codes: Vec<&str> = warnings
+            .iter()
+            .filter_map(|warning| warning["code"].as_str())
+            .collect();
+        assert!(codes.contains(&"clocksource_not_tsc"), "{codes:?}");
+        assert!(codes.contains(&"non_performance_governor"), "{codes:?}");
+        assert!(codes.contains(&"governor_mismatch"), "{codes:?}");
+        assert!(codes.contains(&"affinity_mismatch"), "{codes:?}");
+        // The warning text names the concrete skew source.
+        let clocksource = warnings
+            .iter()
+            .find(|warning| warning["code"] == "clocksource_not_tsc")
+            .unwrap();
+        assert!(clocksource["message"].as_str().unwrap().contains("hpet"));
+        assert_eq!(report["hardware"]["baseline_available"], true);
+        assert_eq!(report["hardware"]["candidate_available"], true);
+    }
+
+    #[test]
+    fn diff_reports_missing_hardware_metadata_instead_of_clean() {
+        let (conn, baseline, candidate) = db();
+        let report = diff_sessions(&conn, &baseline, &candidate, None, None).unwrap();
+        let codes: Vec<&str> = report["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|warning| warning["code"].as_str())
+            .collect();
+        assert!(
+            codes.contains(&"hardware_metadata_unavailable"),
+            "{codes:?}"
+        );
+        assert_eq!(report["hardware"]["baseline_available"], false);
     }
 
     #[test]

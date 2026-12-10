@@ -17,7 +17,10 @@ use jprof_common::custom_probe::{
     CustomProbeHistogramRow, CustomProbeLatencyRow, CustomProbeOutlierRow,
     CustomProbePairThreadRow, CustomProbeRow, CustomProbeRows, CustomProbeStackRow,
 };
-use jprof_common::{FoldedStackRow, HandoffLatencyRow, MethodRow, HANDOFF_BUCKETS};
+use jprof_common::{
+    FoldedStackRow, HandoffLatencyRow, MethodAsmRow, MethodRow, HANDOFF_BUCKETS,
+    MAX_ASM_INSTRUCTIONS_PERSISTED, MAX_METHOD_ASM_ROWS,
+};
 use jprof_symbolizer::{JitLog, Symbolizer};
 
 /// Build a symbolizer for one target.
@@ -72,6 +75,108 @@ pub fn methods_from_symbolizers(symbolizers: &HashMap<u32, Symbolizer>) -> Vec<M
         }
     }
     methods.into_values().collect()
+}
+
+/// Extract the hot Java methods from folded CPU stacks.
+///
+/// Frames are counted once per stack, weighted by the stack's sample count, so
+/// a recursive method does not dominate purely because it appears repeatedly
+/// in one stack.  Non-Java frames (`[unknown]`, native symbols without a
+/// package, kernel frames) are skipped.
+pub fn hot_methods_from_folded(folded: &[FoldedStackRow], limit: usize) -> Vec<(String, u64)> {
+    use std::collections::BTreeSet;
+    let mut counts: BTreeMap<String, u64> = BTreeMap::new();
+    for row in folded.iter().filter(|row| row.kind == "cpu") {
+        let mut seen = BTreeSet::new();
+        for frame in row.stack_text.split(';') {
+            let Some(method) = folded_frame_method(frame) else {
+                continue;
+            };
+            if seen.insert(method.clone()) {
+                let entry = counts.entry(method).or_insert(0);
+                *entry = entry.saturating_add(row.sample_count.max(0) as u64);
+            }
+        }
+    }
+    let mut methods: Vec<(String, u64)> = counts.into_iter().collect();
+    methods.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    methods.truncate(limit.max(1));
+    methods
+}
+
+fn folded_frame_method(frame: &str) -> Option<String> {
+    let text = frame.trim();
+    let text = text.strip_suffix("[inlined]").unwrap_or(text).trim();
+    let base = text.split('(').next()?.trim();
+    if base.is_empty()
+        || base.starts_with('[')
+        || base.contains(' ')
+        || base.contains('+')
+        || !base.contains('.')
+    {
+        return None;
+    }
+    Some(base.to_string())
+}
+
+/// Disassemble the hot methods that have compiled code in any target's JIT
+/// log.  Rows are bounded by [`MAX_METHOD_ASM_ROWS`] and each instruction list
+/// by [`MAX_ASM_INSTRUCTIONS_PERSISTED`]; the key-feature counts cover the whole
+/// decoded region.
+pub fn build_method_asm_rows(
+    symbolizers: &HashMap<u32, Symbolizer>,
+    folded: &[FoldedStackRow],
+    at_ts: u64,
+) -> Vec<MethodAsmRow> {
+    let hot = hot_methods_from_folded(folded, MAX_METHOD_ASM_ROWS);
+    let mut rows = Vec::new();
+    for (method, samples) in hot {
+        for symbolizer in symbolizers.values() {
+            let Some(asm) = symbolizer.jit.disassemble_method(&method, at_ts) else {
+                continue;
+            };
+            let instructions: Vec<&jprof_symbolizer::AsmInstruction> = asm
+                .instructions
+                .iter()
+                .take(MAX_ASM_INSTRUCTIONS_PERSISTED)
+                .collect();
+            let instructions_json =
+                serde_json::to_string(&instructions).unwrap_or_else(|_| "[]".to_string());
+            let key: Vec<serde_json::Value> = instructions
+                .iter()
+                .filter(|instruction| instruction.kind.is_some())
+                .take(256)
+                .map(|instruction| {
+                    serde_json::json!({
+                        "kind": instruction.kind,
+                        "text": instruction.text,
+                        "address": instruction.address,
+                    })
+                })
+                .collect();
+            let key_json = serde_json::to_string(&key).unwrap_or_else(|_| "[]".to_string());
+            rows.push(MethodAsmRow {
+                method: asm.method,
+                code_addr: asm.code_addr,
+                code_size: asm.code_size,
+                load_ts_ns: asm.load_ts_ns,
+                instruction_count: asm.available.then_some(asm.instruction_count),
+                bounds_checks: asm.available.then_some(asm.bounds_checks),
+                memory_barriers: asm.available.then_some(asm.memory_barriers),
+                safepoint_polls: asm.available.then_some(asm.safepoint_polls),
+                null_checks: asm.available.then_some(asm.null_checks),
+                available: asm.available,
+                bytes_available: asm.bytes_available,
+                samples,
+                instruction_limit: MAX_ASM_INSTRUCTIONS_PERSISTED as u64,
+                instructions_json,
+                key_json,
+                reason: asm.reason,
+            });
+            break;
+        }
+    }
+    rows
 }
 
 /// Aggregate a raw multi-process capture into folded-stack rows.
@@ -658,6 +763,7 @@ mod tests {
             load_ts_ns: 1_000,
             unload_ts_ns: u64::MAX,
             root_method_id: method_id,
+            code: None,
             pcs: vec![PcEntry {
                 pc: 0x1010,
                 frames: vec![
@@ -869,6 +975,7 @@ mod uring_tests {
             load_ts_ns: 0,
             unload_ts_ns: u64::MAX,
             root_method_id: 100,
+            code: None,
             pcs: vec![PcEntry {
                 pc: 0x1010,
                 frames: vec![InlineFrame {

@@ -96,6 +96,10 @@ use crate::jfr_custom::{
     JfrCustomEventSummary, JfrPairSpec, JfrPairSummary, MAX_JFR_CUSTOM_EVENT_TYPES,
     MAX_JFR_CUSTOM_JSON_BYTES,
 };
+use crate::jfr_series::{
+    merge_custom_series_maps, normalize_jfr_series_specs, parse_jfr_custom_series, JfrSeriesSpec,
+    JfrSeriesSummary,
+};
 
 /// JEP 520 on-demand method timing is capped at five filters per capture.
 pub const MAX_JFR_METHODS: usize = 5;
@@ -105,6 +109,46 @@ pub const MAX_JFR_METHODS: usize = 5;
 /// `jdk.ExecutionSample#period = 10 ms`, and the inline setting is accepted by
 /// `jcmd JFR.start`.
 pub const JFR_EXECUTION_PERIOD: &str = "10ms";
+
+/// JEP 509 CPU-time sampling events (JDK 25+, Linux only).
+pub const JFR_CPUTIME_EVENT: &str = "jdk.CPUTimeSample";
+pub const JFR_CPUTIME_LOST_EVENT: &str = "jdk.CPUTimeSamplesLost";
+/// `profile.jfc`'s default CPU-time throttle on JDK 25.
+pub const JFR_CPUTIME_THROTTLE: &str = "10ms";
+/// Bounded CPU-time sample cap; 20k at 10 ms is over three minutes of one
+/// fully busy thread, well above a normal jprof window.
+pub const MAX_JFR_CPUTIME_EVENTS: u64 = 20_000;
+pub const MAX_JFR_CPUTIME_TOP: usize = 20;
+
+/// `JFR.start` inline settings for JEP 509, or an empty vector when the target
+/// is not Linux/JDK 25+.
+pub fn cputime_jfr_args(jdk_major: u32) -> Vec<String> {
+    if cfg!(target_os = "linux") && jdk_major >= 25 {
+        vec![
+            format!("+{JFR_CPUTIME_EVENT}#enabled=true"),
+            format!("+{JFR_CPUTIME_EVENT}#throttle={JFR_CPUTIME_THROTTLE}"),
+            format!("+{JFR_CPUTIME_LOST_EVENT}#enabled=true"),
+        ]
+    } else {
+        Vec::new()
+    }
+}
+
+/// Events requested from `jfr print`.  The JEP 509 types are only added for a
+/// JDK that can have them; asking an older JDK for an unknown type can fail the
+/// whole print.
+pub fn jfr_print_events(jdk_major: Option<u32>) -> String {
+    let mut events = "jdk.GCPhasePause,jdk.SafepointBegin,jdk.SafepointEnd,\
+                      jdk.ExecutionSample,jdk.ObjectAllocationSample,\
+                      jdk.JavaMonitorEnter,jdk.VirtualThreadPinned,\
+                      jdk.GCHeapMemoryUsage,jdk.GCHeapSummary,\
+                      jdk.GCHeapConfiguration,jdk.OldObjectSample"
+        .to_string();
+    if cfg!(target_os = "linux") && jdk_major.is_some_and(|version| version >= 25) {
+        events.push_str(",jdk.CPUTimeSample,jdk.CPUTimeSamplesLost");
+    }
+    events
+}
 
 /// Hard cap on parsed `jdk.ExecutionSample` events per capture.  A 60 s
 /// window at 10 ms is 6000 events, so this only bounds a pathological JDK or a
@@ -581,6 +625,94 @@ impl JfrExecutionSummary {
     }
 }
 
+/// JEP 509 `jdk.CPUTimeSample` aggregation plus the companion
+/// `jdk.CPUTimeSamplesLost` counter.
+///
+/// CPU-time samples are produced by the Linux CPU timer, so a stack can
+/// include native FFM frames executed on the thread even though the existing
+/// `jdk.ExecutionSample` sampler does not see them.  The sample count is the
+/// weight; JFR does not attach a per-sample duration, so no synthetic
+/// nanoseconds are invented here.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JfrCpuTimeSummary {
+    #[serde(default)]
+    pub samples: JfrExecutionSummary,
+    #[serde(default)]
+    pub lost_samples: u64,
+    #[serde(default)]
+    pub lost_events: u64,
+    #[serde(default)]
+    pub sampling_period: Option<String>,
+    #[serde(default)]
+    pub biased_samples: u64,
+}
+
+impl JfrCpuTimeSummary {
+    fn merge(&mut self, other: &JfrCpuTimeSummary) {
+        self.samples.merge(&other.samples);
+        self.lost_samples = self.lost_samples.saturating_add(other.lost_samples);
+        self.lost_events = self.lost_events.saturating_add(other.lost_events);
+        self.biased_samples = self.biased_samples.saturating_add(other.biased_samples);
+        if self.sampling_period.is_none() {
+            self.sampling_period = other.sampling_period.clone();
+        }
+    }
+
+    fn record_event(&mut self, values: &Value) {
+        if self.sampling_period.is_none() {
+            self.sampling_period = values
+                .get("samplingPeriod")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+        }
+        if values
+            .get("biased")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            self.biased_samples = self.biased_samples.saturating_add(1);
+        }
+        self.samples.record_event(values);
+    }
+
+    fn to_json(&self) -> Value {
+        let mut value = self.samples.to_json();
+        if let Value::Object(object) = &mut value {
+            object.insert(
+                "event".to_string(),
+                Value::String(JFR_CPUTIME_EVENT.to_string()),
+            );
+            object.insert("lost_samples".to_string(), json!(self.lost_samples));
+            object.insert("lost_events".to_string(), json!(self.lost_events));
+            object.insert(
+                "sampling_period".to_string(),
+                self.sampling_period
+                    .clone()
+                    .map(Value::String)
+                    .unwrap_or(Value::Null),
+            );
+            object.insert("biased_samples".to_string(), json!(self.biased_samples));
+            object.insert(
+                "throttle".to_string(),
+                Value::String(JFR_CPUTIME_THROTTLE.to_string()),
+            );
+            object.insert("max_events".to_string(), json!(MAX_JFR_CPUTIME_EVENTS));
+            object.insert("max_top_rows".to_string(), json!(MAX_JFR_CPUTIME_TOP));
+            object.insert(
+                "note".to_string(),
+                Value::String(
+                    "JEP 509 CPU-time samples (Linux, JDK 25+); a stack includes native \
+                     FFM frames executed on the sampled thread. sample_count is the weight; \
+                     JFR does not attach a per-sample duration, so no nanoseconds are \
+                     synthesized. lost_samples is the sum of jdk.CPUTimeSamplesLost.lostSamples."
+                        .to_string(),
+                ),
+            );
+        }
+        value
+    }
+}
+
 fn pct(value: u64, total: u64) -> f64 {
     if total == 0 {
         0.0
@@ -597,7 +729,15 @@ fn merge_counts(target: &mut BTreeMap<String, u64>, other: &BTreeMap<String, u64
 }
 
 fn sampled_thread_name(values: &Value) -> String {
-    thread_name(values, "sampledThread")
+    let sampled = thread_name(values, "sampledThread");
+    if sampled == "<unknown>" {
+        // jdk.CPUTimeSample (JEP 509) carries `eventThread` instead of
+        // `sampledThread`; falling back keeps per-thread attribution real
+        // rather than labelling every CPU-time sample "<unknown>".
+        thread_name(values, "eventThread")
+    } else {
+        sampled
+    }
 }
 
 /// Thread name from a JFR event field such as `eventThread`, `sampledThread`
@@ -1591,6 +1731,11 @@ pub struct JfrSummary {
     pub pinned: JfrPinnedSummary,
     #[serde(default)]
     pub heap: JfrHeapSummary,
+    /// JEP 509 `jdk.CPUTimeSample` stacks and lost-sample counter (JDK 25+
+    /// on Linux).  Kept separate from `execution` because the sampling
+    /// mechanism, weight and lost-sample accounting differ.
+    #[serde(default)]
+    pub cputime: JfrCpuTimeSummary,
     /// Arbitrary application JFR events requested by the caller.  The map is
     /// keyed by the exact event type and contains bounded field aggregates.
     #[serde(default)]
@@ -1598,6 +1743,9 @@ pub struct JfrSummary {
     /// Paired start/end application events (queue residence).
     #[serde(default)]
     pub custom_pairs: BTreeMap<String, JfrPairSummary>,
+    /// Bounded per-group, per-bucket series for numeric application fields.
+    #[serde(default)]
+    pub custom_series: BTreeMap<String, JfrSeriesSummary>,
 }
 
 impl JfrSummary {
@@ -1610,8 +1758,10 @@ impl JfrSummary {
         self.monitor.merge(&other.monitor);
         self.pinned.merge(&other.pinned);
         self.heap.merge(&other.heap);
+        self.cputime.merge(&other.cputime);
         merge_custom_event_maps(&mut self.custom, &other.custom);
         merge_custom_pair_maps(&mut self.custom_pairs, &other.custom_pairs);
+        merge_custom_series_maps(&mut self.custom_series, &other.custom_series);
         for method in &other.method_timing {
             if let Some(existing) = self
                 .method_timing
@@ -1653,6 +1803,7 @@ impl JfrSummary {
             "monitor_enter": self.monitor.to_json(),
             "virtual_thread_pinned": self.pinned.to_json(),
             "heap": self.heap.to_json(),
+            "cputime": self.cputime.to_json(),
             "custom_events": self.custom.iter().map(|(event, summary)| {
                 (event.clone(), summary.to_json())
             }).collect::<serde_json::Map<String, Value>>(),
@@ -1706,6 +1857,9 @@ pub struct JfrCapture {
     pub custom_pairs_requested: Vec<JfrPairSpec>,
     pub custom_pairs_available: bool,
     pub custom_pairs_reason: Option<String>,
+    pub custom_series_requested: Vec<JfrSeriesSpec>,
+    pub custom_series_available: bool,
+    pub custom_series_reason: Option<String>,
     pub jdk_versions: BTreeMap<u32, u32>,
 }
 
@@ -1746,6 +1900,11 @@ impl JfrCapture {
             custom_pairs_reason: Some(
                 "no custom JFR pairs were requested; pass jfr_pairs / --jfr-pair-spec".to_string(),
             ),
+            custom_series_requested: Vec::new(),
+            custom_series_available: false,
+            custom_series_reason: Some(
+                "no custom JFR series were requested; pass jfr_series / --jfr-series".to_string(),
+            ),
             jdk_versions: BTreeMap::new(),
         }
     }
@@ -1757,6 +1916,7 @@ impl JfrCapture {
         methods: &[String],
         events: &[String],
         pairs: &[JfrPairSpec],
+        series: &[JfrSeriesSpec],
     ) -> Self {
         let reason = reason.into();
         Self {
@@ -1797,6 +1957,11 @@ impl JfrCapture {
             custom_pairs_available: false,
             custom_pairs_reason: Some(format!(
                 "custom JFR pairs are unavailable because JFR capture did not succeed: {reason}"
+            )),
+            custom_series_requested: series.to_vec(),
+            custom_series_available: false,
+            custom_series_reason: Some(format!(
+                "custom JFR series are unavailable because JFR capture did not succeed: {reason}"
             )),
             jdk_versions: BTreeMap::new(),
         }
@@ -1935,6 +2100,61 @@ impl JfrCapture {
             }
         }
 
+        let cputime_reason = if !self.enabled {
+            "JFR capture was not enabled for this session; JEP 509 CPU-time samples need \
+             enable_jfr=true / --jfr"
+                .to_string()
+        } else if !self.available {
+            format!(
+                "jdk.CPUTimeSample is unavailable because JFR capture did not succeed: {}",
+                self.reason
+            )
+        } else if self.summary.cputime.samples.event_count == 0 {
+            let jdk25 = self
+                .jdk_versions
+                .values()
+                .filter(|version| **version >= 25)
+                .count();
+            if jdk25 == 0 {
+                format!(
+                    "jdk.CPUTimeSample requires JDK 25+ on Linux; parsed JVM version(s) are \
+                     {}",
+                    self.jdk_versions
+                        .values()
+                        .map(u32::to_string)
+                        .collect::<Vec<_>>()
+                        .join(",")
+                )
+            } else {
+                format!(
+                    "jfr print returned 0 jdk.CPUTimeSample events from {jdk25} JDK 25+ JVM(s); \
+                     the Linux CPU timer only emits samples for threads that actually consume \
+                     CPU time during the window (and the event must be supported by the JDK build)"
+                )
+            }
+        } else {
+            format!(
+                "parsed {} jdk.CPUTimeSample event(s) plus {} lost-sample event(s) from {} \
+                 parsed JVM(s)",
+                self.summary.cputime.samples.event_count,
+                self.summary.cputime.lost_events,
+                self.per_jvm.len()
+            )
+        };
+        let mut cputime = self.summary.cputime.to_json();
+        if let Value::Object(object) = &mut cputime {
+            object.insert(
+                "available".to_string(),
+                Value::Bool(self.summary.cputime.samples.event_count > 0),
+            );
+            object.insert("reason".to_string(), Value::String(cputime_reason));
+            object.insert("experimental".to_string(), Value::Bool(true));
+            object.insert(
+                "requires".to_string(),
+                Value::String("Linux + JDK 25+ (JEP 509)".to_string()),
+            );
+        }
+
         let execution = self.summary.execution.to_json();
         let mut execution_obj = execution.as_object().cloned().unwrap_or_default();
         execution_obj.insert(
@@ -1969,6 +2189,22 @@ impl JfrCapture {
             "max_outliers_per_pair": crate::jfr_custom::MAX_JFR_PAIR_OUTLIERS,
             "note": "pairing matches the supplied start/end event types by the supplied key fields; latency is end timestamp minus start timestamp (default JFR startTime), bounded by the in-flight and outlier caps",
             "pairs": self.summary.custom_pairs.iter().map(|(name, summary)| {
+                (name.clone(), summary.to_json())
+            }).collect::<serde_json::Map<String, Value>>(),
+        });
+
+        let custom_series = json!({
+            "available": self.custom_series_available,
+            "reason": self.custom_series_reason,
+            "requested": self.custom_series_requested,
+            "max_specs": crate::jfr_series::MAX_JFR_SERIES_SPECS,
+            "max_events": crate::jfr_series::MAX_JFR_SERIES_EVENTS,
+            "max_groups": crate::jfr_series::MAX_JFR_SERIES_GROUPS,
+            "max_buckets_per_group": crate::jfr_series::MAX_JFR_SERIES_BUCKETS,
+            "note": "buckets are absolute epoch-nanosecond ranges and only exist when a sample \
+                     landed in them; a gap is missing data, not zero. Integer fields only; \
+                     nulls/floats/strings are counted separately.",
+            "series": self.summary.custom_series.iter().map(|(name, summary)| {
                 (name.clone(), summary.to_json())
             }).collect::<serde_json::Map<String, Value>>(),
         });
@@ -2021,8 +2257,10 @@ impl JfrCapture {
             "monitor_enter": monitor,
             "virtual_thread_pinned": pinned,
             "heap": heap,
+            "cputime": cputime,
             "custom_events": custom_events,
             "custom_pairs": custom_pairs,
+            "custom_series": custom_series,
             "top_methods": top_methods,
             "top_stacks": top_stacks,
             "per_jvm": self.per_jvm.iter().map(|jvm| json!({
@@ -2037,10 +2275,14 @@ impl JfrCapture {
                 "monitor_enter": jvm.summary.monitor.to_json(),
                 "virtual_thread_pinned": jvm.summary.pinned.to_json(),
                 "heap": jvm.summary.heap.to_json(),
+                "cputime": jvm.summary.cputime.to_json(),
                 "custom_events": jvm.summary.custom.iter().map(|(event, summary)| {
                     (event.clone(), summary.to_json())
                 }).collect::<serde_json::Map<String, Value>>(),
                 "custom_pairs": jvm.summary.custom_pairs.iter().map(|(name, summary)| {
+                    (name.clone(), summary.to_json())
+                }).collect::<serde_json::Map<String, Value>>(),
+                "custom_series": jvm.summary.custom_series.iter().map(|(name, summary)| {
                     (name.clone(), summary.to_json())
                 }).collect::<serde_json::Map<String, Value>>(),
             })).collect::<Vec<_>>(),
@@ -2056,8 +2298,10 @@ pub struct JfrSession {
     methods: Vec<String>,
     events: Vec<String>,
     pairs: Vec<JfrPairSpec>,
+    series: Vec<JfrSeriesSpec>,
     custom_events_reason: Option<String>,
     custom_pairs_reason: Option<String>,
+    custom_series_reason: Option<String>,
     workdir: Option<PathBuf>,
     jcmd: Option<PathBuf>,
     jfr: Option<PathBuf>,
@@ -2090,8 +2334,9 @@ impl JfrSession {
         methods: &[String],
         events: &[String],
         pairs: &[JfrPairSpec],
+        series: &[JfrSeriesSpec],
     ) -> Self {
-        match Self::try_start(target_pids, duration, methods, events, pairs) {
+        match Self::try_start(target_pids, duration, methods, events, pairs, series) {
             Ok(session) => session,
             Err(err) => Self {
                 start_ns: mono_now_ns(),
@@ -2099,8 +2344,10 @@ impl JfrSession {
                 methods: methods.to_vec(),
                 events: events.to_vec(),
                 pairs: pairs.to_vec(),
+                series: series.to_vec(),
                 custom_events_reason: Some(format!("{err:#}")),
                 custom_pairs_reason: Some(format!("{err:#}")),
+                custom_series_reason: Some(format!("{err:#}")),
                 workdir: None,
                 jcmd: None,
                 jfr: None,
@@ -2129,12 +2376,14 @@ impl JfrSession {
         methods: &[String],
         events: &[String],
         pairs: &[JfrPairSpec],
+        series: &[JfrSeriesSpec],
     ) -> Result<Self> {
         if target_pids.is_empty() {
             bail!("no target pids for JFR capture");
         }
         let mut events = normalize_jfr_event_names(events)?;
         let pairs = normalize_jfr_pair_specs(pairs)?;
+        let series = normalize_jfr_series_specs(series)?;
         for pair in &pairs {
             for event in [&pair.start_event, &pair.end_event] {
                 if !events.contains(event) {
@@ -2142,10 +2391,15 @@ impl JfrSession {
                 }
             }
         }
+        for spec in &series {
+            if !events.contains(&spec.event) {
+                events.push(spec.event.clone());
+            }
+        }
         if events.len() > MAX_JFR_CUSTOM_EVENT_TYPES {
             bail!(
-                "jfr pairing events plus jfr_events exceed the {MAX_JFR_CUSTOM_EVENT_TYPES} \
-                 custom event type cap"
+                "jfr pairing/series events plus jfr_events exceed the \
+                 {MAX_JFR_CUSTOM_EVENT_TYPES} custom event type cap"
             );
         }
         if methods.len() > MAX_JFR_METHODS {
@@ -2197,6 +2451,9 @@ impl JfrSession {
         // recorded instead of failing the whole capture.
         let mut execution_period = JFR_EXECUTION_PERIOD.to_string();
         let mut execution_setting_fallback: Option<String> = None;
+        // JEP 509 is Linux-only and available from JDK 25.  The events are
+        // experimental but do not require -XX:+UnlockExperimentalVMOptions.
+        let mut cputime_setting_fallback: Option<String> = None;
 
         for pid in target_pids {
             if !Path::new(&format!("/proc/{pid}")).exists() {
@@ -2256,6 +2513,12 @@ impl JfrSession {
             for event in &events {
                 args.push(format!("+{event}#enabled=true"));
             }
+            // JEP 509 CPU-time profiling: Linux + JDK 25+ only.  `profile.jfc`
+            // already sets a 10 ms throttle on JDK 25; making it explicit keeps
+            // the attribution independent of a user-supplied settings file.
+            // jdk.CPUTimeSamplesLost is enabled by default but named explicitly
+            // so the lost-sample counter is always part of the print set.
+            args.extend(cputime_jfr_args(jdk_major));
             let mut use_method_timing = false;
             if !methods.is_empty() {
                 if jdk_major >= 25 {
@@ -2315,6 +2578,32 @@ impl JfrSession {
                     "start-retry-exec",
                 )?;
             }
+            if !start.success
+                && args
+                    .iter()
+                    .any(|arg| arg.starts_with(&format!("+{JFR_CPUTIME_EVENT}#")))
+            {
+                // An older/patched build can advertise JDK 25 but reject the
+                // experimental CPU-time settings.  Retry without them and keep
+                // the rest of the recording; the concrete reason is surfaced by
+                // cputime.reason (zero events) instead of failing the capture.
+                let detail = first_detail(&start.stderr)
+                    .or_else(|| first_detail(&start.stdout))
+                    .unwrap_or_else(|| start.status.clone());
+                cputime_setting_fallback = Some(format!(
+                    "jcmd JFR.start rejected the JEP 509 CPU-time settings ({detail}); \
+                     retried without jdk.CPUTimeSample"
+                ));
+                args.retain(|arg| !arg.starts_with(&format!("+{JFR_CPUTIME_EVENT}#")));
+                args.retain(|arg| !arg.starts_with(&format!("+{JFR_CPUTIME_LOST_EVENT}#")));
+                start = run_bounded(
+                    &jcmd,
+                    &args,
+                    Duration::from_secs(60),
+                    &workdir,
+                    "start-retry-cputime",
+                )?;
+            }
             if !start.success {
                 skipped.push(JfrSkipped {
                     pid: *pid,
@@ -2343,14 +2632,20 @@ impl JfrSession {
             });
         }
 
+        if let Some(fallback) = &cputime_setting_fallback {
+            eprintln!("jprof jfr: {fallback}");
+        }
+
         Ok(Self {
             start_ns,
             window_duration: duration,
             methods: methods.to_vec(),
             events,
             pairs,
+            series,
             custom_events_reason: None,
             custom_pairs_reason: None,
+            custom_series_reason: None,
             workdir: Some(workdir),
             jcmd: Some(jcmd),
             jfr: Some(jfr),
@@ -2381,6 +2676,7 @@ impl JfrSession {
             let methods = std::mem::take(&mut self.methods);
             let events = std::mem::take(&mut self.events);
             let pairs = std::mem::take(&mut self.pairs);
+            let series = std::mem::take(&mut self.series);
             let method_timing_reason = self.method_timing_reason.take();
             let jdk_versions = std::mem::take(&mut self.jdk_versions);
             self.cleanup();
@@ -2421,6 +2717,12 @@ impl JfrSession {
                     "JFR recording could not be started, so no custom pairs were collected: \
                      {reason}"
                 )),
+                custom_series_requested: series,
+                custom_series_available: false,
+                custom_series_reason: Some(format!(
+                    "JFR recording could not be started, so no custom series were collected: \
+                     {reason}"
+                )),
                 jdk_versions,
             };
         }
@@ -2433,6 +2735,7 @@ impl JfrSession {
                 &self.methods,
                 &self.events,
                 &self.pairs,
+                &self.series,
             );
         };
         let Some(jfr) = self.jfr.clone() else {
@@ -2443,6 +2746,7 @@ impl JfrSession {
                 &self.methods,
                 &self.events,
                 &self.pairs,
+                &self.series,
             );
         };
         let Some(workdir) = self.workdir.clone() else {
@@ -2452,6 +2756,7 @@ impl JfrSession {
                 &self.methods,
                 &self.events,
                 &self.pairs,
+                &self.series,
             );
         };
 
@@ -2460,8 +2765,11 @@ impl JfrSession {
         let mut method_timing_reason = self.method_timing_reason.clone();
         let mut custom_failure: Option<String> = self.custom_events_reason.clone();
         let mut custom_pairs_failure: Option<String> = self.custom_pairs_reason.clone();
+        let mut custom_series_failure: Option<String> = self.custom_series_reason.clone();
         let requested_events = self.events.clone();
         let requested_pairs = self.pairs.clone();
+        let requested_series = self.series.clone();
+        let window_ns = self.window_duration.as_nanos().min(u128::from(u64::MAX)) as u64;
         let mut skipped = std::mem::take(&mut self.skipped);
         let recordings = std::mem::take(&mut self.recordings);
         let mut stopped: Vec<(Recording, u64)> = Vec::new();
@@ -2574,16 +2882,14 @@ impl JfrSession {
 
         // Phase 2: parse the stopped recordings and clean their files.
         for (recording, file_bytes) in stopped {
+            let print_events = jfr_print_events(recording.jdk_major);
             let events = run_bounded(
                 &jfr,
                 &[
                     "print".to_string(),
                     "--json".to_string(),
                     "--events".to_string(),
-                    "jdk.GCPhasePause,jdk.SafepointBegin,jdk.SafepointEnd,jdk.ExecutionSample,\
-                     jdk.ObjectAllocationSample,jdk.JavaMonitorEnter,jdk.VirtualThreadPinned,\
-                     jdk.GCHeapMemoryUsage,jdk.GCHeapSummary,jdk.GCHeapConfiguration,jdk.OldObjectSample"
-                        .to_string(),
+                    print_events,
                     recording.file.display().to_string(),
                 ],
                 Duration::from_secs(60),
@@ -2614,11 +2920,12 @@ impl JfrSession {
                 }
             };
 
-            // Custom events and pairs are printed separately from the standard
-            // set.  A failure here must not discard the GC/safepoint/execution
-            // data; the exact reason is reported in custom_events/custom_pairs.
-            let (custom_events, custom_pairs) = if requested_events.is_empty() {
-                (None, None)
+            // Custom events, pairs and series are printed separately from the
+            // standard set.  A failure here must not discard the
+            // GC/safepoint/execution data; the exact reason is reported in
+            // custom_events/custom_pairs/custom_series.
+            let (custom_events, custom_pairs, custom_series) = if requested_events.is_empty() {
+                (None, None, None)
             } else {
                 let result = run_bounded(
                     &jfr,
@@ -2640,14 +2947,15 @@ impl JfrSession {
                         if result.stdout.len() > MAX_JFR_CUSTOM_JSON_BYTES {
                             let reason = format!(
                                 "custom jfr print output for pid {} was {} bytes, above the \
-                                 {} byte limit; lower the event rate or use a sampled event",
+                                     {} byte limit; lower the event rate or use a sampled event",
                                 recording.pid,
                                 result.stdout.len(),
                                 MAX_JFR_CUSTOM_JSON_BYTES
                             );
                             custom_failure = Some(reason.clone());
-                            custom_pairs_failure = Some(reason);
-                            (None, None)
+                            custom_pairs_failure = Some(reason.clone());
+                            custom_series_failure = Some(reason);
+                            (None, None, None)
                         } else {
                             let parsed_events =
                                 match parse_jfr_custom_events(&result.stdout, &requested_events) {
@@ -2669,19 +2977,38 @@ impl JfrSession {
                                     Err(err) => {
                                         custom_pairs_failure = Some(format!(
                                             "parsing custom JFR pairs for pid {} failed: \
-                                             {err:#}",
+                                                 {err:#}",
                                             recording.pid
                                         ));
                                         None
                                     }
                                 }
                             };
-                            (parsed_events, parsed_pairs)
+                            let parsed_series = if requested_series.is_empty() {
+                                None
+                            } else {
+                                match parse_jfr_custom_series(
+                                    &result.stdout,
+                                    &requested_series,
+                                    window_ns,
+                                ) {
+                                    Ok(parsed) => Some(parsed),
+                                    Err(err) => {
+                                        custom_series_failure = Some(format!(
+                                            "parsing custom JFR series for pid {} failed: \
+                                                 {err:#}",
+                                            recording.pid
+                                        ));
+                                        None
+                                    }
+                                }
+                            };
+                            (parsed_events, parsed_pairs, parsed_series)
                         }
                     }
                     Ok(result) => {
                         let reason = format!(
-                            "jfr print custom events/pairs for pid {} failed ({}): {}",
+                            "jfr print custom events/pairs/series for pid {} failed ({}): {}",
                             recording.pid,
                             result.status,
                             first_detail(&result.stderr)
@@ -2689,17 +3016,19 @@ impl JfrSession {
                                 .unwrap_or_else(|| "<no diagnostic>".to_string())
                         );
                         custom_failure = Some(reason.clone());
-                        custom_pairs_failure = Some(reason);
-                        (None, None)
+                        custom_pairs_failure = Some(reason.clone());
+                        custom_series_failure = Some(reason);
+                        (None, None, None)
                     }
                     Err(err) => {
                         let reason = format!(
-                            "jfr print custom events/pairs for pid {} failed: {err:#}",
+                            "jfr print custom events/pairs/series for pid {} failed: {err:#}",
                             recording.pid
                         );
                         custom_failure = Some(reason.clone());
-                        custom_pairs_failure = Some(reason);
-                        (None, None)
+                        custom_pairs_failure = Some(reason.clone());
+                        custom_series_failure = Some(reason);
+                        (None, None, None)
                     }
                 }
             };
@@ -2751,6 +3080,9 @@ impl JfrSession {
                     if let Some(pairs) = custom_pairs {
                         parsed.custom_pairs = pairs;
                     }
+                    if let Some(series) = custom_series {
+                        parsed.custom_series = series;
+                    }
                     summary.merge(&parsed);
                     per_jvm.push(JfrPidCapture {
                         pid: recording.pid,
@@ -2765,6 +3097,15 @@ impl JfrSession {
                         reason: format!("parsing JFR JSON failed: {err:#}"),
                     });
                 }
+            }
+        }
+
+        for series in summary.custom_series.values_mut() {
+            series.coalesce();
+        }
+        for jvm in &mut per_jvm {
+            for series in jvm.summary.custom_series.values_mut() {
+                series.coalesce();
             }
         }
 
@@ -2916,6 +3257,44 @@ impl JfrSession {
             }
         }
 
+        let series_samples: u64 = summary.custom_series.values().map(|s| s.events).sum();
+        let custom_series_available = available && series_samples > 0;
+        let mut custom_series_reason = if requested_series.is_empty() {
+            "no custom JFR series were requested; pass jfr_series / --jfr-series".to_string()
+        } else if !available {
+            format!(
+                "no target JVM recording was parsed, so custom JFR series are unavailable: \
+                 {reason}"
+            )
+        } else if series_samples == 0 {
+            custom_series_failure.clone().unwrap_or_else(|| {
+                format!(
+                    "custom JFR series produced 0 numeric samples for {} spec(s); check the \
+                     event type and field, and ensure events with a valid startTime were emitted \
+                     during the window",
+                    requested_series.len()
+                )
+            })
+        } else {
+            let groups: usize = summary
+                .custom_series
+                .values()
+                .map(|series| series.groups.len())
+                .sum();
+            format!(
+                "parsed {series_samples} series sample(s) across {} spec(s) and {groups} \
+                 group(s) from {} JVM(s)",
+                requested_series.len(),
+                per_jvm.len()
+            )
+        };
+        if custom_series_available {
+            if let Some(failure) = &custom_series_failure {
+                custom_series_reason.push_str("; partial failure: ");
+                custom_series_reason.push_str(failure);
+            }
+        }
+
         let capture = JfrCapture {
             enabled: true,
             available,
@@ -2944,6 +3323,9 @@ impl JfrSession {
             custom_pairs_requested: requested_pairs,
             custom_pairs_available,
             custom_pairs_reason: Some(custom_pairs_reason),
+            custom_series_requested: requested_series,
+            custom_series_available,
+            custom_series_reason: Some(custom_series_reason),
             jdk_versions: self.jdk_versions.clone(),
         };
 
@@ -3052,6 +3434,22 @@ pub fn parse_jfr_summary_with_execution(
             "jdk.GCHeapSummary" => summary.heap.record_gc_summary(&values),
             "jdk.GCHeapConfiguration" => summary.heap.record_configuration(&values),
             "jdk.OldObjectSample" => summary.heap.record_old_object(&values),
+            "jdk.CPUTimeSample" => {
+                if summary.cputime.samples.event_count >= MAX_JFR_CPUTIME_EVENTS {
+                    summary.cputime.samples.events_truncated = true;
+                } else {
+                    summary.cputime.record_event(&values);
+                }
+            }
+            "jdk.CPUTimeSamplesLost" => {
+                summary.cputime.lost_events = summary.cputime.lost_events.saturating_add(1);
+                summary.cputime.lost_samples = summary.cputime.lost_samples.saturating_add(
+                    values
+                        .get("lostSamples")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0),
+                );
+            }
             // `jfr print --events` returns exactly the requested events; an
             // unexpected type here is ignored rather than guessed into a KPI.
             _ => {}
@@ -3141,6 +3539,40 @@ pub fn parse_jfr_execution_samples(json: &str) -> Result<JfrExecutionSummary> {
         }
         let values = event.get("values").cloned().unwrap_or(Value::Null);
         summary.record_event(&values);
+    }
+    Ok(summary)
+}
+
+/// Parse `jdk.CPUTimeSample` and `jdk.CPUTimeSamplesLost` events (JEP 509).
+/// Exposed for fixture-based unit tests and for callers that print the two
+/// event types separately.
+pub fn parse_jfr_cputime_samples(json: &str) -> Result<JfrCpuTimeSummary> {
+    let mut summary = JfrCpuTimeSummary::default();
+    for event in jfr_events(json)? {
+        let event_type = event
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let values = event.get("values").cloned().unwrap_or(Value::Null);
+        match event_type {
+            JFR_CPUTIME_EVENT => {
+                if summary.samples.event_count >= MAX_JFR_CPUTIME_EVENTS {
+                    summary.samples.events_truncated = true;
+                    continue;
+                }
+                summary.record_event(&values);
+            }
+            JFR_CPUTIME_LOST_EVENT => {
+                summary.lost_events = summary.lost_events.saturating_add(1);
+                summary.lost_samples = summary.lost_samples.saturating_add(
+                    values
+                        .get("lostSamples")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0),
+                );
+            }
+            _ => {}
+        }
     }
     Ok(summary)
 }
@@ -3468,6 +3900,99 @@ mod tests {
     }
 
     #[test]
+    fn cputime_settings_are_linux_jdk25_only() {
+        assert!(cputime_jfr_args(21).is_empty());
+        assert!(cputime_jfr_args(17).is_empty());
+        let events21 = jfr_print_events(Some(21));
+        assert!(!events21.contains("jdk.CPUTimeSample"));
+        assert!(!events21.contains("jdk.CPUTimeSamplesLost"));
+        assert!(events21.contains("jdk.ExecutionSample"));
+        let events_none = jfr_print_events(None);
+        assert!(!events_none.contains("jdk.CPUTimeSample"));
+
+        if cfg!(target_os = "linux") {
+            let args = cputime_jfr_args(25);
+            assert_eq!(args.len(), 3, "{args:?}");
+            assert!(args
+                .iter()
+                .any(|arg| arg.contains("jdk.CPUTimeSample#enabled=true")));
+            assert!(args.iter().any(|arg| arg.contains("throttle=10ms")));
+            assert!(args
+                .iter()
+                .any(|arg| arg.contains("jdk.CPUTimeSamplesLost#enabled=true")));
+            let events25 = jfr_print_events(Some(25));
+            assert!(events25.contains("jdk.CPUTimeSample"));
+            assert!(events25.contains("jdk.CPUTimeSamplesLost"));
+        }
+    }
+
+    #[test]
+    fn cputime_samples_parse_stacks_and_lost_counts() {
+        // Shape of `jfr print --json --events jdk.CPUTimeSample,jdk.CPUTimeSamplesLost`
+        // on JDK 25.  Native FFM frames are type "Native" but keep the Java
+        // caller; samplingPeriod/biased are CPU-time-specific fields.
+        let json = r#"{
+          "recording": {"events": [
+            {"type": "jdk.CPUTimeSample", "values": {
+              "startTime": "2026-12-10T10:00:00.000000000Z",
+              "samplingPeriod": "10 ms",
+              "biased": false,
+              "eventThread": {"javaName": "worker-1", "osName": "worker-1"},
+              "stackTrace": {"truncated": false, "frames": [
+                {"type": "Native", "method": {"type": {"name": "libc"}, "name": "sendmsg"}, "lineNumber": -1},
+                {"type": "Java", "method": {"type": {"name": "pkg.NativeIo"}, "name": "write"}, "lineNumber": 42}
+              ]}
+            }},
+            {"type": "jdk.CPUTimeSample", "values": {
+              "samplingPeriod": "10 ms",
+              "biased": true,
+              "eventThread": {"javaName": "worker-2"},
+              "stackTrace": {"truncated": false, "frames": [
+                {"type": "Java", "method": {"type": {"name": "pkg.Hot"}, "name": "run"}, "lineNumber": 7}
+              ]}
+            }},
+            {"type": "jdk.CPUTimeSamplesLost", "values": {
+              "lostSamples": 3,
+              "eventThread": {"javaName": "worker-1"}
+            }},
+            {"type": "jdk.CPUTimeSamplesLost", "values": {"lostSamples": 5}}
+          ]}
+        }"#;
+        let summary = parse_jfr_cputime_samples(json).unwrap();
+        assert_eq!(summary.samples.event_count, 2);
+        assert_eq!(summary.lost_samples, 8);
+        assert_eq!(summary.lost_events, 2);
+        assert_eq!(summary.sampling_period.as_deref(), Some("10 ms"));
+        assert_eq!(summary.biased_samples, 1);
+        assert_eq!(summary.samples.native_frames, 1);
+        // eventThread is the CPUTimeSample thread field (there is no
+        // sampledThread), so the thread map must not be "<unknown>".
+        assert_eq!(summary.samples.threads.get("worker-1"), Some(&1));
+        assert_eq!(summary.samples.threads.get("worker-2"), Some(&1));
+        // Stacks are folded root-first and keep the native frame annotation.
+        assert_eq!(summary.samples.stacks.len(), 2);
+        assert!(summary
+            .samples
+            .stacks
+            .keys()
+            .any(|stack| { stack.contains("pkg.NativeIo.write") && stack.contains("sendmsg") }));
+
+        let value = summary.to_json();
+        assert_eq!(value["event"], "jdk.CPUTimeSample");
+        assert_eq!(value["lost_samples"], 8);
+        assert_eq!(value["sample_count"], 2);
+        assert_eq!(value["biased_samples"], 1);
+        assert_eq!(value["throttle"], "10ms");
+
+        // The same events are merged by the full summary parser (the daemon
+        // prints them together with the GC/safepoint events).
+        let merged = parse_jfr_summary_with_execution(json, None, None).unwrap();
+        assert_eq!(merged.cputime.samples.event_count, 2);
+        assert_eq!(merged.cputime.lost_samples, 8);
+        assert_eq!(merged.to_json()["cputime"]["lost_samples"], 8);
+    }
+
+    #[test]
     fn jdk_major_parser_handles_jcmd_vm_version_output() {
         let text = "42:\nOpenJDK 64-Bit Server VM version 25.0.5.1+2-LTS\nJDK 25.0.5.1\n";
         assert_eq!(parse_jdk_major(text), Some(25));
@@ -3516,6 +4041,19 @@ mod tests {
             std::slice::from_ref(&pair_spec),
         )
         .unwrap();
+        let series_spec = JfrSeriesSpec {
+            name: "occupancy".into(),
+            event: "com.example.QueueEnqueue".into(),
+            field: "occupancy".into(),
+            group_by: Some("queue".into()),
+            bucket_ms: Some(100),
+        };
+        summary.custom_series = parse_jfr_custom_series(
+            include_str!("../tests/fixtures/jfr-custom-events.json"),
+            std::slice::from_ref(&series_spec),
+            1_000_000_000,
+        )
+        .unwrap();
         let capture = JfrCapture {
             enabled: true,
             available: true,
@@ -3541,10 +4079,23 @@ mod tests {
             custom_pairs_requested: vec![pair_spec],
             custom_pairs_available: true,
             custom_pairs_reason: Some("matched 1 custom JFR pair".into()),
+            custom_series_requested: vec![series_spec],
+            custom_series_available: true,
+            custom_series_reason: Some("parsed 2 series samples".into()),
             jdk_versions: BTreeMap::from([(7, 25)]),
         };
         let json = capture.to_json();
         assert_eq!(json["available"], true);
+        assert_eq!(json["custom_series"]["available"], true);
+        assert_eq!(json["custom_series"]["series"]["occupancy"]["events"], 2);
+        assert_eq!(
+            json["custom_series"]["series"]["occupancy"]["groups"]["ring-0"]["max"],
+            4
+        );
+        assert_eq!(
+            json["custom_series"]["series"]["occupancy"]["requested_bucket_ms"],
+            100.0
+        );
         assert_eq!(json["gc_phase_pause"]["count"], 1);
         assert_eq!(json["gc_phase_pause"]["total_ns"], 1_000_000);
         assert_eq!(json["safepoint"]["begin"]["count"], 1);
@@ -3599,7 +4150,8 @@ mod tests {
             .contains("enable_jfr"));
         assert!(json["top_methods"].as_array().unwrap().is_empty());
 
-        let capture = JfrCapture::unavailable("jcmd not found", &[1], &["A::b".into()], &[], &[]);
+        let capture =
+            JfrCapture::unavailable("jcmd not found", &[1], &["A::b".into()], &[], &[], &[]);
         assert!(capture.enabled);
         assert!(!capture.available);
         assert_eq!(capture.reason, "jcmd not found");
@@ -3620,6 +4172,7 @@ mod tests {
             &[std::process::id()],
             Duration::from_secs(1),
             &methods,
+            &[],
             &[],
             &[],
         );
@@ -3962,6 +4515,9 @@ mod tests {
             custom_pairs_requested: Vec::new(),
             custom_pairs_available: false,
             custom_pairs_reason: Some("no custom JFR pairs requested".into()),
+            custom_series_requested: Vec::new(),
+            custom_series_available: false,
+            custom_series_reason: Some("no custom JFR series requested".into()),
             jdk_versions: BTreeMap::from([(7, 25)]),
         };
         let json = capture.to_json();

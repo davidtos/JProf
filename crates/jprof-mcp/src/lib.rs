@@ -168,7 +168,8 @@ pub fn tool_definitions() -> Value {
                     "enable_jfr": {"type": "boolean", "default": false, "description": "Capture an optional JFR sidecar for every target JVM (bounded by the window): jdk.GCPhasePause, jdk.SafepointBegin/End, and jdk.ExecutionSample at a 10 ms period are aggregated into sessions.config_json.jfr, including execution_samples.top_methods/top_stacks (default false)."},
                     "jfr_methods": {"type": "array", "items": {"type": "string"}, "maxItems": 5, "description": "JEP 520 on-demand method timing filters such as LockBench::work (at most 5; requires enable_jfr=true and target JDK 25+; otherwise the overview reports the exact unavailability reason)."},
                     "jfr_events": {"type": "array", "items": {"type": "string"}, "maxItems": 16, "description": "Arbitrary application JFR event types to aggregate generically, such as com.example.QueueEnqueue (at most 16; requires enable_jfr=true). Each event's values object is summarized by count, observed types and scalar top values; no application-specific field names are assumed. The event class must be loaded in the target before JFR.start."},
-                    "jfr_pairs": {"type": "array", "maxItems": 8, "description": "Generic start/end pairing specs for application JFR events (requires enable_jfr=true). Each item names start_event, end_event, key_fields and an optional timestamp_field; pair events are added to jfr_events automatically. Results are exposed in get_jfr.custom_pairs with a bounded latency histogram and slow outliers.", "items": {"type": "object", "additionalProperties": false, "required": ["name", "start_event", "end_event", "key_fields"], "properties": {"name": {"type": "string"}, "start_event": {"type": "string"}, "end_event": {"type": "string"}, "key_fields": {"type": "array", "minItems": 1, "maxItems": 4, "items": {"type": "string"}}, "timestamp_field": {"type": "string", "description": "Optional numeric-or-ISO-8601 field; default is the JFR startTime."}}}}
+                    "jfr_pairs": {"type": "array", "maxItems": 8, "description": "Generic start/end pairing specs for application JFR events (requires enable_jfr=true). Each item names start_event, end_event, key_fields and an optional timestamp_field; pair events are added to jfr_events automatically. Results are exposed in get_jfr.custom_pairs with a bounded latency histogram and slow outliers.", "items": {"type": "object", "additionalProperties": false, "required": ["name", "start_event", "end_event", "key_fields"], "properties": {"name": {"type": "string"}, "start_event": {"type": "string"}, "end_event": {"type": "string"}, "key_fields": {"type": "array", "minItems": 1, "maxItems": 4, "items": {"type": "string"}}, "timestamp_field": {"type": "string", "description": "Optional numeric-or-ISO-8601 field; default is the JFR startTime."}}}},
+                    "jfr_series": {"type": "array", "maxItems": 8, "description": "Bounded per-group time series for numeric application JFR fields (requires enable_jfr=true). Each item names an event, a numeric field, an optional scalar group_by field (for example queue) and an optional bucket_ms (default 100). Series events are added to jfr_events automatically. Results are exposed in get_jfr.custom_series; buckets are sparse and only exist where samples landed. Integer values only; nulls/floats/strings are counted separately, never coerced.", "items": {"type": "object", "additionalProperties": false, "required": ["name", "event", "field"], "properties": {"name": {"type": "string"}, "event": {"type": "string"}, "field": {"type": "string"}, "group_by": {"type": "string", "description": "Optional scalar field used to split the series (for example queue)."}, "bucket_ms": {"type": "integer", "minimum": 1, "maximum": 3600000, "default": 100, "description": "Requested bucket width in milliseconds; widened automatically when the window would exceed 256 buckets."}}}}
                 },
                 "required": ["duration_sec"],
                 "additionalProperties": false
@@ -176,7 +177,7 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "get_overview",
-            "description": "Return compact session KPIs: target PIDs, CPU samples, off-CPU time, top threads, PSI deltas, io_uring p50/p95/p99/max from the log2 histogram, io-wq fallback count, block-stitch diagnostics (including unmatched_block_completions), the full-DB outlier stack aggregate (resolved/unknown counts plus top 10 resolved JUring/JDK Java frames), top producer-to-consumer handoff pairs, futex lock sites, PMU cycles/instructions/LLC/branch counters and IPC (null with an explicit reason when the hardware PMU is unavailable), JFR GC/safepoint pause totals, heap/leak-suspect summary, execution_samples.top_methods/top_stacks, method-timing availability, generic custom_events and configurable custom_pairs, c2c availability, and dropped events.",
+            "description": "Return compact session KPIs: target PIDs, CPU samples, off-CPU time, top threads, PSI deltas, io_uring p50/p95/p99/max from the log2 histogram, io-wq fallback count, block-stitch diagnostics (including unmatched_block_completions), the full-DB outlier stack aggregate (resolved/unknown counts plus top 10 resolved JUring/JDK Java frames), top producer-to-consumer handoff pairs, futex lock sites, PMU cycles/instructions/LLC/branch counters and IPC (null with an explicit reason when the hardware PMU is unavailable), JFR GC/safepoint pause totals, heap/leak-suspect summary, execution_samples.top_methods/top_stacks, method-timing availability, generic custom_events, configurable custom_pairs, numeric custom_series, c2c availability, and dropped events.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -188,12 +189,12 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "get_folded_stacks",
-            "description": "Return pruned folded stacks (with stored [inlined] and file:line annotations) plus total sample count and the percentage pruned.",
+            "description": "Return pruned folded stacks (with stored [inlined] and file:line annotations) plus total sample count and the percentage pruned. kind=\"cpu\" also reports the JEP 509 jdk.CPUTimeSample availability/lost-sample summary; kind=\"jfr_cpu\" returns the CPU-time folded stacks themselves (Linux + JDK 25+).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "session_id": {"type": "string", "description": "Session id."},
-                    "kind": {"type": "string", "enum": ["cpu", "off_cpu", "syscall", "futex"], "description": "Stack kind."},
+                    "kind": {"type": "string", "enum": ["cpu", "off_cpu", "syscall", "futex", "jfr_cpu"], "description": "Stack kind; jfr_cpu returns JEP 509 jdk.CPUTimeSample folded stacks (Linux + JDK 25+)."},
                     "thread_filter": {"type": "string", "description": "Thread id (numeric) or case-insensitive thread-name substring."},
                     "frame_prefix": {"type": "string", "description": "Only keep stacks containing a frame with this prefix."},
                     "min_pct": {"type": "number", "minimum": 0, "maximum": 100, "default": 0.5, "description": "Prune stacks below this percentage of filtered samples (default 0.5)."}
@@ -275,7 +276,7 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "list_sessions",
-            "description": "List persisted sessions (newest first), bounded by limit/offset. Each row carries id, pid, label, monotonic start/end, start wall time, duration, dropped_events, config_json target_pids, per-kind folded-stack row/sample totals, and whether PMU/JFR/c2c data exists. Optional label is a case-insensitive substring filter. Read-only.",
+            "description": "List persisted sessions (newest first), bounded by limit/offset. Each row carries id, pid, label, monotonic start/end, start wall time, duration, dropped_events, config_json target_pids, per-kind folded-stack row/sample totals, whether PMU/JFR/c2c data exists, and the JMH benchmark @Param values/scores when the jmh-jprof external profiler attached them. Optional label is a case-insensitive substring filter. Read-only.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -289,7 +290,7 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "get_session_details",
-            "description": "Return one comprehensive, bounded JSON document for a session: session row, target pids, parsed config_json (targets, PMU/JFR/io_uring summary/c2c availability), env_snapshot, per-kind folded-stack totals, bounded PSI samples plus summary, PMU counters with availability/reason, JFR summary including execution_samples top methods/stacks, top handoff pairs, io_uring histogram summary + full-DB outlier stack aggregate + block-stitch diagnostics, c2c availability/top hotspots, and the method count. Collections embedded here are capped (see limits); use the granular tools for paging. Read-only.",
+            "description": "Return one comprehensive, bounded JSON document for a session: session row, target pids, parsed config_json (targets, PMU/JFR/io_uring summary/c2c availability), env_snapshot, additive session_metadata (hardware/clock guardrails, JMH params/scores), per-kind folded-stack totals, bounded PSI samples plus summary, PMU counters with availability/reason, JFR summary including execution_samples top methods/stacks, top handoff pairs, io_uring histogram summary + full-DB outlier stack aggregate + block-stitch diagnostics, c2c availability/top hotspots, and the method count. Collections embedded here are capped (see limits); use the granular tools for paging. Read-only.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -313,7 +314,7 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "get_jfr",
-            "description": "Return the persisted JFR summary: enabled/available/reason, target and captured pids, jdk versions, GC phase pause totals, safepoint totals, heap memory/GC summary and old-object leak suspects, JEP 520 method timing, execution_samples (top_methods/top_stacks), allocation_samples (sampled weight by class/stack/thread), monitor_enter (contended-monitor duration by class/stack/thread), virtual_thread_pinned (pinned duration by reason/blocking operation/carrier/stack), custom_events (generic aggregates for jfr_events: event count, field types, bounded scalar top values and integer min/max/sum), and custom_pairs (start/end pairing by configured key fields with latency histogram, percentiles and slow outliers). When JFR was not enabled or a channel had no events, that channel carries available=false with the exact reason. Read-only.",
+            "description": "Return the persisted JFR summary: enabled/available/reason, target and captured pids, jdk versions, GC phase pause totals, safepoint totals, heap memory/GC summary and old-object leak suspects, JEP 520 method timing, execution_samples (top_methods/top_stacks), allocation_samples (sampled weight by class/stack/thread), monitor_enter (contended-monitor duration by class/stack/thread), virtual_thread_pinned (pinned duration by reason/blocking operation/carrier/stack), custom_events (generic aggregates for jfr_events: event count, field types, bounded scalar top values and integer min/max/sum), custom_pairs (start/end pairing by configured key fields with latency histogram, percentiles and slow outliers), and custom_series (bounded per-group, per-bucket min/max/sum/avg/last for numeric jfr_series fields). When JFR was not enabled or a channel had no events, that channel carries available=false with the exact reason. Read-only.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -455,6 +456,19 @@ pub fn tool_definitions() -> Value {
                     "offset": {"type": "integer", "minimum": 0, "maximum": 10000000, "default": 0, "description": "Rows to skip for paging (default 0)."}
                 },
                 "required": ["session_id"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "get_method_asm",
+            "description": "Return the persisted x86_64 disassembly for a hot compiled Java method from a session: instruction count, bounds checks, memory barriers, safepoint polls, null checks, decoded Intel-syntax instructions annotated with the JVMTI PC-map inline Java method and bytecode index, and classified key instructions. Falls back to the live /tmp/jprof-<pid>.jitbin when the method was not persisted. Read-only.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session_id": {"type": "string", "description": "Session id."},
+                    "method": {"type": "string", "description": "Method selector: pkg.Class.method (also accepts pkg.Class::method, a folded frame with (File.java:line), or an unambiguous bare method name)."}
+                },
+                "required": ["session_id", "method"],
                 "additionalProperties": false
             }
         },
@@ -637,6 +651,7 @@ pub fn tool_method(name: &str) -> Option<&'static str> {
         "get_custom_probe_outliers" => Some("get_custom_probe_outliers"),
         "get_psi" => Some("get_psi"),
         "get_methods" => Some("get_methods"),
+        "get_method_asm" => Some("get_method_asm"),
         "get_outlier_stacks" => Some("get_outlier_stacks"),
         _ => None,
     }
@@ -699,6 +714,7 @@ mod tests {
                 "get_custom_probe_outliers",
                 "get_psi",
                 "get_methods",
+                "get_method_asm",
                 "get_outlier_stacks"
             ]
         );
@@ -750,6 +766,7 @@ mod tests {
         assert_eq!(required("get_custom_probe_outliers"), json!(["session_id"]));
         assert_eq!(required("get_psi"), json!(["session_id"]));
         assert_eq!(required("get_methods"), json!(["session_id"]));
+        assert_eq!(required("get_method_asm"), json!(["session_id", "method"]));
         assert_eq!(required("get_outlier_stacks"), json!(["session_id"]));
     }
 
@@ -940,6 +957,15 @@ mod tests {
                 ["maxItems"],
             4
         );
+        assert_eq!(
+            window["inputSchema"]["properties"]["jfr_series"]["maxItems"],
+            8
+        );
+        assert_eq!(
+            window["inputSchema"]["properties"]["jfr_series"]["items"]["properties"]["bucket_ms"]
+                ["default"],
+            100
+        );
         let configure = tool("configure_probes");
         assert_eq!(
             configure["inputSchema"]["properties"]["enable_futex"]["default"],
@@ -970,6 +996,11 @@ mod tests {
             json!([{"name":"ring","start_event":"com.example.Start","end_event":"com.example.End","key_fields":["queue","seq"]}]),
         );
         assert!(validate_arguments("capture_window", &jfr_args).is_ok());
+        jfr_args.insert(
+            "jfr_series".into(),
+            json!([{"name":"backlog","event":"ipcring.ProducerStats","field":"backlogBytes","group_by":"queue","bucket_ms":100}]),
+        );
+        assert!(validate_arguments("capture_window", &jfr_args).is_ok());
 
         let mut args = Map::new();
         args.insert("pid".into(), json!(123));
@@ -995,7 +1026,7 @@ mod tests {
         assert_eq!(tool["inputSchema"]["properties"]["min_pct"]["default"], 0.5);
         assert_eq!(
             tool["inputSchema"]["properties"]["kind"]["enum"],
-            json!(["cpu", "off_cpu", "syscall", "futex"])
+            json!(["cpu", "off_cpu", "syscall", "futex", "jfr_cpu"])
         );
     }
 

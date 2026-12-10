@@ -68,6 +68,37 @@ java -XX:+PreserveFramePointer \
 
 `jprof env` also needs `jcmd` available (`JAVA_HOME/bin/jcmd`).
 
+If the daemon is already running, `jprof run` does the launch and capture in
+one step:
+
+```sh
+jprof run --duration 15 --delay 3 --label baseline -- java -jar bench.jar
+```
+
+It injects the four JVM flags through `JAVA_TOOL_OPTIONS`, waits `--delay`
+seconds, calls `capture_window` over the daemon socket, and prints the session
+id plus a CPU summary. Add `--filter com.example.Bench` to profile only the JVM
+whose main class matches: wrapper JVMs started under `JAVA_TOOL_OPTIONS`
+(Gradle/Maven daemons) disable the agent before writing a `.jitbin`. Prefix the
+value with `!` to exclude a wrapper instead (for example `--filter '!org.gradle'`).
+
+### JMH
+
+`jmh-jprof/` provides an `ExternalProfiler`:
+
+```java
+Options options = new OptionsBuilder()
+    .include(MyBench.class.getSimpleName())
+    .addProfiler(JprofProfiler.class, "socket=/run/jprof/daemon.sock")
+    .build();
+```
+
+It injects the agent, starts the capture after the warmup estimate, stops it at
+the end of the measurement iterations, and attaches the benchmark `@Param`
+values plus primary/secondary scores to the session. `list_sessions` shows the
+scores as `benchmark`, and `diff_sessions.benchmark` compares them with the
+profiler deltas.
+
 ## 4. Start the daemon and MCP server
 
 ```sh
@@ -134,6 +165,25 @@ The same specs can be supplied to the CLI with
 `jprof record --jfr-pair-spec pairs.json ...`; the file is a JSON array or an
 object with a `pairs` array. Results are under `get_jfr` → `custom_pairs`.
 
+For a periodic metric such as queue depth or backlog, add a time-series recipe.
+The event type is added automatically; `group_by` splits by queue:
+
+```json
+{"name":"capture_window","arguments":{
+  "duration_sec":5,"enable_jfr":true,
+  "jfr_series":[{
+    "name":"backlog",
+    "event":"com.example.QueueStats",
+    "field":"backlogBytes",
+    "group_by":"queue",
+    "bucket_ms":100
+  }]
+}}
+```
+
+CLI: `jprof record --jfr-series series.json ...` (a JSON array or an object
+with a `series` array). Results are under `get_jfr` → `custom_series`.
+
 For io_uring and block I/O add `enable_uring:true, enable_block_io:true,
 uring_min_latency_us:1000`. For multi-process IPC use `pids:[a,b]` or `pgid`.
 For syscall latency add `syscalls:["futex","clock_gettime","sched_yield"]`
@@ -160,9 +210,11 @@ aggregates, c2c, and method count.
 | CPU/off-CPU/futex hot stacks | `get_folded_stacks` (`kind`, `min_pct`) |
 | Slow io_uring operations | `get_uring_outliers`, `get_outlier_stacks` |
 | Java hot methods/stacks | `get_jfr` |
+| CPU-time stacks incl. native FFM | `get_jfr` (`cputime`), `get_folded_stacks` (`kind: "jfr_cpu"`) |
 | Heap live usage / leak suspects | `get_jfr` (`heap`) |
 | Application JFR event aggregates | `get_jfr` (`custom_events`) |
 | Application start/end residence | `get_jfr` (`custom_pairs`) |
+| Application metric over time | `get_jfr` (`custom_series`) |
 | IPC/hardware counters | `get_pmu` (aggregate + per-thread) |
 | OS CPU time / context switches | `get_cpu_accounting` (per-thread utime/stime + ctxt switches) |
 | Producer→consumer wakeup latency | `get_handoffs` |
@@ -174,14 +226,16 @@ aggregates, c2c, and method count.
 | Custom probe slow pairs | `get_custom_probe_outliers` |
 | PSI pressure | `get_psi` |
 | Method metadata | `get_methods` |
+| JIT machine code / inline BCI | `get_method_asm` (persisted hot methods; live `.jitbin` fallback) |
 | Cache-line contention | `get_c2c_hotspots`, `capture_c2c` |
-| Compare two runs | `diff_sessions` (CPU, off-CPU, futex, handoffs, syscalls, per-thread PMU, OS CPU accounting, custom JFR pairs, c2c + mappings) |
+| Compare two runs | `diff_sessions` (CPU, off-CPU, futex, handoffs, syscalls, per-thread PMU, OS CPU accounting, custom JFR pairs, c2c + mappings, hot-method assembly, JMH scores + hardware/clock warnings) |
 | Raw table access | `query_sql` (read-only, 200 rows, 2 s) |
 
 ## 7. Interpret
 
 - Folded stacks are bottom→top; `[inlined]` and `(File.java:line)` are
-  intentional. `kind` is `cpu`, `off_cpu`, `syscall`, or `futex`.
+  intentional. `kind` is `cpu`, `off_cpu`, `syscall`, `futex`, or `jfr_cpu`
+  (the JEP 509 CPU-time view).
 - `dropped_events > 0` means individual outlier/ring records were lost. It does
   not automatically mean histograms are incomplete.
 - `pmu.available:false` and c2c `available:false` are real answers, not zeros.
@@ -216,9 +270,24 @@ aggregates, c2c, and method count.
   `virtual_thread_pinned` (pinned duration/reason/carrier), `heap`
   (live memory/GC and old-object leak suspects), plus `custom_events` for
   arbitrary event types requested with `jfr_events`/`--jfr-event`, and
-  `custom_pairs` for configured start/end residence. `available:false` with a
-  reason means the event was absent or below its `profile.jfc` threshold, not
-  zero cost. Allocation `weight_bytes` is a sampled estimate, not exact bytes.
+  `custom_pairs` for configured start/end residence, and `custom_series` for
+  bounded per-group numeric time series (`jfr_series`/`--jfr-series`).
+  `available:false` with a reason means the event was absent or below its
+  `profile.jfc` threshold, not zero cost. Allocation `weight_bytes` is a
+  sampled estimate, not exact bytes. On Linux with JDK 25+,
+  `cputime` carries JEP 509 `jdk.CPUTimeSample` stacks that include native FFM
+  frames plus `lost_samples` from `jdk.CPUTimeSamplesLost`; the same folded
+  stacks are available from `get_folded_stacks` with `kind: "jfr_cpu"`.
+  Sample count is the weight — JFR attaches no per-sample duration, so no
+  nanoseconds are invented.
+- `diff_sessions.warnings` is explicit: a non-TSC clocksource, a non-
+  `performance` active CPU governor, or mismatched baseline/candidate governor
+  or affinity masks each produce a warning. `hardware.baseline_available:false`
+  means that guardrail could not be checked, not that it passed.
+- `get_method_asm` returns persisted disassembly for hot methods. Instructions
+  carry the JVMTI inline Java frame and BCI; `bounds_checks`,
+  `memory_barriers`, `safepoint_polls` and `null_checks` are decoded-prefix
+  counts. A method without code bytes is `available:false` with a reason.
 - `heap.memory_series` and `heap.gc_series` are bounded timelines (up to 256
   points each), so a capture shows whether usage is climbing, sawtoothing, or
   dropping after GC. `series_truncated` is explicit when older points were
@@ -236,6 +305,12 @@ aggregates, c2c, and method count.
   histogram, p50/p99/avg/max, and the slowest 10 pairs with their key values.
   The default timestamp is JFR `startTime`; use `timestamp_field` only when the
   field is a comparable epoch/numeric value on both sides.
+- `custom_series.series.<name>` is a per-group, per-bucket aggregate of one
+  integer field: `count/min/max/sum/avg/last` per bucket, with group totals.
+  Buckets are sparse: a missing bucket means no sample, not zero. Integer-only;
+  nulls/floats/strings are counted separately and never coerced. For queue
+  occupancy, group by the queue field and read the group's `max`/`last` plus
+  the bucket curve; for backpressure, use a delta field such as `parksDelta`.
 - Multi-JVM `methods` rows can collide on `jmethodID`; folded stack text is
   always resolved per process.
 

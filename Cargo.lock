@@ -393,6 +393,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "iced-x86"
+version = "1.22.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c23ad4d19dca41180e835ef6fbd2c1ee655777eca086ad80dd517e0513322879"
+dependencies = [
+ "lazy_static",
+]
+
+[[package]]
 name = "indexmap"
 version = "2.14.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -416,7 +425,7 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "jprof-bpf"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "jprof-common",
@@ -428,7 +437,7 @@ dependencies = [
 
 [[package]]
 name = "jprof-cli"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -445,7 +454,7 @@ dependencies = [
 
 [[package]]
 name = "jprof-common"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "libc",
@@ -457,7 +466,7 @@ dependencies = [
 
 [[package]]
 name = "jprof-daemon"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "jprof-bpf",
@@ -471,7 +480,7 @@ dependencies = [
 
 [[package]]
 name = "jprof-mcp"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "serde_json",
@@ -479,10 +488,12 @@ dependencies = [
 
 [[package]]
 name = "jprof-symbolizer"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "blazesym",
+ "iced-x86",
+ "serde",
 ]
 
 [[package]]

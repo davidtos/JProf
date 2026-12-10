@@ -23,7 +23,7 @@ The normative data contracts remain in [SPEC.md](../SPEC.md).
 | Generic native process | CPU/off-CPU stacks, PMU/IPC, cache-line contention, scheduler handoff | application-level latency unless the app exposes markers |
 | DPDK | CPU stacks for EAL/PMD threads, PMU/IPC, c2c ring-buffer false sharing | per-packet/burst/queue latency, descriptor and drop counters, PMD/NIC tracepoints |
 | AF_XDP | CPU/off-CPU stacks, PMU, c2c, scheduler handoff when the consumer blocks | `xsk_*`/XDP/NAPI latency, per-packet queue latency, busy-poll handoff |
-| IPC ring / channel between two apps | up to 16 PIDs on one timeline, producer wakeup → consumer switch latency, c2c shared-memory rings, generic custom JFR event aggregates | automatic enqueue/dequeue pairing, per-message latency, ring occupancy, queue depth, backpressure |
+| IPC ring / channel between two apps | up to 16 PIDs on one timeline, producer wakeup → consumer switch latency, c2c shared-memory rings, generic custom JFR event aggregates, bounded per-queue occupancy/backpressure time series when the app emits periodic stats | automatic enqueue/dequeue pairing without app events, per-message latency without app events, canonical marker ABI |
 
 PMU and `perf c2c` are host-dependent. In a VM they often return
 `available:false` with a reason; jprof does not substitute zero.
@@ -144,7 +144,7 @@ for ring-buffer throughput than scheduler handoff.
 ### Ring between two applications
 
 For a shared-memory SPSC/MPSC ring between two apps, the current release gives
-you five independent views:
+you six independent views:
 
 1. **CPU/off-CPU stacks for both apps** — the producer's enqueue path, the
    consumer's dequeue path, and any spin/wait loop. Run with repeated `--pid`
@@ -164,6 +164,12 @@ you five independent views:
    `get_jfr.custom_pairs` reports matched residence latency, p50/p99, unmatched
    starts/ends and slow outliers. The application still owns the event schema
    and must emit comparable timestamps.
+6. **Bounded metric time series** — `jfr_series` / `--jfr-series` names an
+   event, an integer field, an optional `group_by` field and a bucket width.
+   `get_jfr.custom_series` reports per-group, per-bucket min/max/sum/avg/last.
+   For a ring, periodic producer/consumer stats carrying `backlogBytes`,
+   `capacity`, `parksDelta` or `wakeupsDelta` become an occupancy and
+   backpressure curve without retaining every message.
 
 ```sh
 jprof record --pid "$PRODUCER" --pid "$CONSUMER" --duration 10 \
@@ -215,14 +221,19 @@ The corresponding implementation handoff is in the sibling project at
 
 What is still missing for rings:
 
-- enqueue/dequeue timestamps and per-message ring residence time,
-- ring occupancy, head/tail distance, wrap count, backpressure,
-- dropped/full/empty events,
-- a message or slot identifier tying a wakeup to a specific ring entry.
+- automatic enqueue/dequeue timestamps and per-message ring residence time
+  without application-emitted events,
+- head/tail distance, wrap count and per-slot state,
+- a message or slot identifier tying a wakeup to a specific ring entry,
+- a canonical marker ABI that names the event/field layout once.
 
-Measuring those requires application markers at enqueue/dequeue (USDT, or
-stable noinline functions for uprobes) plus a correlation key such as a
-sequence number or ring slot. jprof does not currently define that marker ABI.
+Occupancy, queue depth and backpressure are now observable when the
+application emits periodic counters: define a `jfr_series` over the relevant
+field and group by queue.  The application still owns the event schema and the
+metric semantics.  Per-message residence still needs application markers at
+enqueue/dequeue (JFR pairs, USDT, or stable noinline functions for uprobes)
+plus a correlation key such as a sequence number or ring slot.  jprof does not
+define that marker ABI.
 
 For a Java ring library, the raw material is now available: `jfr_events` /
 `--jfr-event` captures arbitrary application JFR event types and exposes a
@@ -231,14 +242,19 @@ bounded scalar top values, integer min/max/sum).  `jfr_pairs` /
 `--jfr-pair-spec` then pairs a configured start event with a configured end
 event by arbitrary key fields (for example queue and sequence) and reports
 matched residence latency, p50/p99, unmatched starts/ends and slow outliers
-under `get_jfr.custom_pairs`.
+under `get_jfr.custom_pairs`.  `jfr_series` / `--jfr-series` aggregates a chosen
+integer field per `group_by` value and time bucket, so periodic stats carrying
+`backlogBytes`, `capacity`, `parksDelta` or `wakeupsDelta` become occupancy and
+backpressure curves under `get_jfr.custom_series`.
 
 What is still missing is a canonical marker ABI: jprof does not define the
-event names or field names, does not compute occupancy/backpressure, and does
-not retain every per-message pair.  The application must emit the events and
-choose comparable timestamps; the profiler supplies the bounded correlation
-and aggregation.  Per-message JFR at millions/s remains too expensive; sample
-or threshold on the application side.
+event names or field names and does not retain every per-message pair.  The
+application must emit the events and choose comparable timestamps; the
+profiler supplies the bounded correlation, aggregation and per-group time
+series.  Occupancy/backpressure is computed from the application's own periodic
+counters via `jfr_series`, not inferred from scheduler data.  Per-message JFR
+at millions/s remains too expensive; sample or threshold on the application
+side.
 
 ## Instructions per cycle (also abbreviated IPC)
 

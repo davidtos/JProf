@@ -420,8 +420,10 @@ pub(crate) fn jfr_overview(config_json: &str) -> Value {
             "monitor_enter": jfr.get("monitor_enter").cloned().unwrap_or(Value::Null),
             "virtual_thread_pinned": jfr.get("virtual_thread_pinned").cloned().unwrap_or(Value::Null),
             "heap": jfr.get("heap").cloned().unwrap_or(Value::Null),
+            "cputime": jfr.get("cputime").cloned().unwrap_or(Value::Null),
             "custom_events": jfr.get("custom_events").cloned().unwrap_or(Value::Null),
             "custom_pairs": jfr.get("custom_pairs").cloned().unwrap_or(Value::Null),
+            "custom_series": jfr.get("custom_series").cloned().unwrap_or(Value::Null),
             "top_methods": jfr.get("top_methods").cloned().unwrap_or(Value::Null),
             "top_stacks": jfr.get("top_stacks").cloned().unwrap_or(Value::Null),
             "per_jvm": jfr.get("per_jvm").cloned().unwrap_or(Value::Null),
@@ -441,8 +443,10 @@ pub(crate) fn jfr_overview(config_json: &str) -> Value {
             "monitor_enter": Value::Null,
             "virtual_thread_pinned": Value::Null,
             "heap": Value::Null,
+            "cputime": Value::Null,
             "custom_events": Value::Null,
             "custom_pairs": Value::Null,
+            "custom_series": Value::Null,
             "top_methods": Value::Null,
             "top_stacks": Value::Null,
             "location": "sessions.config_json.jfr",
@@ -816,9 +820,12 @@ pub fn folded_stacks(
     min_pct: f64,
 ) -> Result<Value> {
     ensure_session(conn, session_id)?;
+    if kind == "jfr_cpu" {
+        return jfr_cputime_folded_stacks(conn, session_id, thread_filter, frame_prefix, min_pct);
+    }
     if !KINDS.contains(&kind) {
         bail!(
-            "invalid kind {kind:?}; expected one of {}",
+            "invalid kind {kind:?}; expected one of {}, jfr_cpu (JEP 509 CPU-time samples)",
             KINDS.join(", ")
         );
     }
@@ -900,6 +907,157 @@ pub fn folded_stacks(
         "returned_rows": returned_rows,
         "pruned_pct": pruned_pct,
         "lines": lines,
+        // JEP 509 is a separate sampling mechanism; surface its availability
+        // here so a CPU-folding reader never mistakes a missing JFR channel for
+        // zero CPU time.
+        "jfr_cputime": if kind == "cpu" { jfr_cputime_summary(conn, session_id)? } else { Value::Null },
+    }))
+}
+
+fn session_config_for_stacks(conn: &Connection, session_id: &str) -> Result<String> {
+    Ok(conn.query_row(
+        "SELECT config_json FROM sessions WHERE id = ?1",
+        params![session_id],
+        |row| row.get(0),
+    )?)
+}
+
+fn jfr_cputime_json(conn: &Connection, session_id: &str) -> Result<Value> {
+    let config_json = session_config_for_stacks(conn, session_id)?;
+    Ok(jprof_common::jfr_config_from_json(&config_json)
+        .and_then(|jfr| jfr.get("cputime").cloned())
+        .unwrap_or(Value::Null))
+}
+
+fn jfr_cputime_summary(conn: &Connection, session_id: &str) -> Result<Value> {
+    let cputime = jfr_cputime_json(conn, session_id)?;
+    if cputime.is_null() {
+        return Ok(json!({
+            "available": false,
+            "reason": "this session did not record a JFR cputime block (JFR was not enabled or the session predates JEP 509 support)",
+            "kind": "jfr_cpu",
+        }));
+    }
+    Ok(json!({
+        "available": cputime.get("available").cloned().unwrap_or(Value::Bool(false)),
+        "reason": cputime.get("reason").cloned().unwrap_or(Value::Null),
+        "sample_count": cputime.get("sample_count").cloned().unwrap_or(Value::Null),
+        "lost_samples": cputime.get("lost_samples").cloned().unwrap_or(Value::Null),
+        "lost_events": cputime.get("lost_events").cloned().unwrap_or(Value::Null),
+        "sampling_period": cputime.get("sampling_period").cloned().unwrap_or(Value::Null),
+        "kind": "jfr_cpu",
+        "hint": "pass kind=\"jfr_cpu\" to get_folded_stacks for the JEP 509 folded stacks",
+    }))
+}
+
+/// `kind = "jfr_cpu"` view: folded `jdk.CPUTimeSample` stacks persisted in
+/// `sessions.config_json.jfr.cputime`.  JFR's per-thread stacks are aggregated
+/// globally, so `thread_filter` is rejected rather than ignored.
+fn jfr_cputime_folded_stacks(
+    conn: &Connection,
+    session_id: &str,
+    thread_filter: Option<&str>,
+    frame_prefix: Option<&str>,
+    min_pct: f64,
+) -> Result<Value> {
+    if !(0.0..=100.0).contains(&min_pct) || !min_pct.is_finite() {
+        bail!("min_pct must be between 0 and 100");
+    }
+    if thread_filter.is_some() {
+        bail!(
+            "thread_filter is not supported for kind \"jfr_cpu\": jdk.CPUTimeSample stacks are \
+             aggregated across threads; omit thread_filter"
+        );
+    }
+    let cputime = jfr_cputime_json(conn, session_id)?;
+    if cputime.is_null() {
+        return Ok(json!({
+            "session_id": session_id,
+            "kind": "jfr_cpu",
+            "available": false,
+            "reason": "this session did not record a JFR cputime block (JFR was not enabled or the session predates JEP 509 support)",
+            "thread_filter": thread_filter,
+            "frame_prefix": frame_prefix,
+            "min_pct": min_pct,
+            "total_samples": 0,
+            "returned_samples": 0,
+            "returned_rows": 0,
+            "pruned_pct": 0.0,
+            "lines": [],
+        }));
+    }
+    let available = cputime
+        .get("available")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let total_samples = cputime
+        .get("sample_count")
+        .or_else(|| cputime.get("event_count"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as i64;
+    let prefix = frame_prefix.unwrap_or("");
+    let mut lines = Vec::new();
+    let mut returned_samples = 0i64;
+    let mut returned_rows = 0usize;
+    let mut push_stack = |text: &str, samples: i64| {
+        let pct = if total_samples > 0 {
+            samples as f64 * 100.0 / total_samples as f64
+        } else {
+            0.0
+        };
+        if pct < min_pct {
+            return;
+        }
+        if !prefix.is_empty() && !text.split(';').any(|frame| frame.starts_with(prefix)) {
+            return;
+        }
+        lines.push(format!("{text} {samples}"));
+        returned_samples += samples;
+        returned_rows += 1;
+    };
+    if let Some(stacks) = cputime.get("top_stacks").and_then(Value::as_array) {
+        for stack in stacks {
+            let Some(text) = stack.get("stack").and_then(Value::as_str) else {
+                continue;
+            };
+            let samples = stack.get("samples").and_then(Value::as_i64).unwrap_or(0);
+            push_stack(text, samples);
+        }
+    } else if let Some(stacks) = cputime.get("stacks").and_then(Value::as_object) {
+        // Tolerate a persisted summary that stored the full stack -> count map
+        // instead of the bounded top_stacks array.
+        let mut stacks: Vec<(&String, i64)> = stacks
+            .iter()
+            .map(|(stack, samples)| (stack, samples.as_i64().unwrap_or(0)))
+            .collect();
+        stacks.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+        for (text, samples) in stacks.into_iter().take(20) {
+            push_stack(text, samples);
+        }
+    }
+    let pruned_pct = if total_samples > 0 {
+        (total_samples - returned_samples) as f64 * 100.0 / total_samples as f64
+    } else {
+        0.0
+    };
+    Ok(json!({
+        "session_id": session_id,
+        "kind": "jfr_cpu",
+        "available": available,
+        "reason": cputime.get("reason").cloned().unwrap_or(Value::Null),
+        "thread_filter": thread_filter,
+        "frame_prefix": frame_prefix,
+        "min_pct": min_pct,
+        "total_samples": total_samples,
+        "returned_samples": returned_samples,
+        "returned_rows": returned_rows,
+        "pruned_pct": pruned_pct,
+        "lines": lines,
+        "lost_samples": cputime.get("lost_samples").cloned().unwrap_or(Value::Null),
+        "lost_events": cputime.get("lost_events").cloned().unwrap_or(Value::Null),
+        "sampling_period": cputime.get("sampling_period").cloned().unwrap_or(Value::Null),
+        "source": "sessions.config_json.jfr.cputime",
+        "note": "stacks come from jdk.CPUTimeSample (JEP 509, Linux + JDK 25+); at most the top 20 folded stacks are persisted, and JFR does not attach a per-sample duration so no nanoseconds are invented",
     }))
 }
 
@@ -1455,5 +1613,62 @@ mod tests {
         assert_eq!(count, 3);
         drop(conn);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn jfr_cpu_folded_stacks_use_the_persisted_cpu_time_channel() {
+        let mut conn = open_db(std::path::Path::new(":memory:")).unwrap();
+        let id = seed(&mut conn);
+        conn.execute(
+            "UPDATE sessions SET config_json = ?1 WHERE id = ?2",
+            params![
+                json!({
+                    "command": "test",
+                    "jfr": {
+                        "enabled": true,
+                        "available": true,
+                        "cputime": {
+                            "available": true,
+                            "sample_count": 10,
+                            "lost_samples": 3,
+                            "lost_events": 1,
+                            "sampling_period": "10 ms",
+                            "top_stacks": [
+                                {"stack": "pkg.Bench.run(Bench.java:10);libc.sendmsg", "samples": 6, "pct": 60.0},
+                                {"stack": "pkg.Other.run(Other.java:20)", "samples": 4, "pct": 40.0}
+                            ]
+                        }
+                    }
+                })
+                .to_string(),
+                id
+            ],
+        )
+        .unwrap();
+
+        let jfr_cpu = folded_stacks(&conn, &id, "jfr_cpu", None, None, 50.0).unwrap();
+        assert_eq!(jfr_cpu["kind"], "jfr_cpu");
+        assert_eq!(jfr_cpu["available"], true);
+        assert_eq!(jfr_cpu["total_samples"], 10);
+        assert_eq!(jfr_cpu["returned_rows"], 1);
+        assert_eq!(jfr_cpu["lost_samples"], 3);
+        assert_eq!(jfr_cpu["lost_events"], 1);
+        assert_eq!(jfr_cpu["sampling_period"], "10 ms");
+        assert_eq!(
+            jfr_cpu["lines"].as_array().unwrap()[0],
+            "pkg.Bench.run(Bench.java:10);libc.sendmsg 6"
+        );
+        // No fabricated per-sample nanoseconds: total_ns is not part of the
+        // JEP 509 view at all.
+        assert!(jfr_cpu.get("total_ns").is_none());
+
+        // The CPU view advertises the separate channel.
+        let cpu = folded_stacks(&conn, &id, "cpu", None, None, 0.5).unwrap();
+        assert_eq!(cpu["jfr_cputime"]["available"], true);
+        assert_eq!(cpu["jfr_cputime"]["lost_samples"], 3);
+
+        // Per-thread filtering is impossible for the aggregate CPU-time
+        // stacks and is rejected rather than silently ignored.
+        assert!(folded_stacks(&conn, &id, "jfr_cpu", Some("worker"), None, 0.5).is_err());
     }
 }

@@ -252,6 +252,49 @@ CREATE TABLE IF NOT EXISTS custom_probe_outliers (
 );
 CREATE INDEX IF NOT EXISTS idx_custom_probe_outliers_lat
     ON custom_probe_outliers(session_id, pair_id, latency_ns DESC);
+
+-- Additive, self-describing session metadata.  `hardware` holds the clocksource
+-- / cpufreq-governor / affinity / NUMA snapshot taken at capture start; `jmh`
+-- holds benchmark @Param values and final scores attached by the JMH external
+-- profiler.  Values are JSON so the schema does not need to know each consumer.
+CREATE TABLE IF NOT EXISTS session_metadata (
+    session_id TEXT NOT NULL REFERENCES sessions(id),
+    key TEXT NOT NULL,
+    value_json TEXT NOT NULL,
+    updated_mono_ns INTEGER NOT NULL,
+    PRIMARY KEY (session_id, key)
+);
+
+-- Disassembled JIT code for hot methods, captured while the JVMTI agent's
+-- .jitbin (and therefore the code bytes) is still available.  Counts are
+-- always exact for the disassembled prefix; instructions_json/key_json are
+-- bounded by the persistence cap.  Missing code is NULL/0 with a reason, never
+-- a fabricated empty disassembly.
+CREATE TABLE IF NOT EXISTS method_asm (
+    session_id TEXT NOT NULL REFERENCES sessions(id),
+    method TEXT NOT NULL,
+    code_addr INTEGER NOT NULL,
+    code_size INTEGER NOT NULL,
+    load_ts_ns INTEGER NOT NULL,
+    -- NULL (never 0) when `available = 0`: a method whose code bytes were not
+    -- captured has no instruction/feature measurement, only a reason.
+    instruction_count INTEGER,
+    bounds_checks INTEGER,
+    memory_barriers INTEGER,
+    safepoint_polls INTEGER,
+    null_checks INTEGER,
+    available INTEGER NOT NULL,
+    bytes_available INTEGER NOT NULL,
+    samples INTEGER NOT NULL,
+    instruction_limit INTEGER NOT NULL,
+    instructions_json TEXT NOT NULL,
+    key_json TEXT NOT NULL,
+    reason TEXT,
+    PRIMARY KEY (session_id, method)
+);
+
+CREATE INDEX IF NOT EXISTS idx_method_asm_samples
+    ON method_asm(session_id, samples DESC);
 "#;
 
 /// Open (creating if needed) a session database, enforce WAL + NORMAL, and
@@ -452,9 +495,11 @@ mod tests {
             "env_snapshot",
             "folded_stacks",
             "handoff_latency",
+            "method_asm",
             "methods",
             "pmu_windows",
             "psi_samples",
+            "session_metadata",
             "sessions",
             "thread_cpu",
             "uring_histograms",

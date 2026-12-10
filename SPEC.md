@@ -126,6 +126,15 @@ All integers are **little-endian**. All writes must be serialized into a buffer 
      - `frame_count: u32`
      - Repeated `frame_count` times: `(method_id: u64, bci: i32)` in JVMTI `GetStackTrace` order, i.e. **top-first** (the breakpoint method is first, its caller last). The symbolizer reverses this for folded bottom-to-top stacks. Captures are capped at 64 frames.
 
+5. `rec_type = 5` (`METHOD_CODE`) — Additive extension written immediately after the `METHOD_LOAD` that describes the same region. The file version stays `1`; readers that do not understand type 5 may ignore it, but this repository's parser attaches it to the matching region for `get_method_asm`.
+   - Payload:
+     - `code_addr: u64`
+     - `code_size: u32`
+     - `code: [u8; code_size]` (the compiled machine-code bytes)
+   - The dump is bounded: by default only non-JDK/application root methods are dumped; `include=pkg[;pkg...]` narrows it to class/package prefixes. Per-region cap 256 KiB, total cap 16 MiB, and at most 4096 regions per process; a skipped region still has its `METHOD_LOAD`/PC map and is reported as unavailable (with a reason) rather than as an empty disassembly.
+
+**Agent options:** `break=Class.method[;...]` is the opt-in Java-boundary capture described above. `include=pkg[;pkg...]` narrows `METHOD_CODE` dumps. `filter=pkg[;pkg...]` is a positive main-class selector: when set, only a JVM whose main class (or `-jar` path, inspected from `/proc/self/cmdline`) matches a prefix keeps the agent; every other JVM creates no `.jitbin` and enables no JVMTI events. A prefix written `!pkg` is an explicit exclusion: a matching JVM is skipped even when other positive prefixes are present. `filter=` exists so wrapper daemons (Gradle/Maven) launched through `JAVA_TOOL_OPTIONS` exit early without littering `/tmp` or paying JVMTI overhead, while the real target still matches.
+
 **Startup hook rule:** In `Agent_OnLoad`, request capabilities `can_generate_compiled_method_load_events`, `can_get_line_numbers`, and `can_get_source_file_name`; when breakpoint targets are configured also request `can_generate_breakpoint_events`. Register `CompiledMethodLoad`, `CompiledMethodUnload`, `VMInit`, and (when configured) `ClassPrepare`/`Breakpoint`; enable the corresponding events, and on `VMInit` call `GenerateEvents(JVMTI_EVENT_COMPILED_METHOD_LOAD)` so early compilations are not missed.
 
 ### 4.2 Timestamped Java Symbolization & Inline Expansion
@@ -164,6 +173,42 @@ CREATE TABLE env_snapshot (
     block_devices_json TEXT NOT NULL,
     cgroup_limits_json TEXT NOT NULL,
     jvm_flags_text TEXT NOT NULL
+);
+
+-- Additive, self-describing metadata. `hardware` is the clocksource /
+-- cpufreq-governor / affinity / NUMA snapshot taken at capture start; `jmh`
+-- is attached by the external profiler. Missing keys mean "not recorded".
+CREATE TABLE session_metadata (
+    session_id TEXT NOT NULL REFERENCES sessions(id),
+    key TEXT NOT NULL,
+    value_json TEXT NOT NULL,
+    updated_mono_ns INTEGER NOT NULL,
+    PRIMARY KEY (session_id, key)
+);
+
+-- Persisted disassembly for hot methods. Counts describe the decoded region;
+-- available = 0 means the code bytes were absent (reason is set), not zero
+-- instructions.
+CREATE TABLE method_asm (
+    session_id TEXT NOT NULL REFERENCES sessions(id),
+    method TEXT NOT NULL,
+    code_addr INTEGER NOT NULL,
+    code_size INTEGER NOT NULL,
+    load_ts_ns INTEGER NOT NULL,
+    -- NULL (never 0) when available = 0.
+    instruction_count INTEGER,
+    bounds_checks INTEGER,
+    memory_barriers INTEGER,
+    safepoint_polls INTEGER,
+    null_checks INTEGER,
+    available INTEGER NOT NULL,
+    bytes_available INTEGER NOT NULL,
+    samples INTEGER NOT NULL,
+    instruction_limit INTEGER NOT NULL,
+    instructions_json TEXT NOT NULL,
+    key_json TEXT NOT NULL,
+    reason TEXT,
+    PRIMARY KEY (session_id, method)
 );
 
 CREATE TABLE methods (
@@ -298,7 +343,7 @@ Expose these exact tools (Phase 2 implements tools 1–5; Phase 3 adds 6–7; Ph
    - Returns top N slowest stitched `io_uring` ops with `opcode`, `latency_us`, `went_async_wq`, `block_latency_us`, `user_data`, and `submit_stack_text`.
 7. `diff_sessions(baseline_id, candidate_id, kind?, min_delta_pct?)` *(Phase 3; extended post-Phase 4)*
    - Returns structured KPI deltas (CPU, off-CPU, `io_uring` p50/p99, `io-wq` fallbacks, IPC) and top positive/negative differential folded stacks.
-   - Additive blocks compare `futex` waits/time, scheduler `handoffs` (all and cross-process), per-syscall preset `syscalls` (count/total/p50/p99/max/errors), per-thread PMU `pmu` counters and IPC, per-thread OS CPU accounting `cpu_accounting` (utime/stime + context switches), JFR `custom_events`/`custom_pairs`, and c2c HITM with per-session `mappings_resolved`/mapping summaries. Missing channels are `null`, never fabricated zero; an unconfigured syscall or an absent thread is `null`, while a configured-but-unused syscall is `0`.
+   - Additive blocks compare `futex` waits/time, scheduler `handoffs` (all and cross-process), per-syscall preset `syscalls` (count/total/p50/p99/max/errors), per-thread PMU `pmu` counters and IPC, per-thread OS CPU accounting `cpu_accounting` (utime/stime + context switches), JFR `custom_events`/`custom_pairs`/`custom_series`, and c2c HITM with per-session `mappings_resolved`/mapping summaries. Missing channels are `null`, never fabricated zero; an unconfigured syscall or an absent thread is `null`, while a configured-but-unused syscall is `0`.
 
 ---
 
@@ -419,6 +464,7 @@ Expose these exact tools (Phase 2 implements tools 1–5; Phase 3 adds 6–7; Ph
 - Per-thread OS CPU accounting is captured as `/proc/<tid>/stat` and `/proc/<tid>/status` snapshot deltas around the window, stored in `thread_cpu`, and surfaced by `get_cpu_accounting`, `get_overview`/`get_session_details` and `diff_sessions`.  Threads that appeared or exited during the window are counted in metadata, not reported as zero; context switches are `NULL` when the status file was unreadable.
 - Built-in syscall latency presets (`--syscall` / `configure_probes(syscalls:[...])`) materialize thread-scoped `syscalls:sys_enter_<name>` / `sys_exit_<name>` custom-probe pairs; `get_syscalls` reports count/total/avg/p50/p99/max and bounded outliers.  Only actual syscalls are visible (vDSO paths are not).  Matched pairs also accumulate into a bounded per-(pair, tid) map stored in `custom_probe_pair_threads` (count/total/max, no per-thread histogram) and exposed as per-thread slices; a pair is charged to the completing thread, and map overflow is reported as `pair_thread_dropped`, never by overwriting another thread.
 - Optional JFR sidecar collection via `jcmd <pid> JFR.start`/`JFR.dump` for `jdk.GCPhasePause`, `jdk.SafepointBegin`/`SafepointEnd`, `jdk.ExecutionSample`, and (if target JDK >= 25) guarded on-demand JEP 520 method timing capped at max 5 methods per capture.  The Java-depth extension adds `jdk.ObjectAllocationSample`, `jdk.JavaMonitorEnter` and `jdk.VirtualThreadPinned` under the same bounded sidecar.
+- On Linux with target JDK 25+, the recording also enables JEP 509 `jdk.CPUTimeSample` (`throttle=10ms`) and `jdk.CPUTimeSamplesLost`.  Parsed CPU-time stacks (including native FFM frames executed on the sampled thread) and the summed `lostSamples` counter are surfaced as `jfr.cputime` in `get_jfr` and as folded stacks with `kind = "jfr_cpu"` in `get_folded_stacks`.  Sample count is the weight; JFR attaches no per-sample duration, so no nanoseconds are synthesized.  If `JFR.start` rejects the experimental settings, the recording is retried without them and the zero-event reason is recorded.  `break=` Java-boundary capture remains an opt-in fallback and is not enabled by default.
 
 **Verification Gate (must pass before stopping):**
 - Capture a window on a lock-contended + GC-allocating Java workload.
@@ -573,7 +619,76 @@ Pairing is streaming with a bounded in-flight map; an end without a start is
 `unmatched_ends`, a start without an end is `unmatched_starts`, and replacing a
 live start is `overwrites`.  The 100,000-event cap and 10,000 in-flight cap are
 explicit; `events_truncated`/`inflight_overflow` are never hidden.  This layer
-does not infer queue occupancy or a canonical application marker ABI.
+does not infer a canonical application marker ABI.
+
+### Post-Phase-4 custom JFR series contract
+
+`capture_window(..., jfr_series:[...])` / `record --jfr-series FILE` accepts up
+to 8 bounded metric-series recipes.  A recipe selects an `event`, a numeric
+`field`, an optional scalar `group_by` field (for example `queue`) and an
+optional `bucket_ms` (default 100).  The event type is added to the custom-event
+capture automatically.
+
+A series is a per-group, per-bucket aggregate of an integer event field.  It is
+the intended path for application-defined queue occupancy or backpressure
+telemetry: the application emits periodic events carrying the queue depth, and
+the series reports the queue's depth over time without retaining every event.
+It does not require the enqueue/dequeue start-end correlation used by
+`custom_pairs`.
+
+`sessions.config_json.jfr.custom_series` (and `get_jfr.custom_series`) exposes:
+
+```json
+"custom_series": {
+  "available": true,
+  "reason": "parsed 1000 series sample(s) across 1 spec(s) and 2 group(s) from 1 JVM(s)",
+  "requested": [{"name":"backlog","event":"com.example.QueueStats",
+                 "field":"backlogBytes","group_by":"queue","bucket_ms":100}],
+  "max_specs": 8, "max_events": 20000, "max_groups": 16,
+  "max_buckets_per_group": 256,
+  "series": {
+    "backlog": {
+      "event": "com.example.QueueStats", "field": "backlogBytes",
+      "group_by": "queue", "requested_bucket_ms": 100.0,
+      "bucket_ms": 100.0, "coalesced": false,
+      "start_ts_ns": 1796905294881527565, "end_ts_ns": 1796905304881527565,
+      "events_seen": 1000, "events": 998, "nulls": 2, "non_numeric": 0,
+      "missing_timestamp": 0, "null_groups": 0, "non_scalar_groups": 0,
+      "events_truncated": false, "groups_truncated": false,
+      "groups": {
+        "ring-0": {
+          "count": 500, "min": 0, "max": 65536, "sum": 8123456,
+          "avg": 16246.9, "last": 1024, "points": 100,
+          "buckets": [
+            {"start_ts_ns": 1796905294900000000, "count": 5,
+             "min": 0, "max": 8192, "sum": 12345, "avg": 2469.0, "last": 8192}
+          ]
+        }
+      }
+    }
+  }
+}
+```
+
+Bounds and semantics:
+
+- at most 8 specs, 20,000 matching events considered per spec, 16 groups per
+  spec and 256 buckets per group;
+- groups beyond 16 fold into `__other__` and set `groups_truncated`; buckets
+  beyond 256 are merged by doubling the effective bucket width, which is
+  reported as `bucket_ms` (`coalesced=true`) while min/max/sum stay exact;
+- buckets are absolute epoch-nanosecond ranges aligned to `bucket_ms`; only
+  non-empty buckets exist, so a missing bucket is absent data, never a
+  fabricated zero;
+- only integer values are aggregated.  Null/missing values, floats, strings
+  and booleans are counted in `nulls`/`non_numeric` and are never coerced;
+- group keys are scalar values truncated to 160 characters, so two distinct
+  long keys can merge; missing/null group keys use `(null)`;
+- `events_truncated` is explicit when the 20,000-event cap was reached.
+
+The parser uses the same `jfr print --stack-depth 0` output as custom events;
+a series parse failure does not discard custom events, pairs, or the standard
+channels.
 
 ---
 

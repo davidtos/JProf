@@ -43,10 +43,12 @@ Launch the target with:
 ```
 
 Then over MCP: `list_sessions` → `get_session_details` → `get_overview` →
-`get_folded_stacks` → `get_uring_outliers`/`get_outlier_stacks`/`get_jfr`/`get_pmu`/`get_handoffs`/`get_syscalls`/`get_cpu_accounting` as
+`get_folded_stacks` → `get_uring_outliers`/`get_outlier_stacks`/`get_jfr`/`get_pmu`/`get_handoffs`/`get_syscalls`/`get_cpu_accounting`/`get_method_asm` as
 needed. `get_jfr.custom_events` carries generic aggregates for arbitrary event
 types passed as `jfr_events`/`--jfr-event`; `get_jfr.custom_pairs` carries
-configurable start/end residence for `jfr_pairs`/`--jfr-pair-spec`, and
+configurable start/end residence for `jfr_pairs`/`--jfr-pair-spec`;
+`get_jfr.custom_series` carries bounded per-group time series for numeric
+fields passed as `jfr_series`/`--jfr-series` (for example queue backlog), and
 `get_jfr.heap` carries live heap/GC totals plus sampled old-object leak
 suspects. For a symbol, tracepoint or USDT target, add `custom_probes` to
 `configure_probes` and query `get_custom_probes`/`get_custom_probe_stacks`/

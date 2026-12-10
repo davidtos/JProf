@@ -8,3 +8,5 @@ license.workspace = true
 [dependencies]
 anyhow.workspace = true
 blazesym.workspace = true
+iced-x86.workspace = true
+serde.workspace = true

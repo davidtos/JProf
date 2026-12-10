@@ -685,7 +685,7 @@ pub fn normalize_jfr_pair_specs(specs: &[JfrPairSpec]) -> Result<Vec<JfrPairSpec
     Ok(normalized)
 }
 
-fn normalize_field_name(raw: &str) -> Result<String> {
+pub(crate) fn normalize_field_name(raw: &str) -> Result<String> {
     let field = raw.trim();
     if field.is_empty() || field.chars().count() > 128 {
         bail!("field name must be non-empty and at most 128 characters");
@@ -870,7 +870,7 @@ fn key_label(values: &BTreeMap<String, String>) -> String {
         .join(";")
 }
 
-fn extract_timestamp(values: &Value, timestamp_field: Option<&str>) -> Option<i64> {
+pub(crate) fn extract_timestamp(values: &Value, timestamp_field: Option<&str>) -> Option<i64> {
     let value = match timestamp_field {
         Some(field) => values.get(field)?,
         None => values.get("startTime")?,
@@ -999,7 +999,7 @@ fn object_label(object: &Map<String, Value>) -> Option<String> {
         .map(truncate_value)
 }
 
-fn truncate_value(value: &str) -> String {
+pub(crate) fn truncate_value(value: &str) -> String {
     let mut chars = value.chars();
     let truncated: String = chars.by_ref().take(MAX_JFR_CUSTOM_VALUE_CHARS).collect();
     if chars.next().is_some() {

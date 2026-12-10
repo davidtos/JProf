@@ -21,8 +21,8 @@ use jprof_common::{
     count_custom_probe_pair_threads, handoff_percentile_ns, load_custom_probe_histograms,
     load_custom_probe_latency, load_custom_probe_outliers, load_custom_probe_pair_threads,
     load_custom_probe_stacks, load_custom_probes, load_env_snapshot, load_handoff_latency,
-    load_session, load_thread_cpu, load_uring_histograms, thread_cpu_per_process,
-    thread_cpu_totals, UringOutlierAggregate, CUSTOM_HIST_BUCKETS,
+    load_session, load_session_metadata, load_thread_cpu, load_uring_histograms,
+    thread_cpu_per_process, thread_cpu_totals, UringOutlierAggregate, CUSTOM_HIST_BUCKETS,
 };
 
 use crate::c2c::c2c_overview;
@@ -376,6 +376,7 @@ pub fn list_sessions(
         rows
     {
         let config = config_value(&config_json);
+        let metadata = load_session_metadata(conn, &id)?;
         let pmu_rows = count_query(
             conn,
             "SELECT COUNT(*) FROM pmu_windows WHERE session_id = ?1",
@@ -422,6 +423,9 @@ pub fn list_sessions(
             "cpu_accounting_present": cpu_rows > 0,
             "cpu_accounting_available": bool_field(&config, &["cpu_accounting", "available"]),
             "cpu_accounting_threads": cpu_rows,
+            // JMH @Param values and scores attached by the external profiler.
+            "benchmark": metadata.get("jmh").cloned().unwrap_or(Value::Null),
+            "metadata_keys": metadata.keys().cloned().collect::<Vec<_>>(),
         }));
     }
 
@@ -479,6 +483,7 @@ pub fn session_details(conn: &Connection, session_id: &str) -> Result<Value> {
         "target_pids": target_pids,
         "session": session_row_json(conn, session_id, jprof_common::mono_now_ns())?,
         "config_json": config,
+        "session_metadata": load_session_metadata(conn, session_id)?,
         "env_snapshot": {
             "kernel_release": env.kernel_release,
             "cpu_topology_json": env.cpu_topology_json,

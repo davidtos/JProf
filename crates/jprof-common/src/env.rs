@@ -6,6 +6,7 @@
 //! hierarchy does not expose, but it fails loudly when a hard prerequisite
 //! (e.g. `jcmd`) is missing.
 
+use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -14,6 +15,8 @@ use std::process::Command;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
+
+use crate::clock::mono_now_ns;
 
 /// A single environment snapshot row.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -342,6 +345,254 @@ fn read_i64(path: impl AsRef<Path>) -> Option<i64> {
     read_trim_opt(path)?.parse().ok()
 }
 
+/// Hardware/clock hygiene snapshot captured at the start of a capture window.
+///
+/// This is deliberately separate from [`EnvSnapshot`]: it is cheap to collect,
+/// must be sampled *before* the BPF window starts, and is additive metadata
+/// rather than a hard prerequisite.  Every unavailable value is `None` together
+/// with a concrete `*_reason`; nothing is zero-filled or guessed.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HardwareSnapshot {
+    pub captured_mono_ns: i64,
+    /// `/sys/devices/system/clocksource/clocksource0/current_clocksource`.
+    pub clocksource: Option<String>,
+    pub clocksource_reason: Option<String>,
+    pub online_cpus: Vec<u32>,
+    /// Per-CPU `scaling_governor`; `None` means the cpufreq file was absent.
+    pub cpu_governors: BTreeMap<u32, Option<String>>,
+    pub governor_reason: Option<String>,
+    /// CPU affinity masks keyed `pid:<pid>` and `tid:<tid>`.
+    pub affinity: BTreeMap<String, Vec<u32>>,
+    pub affinity_reason: Option<String>,
+    /// NUMA node id per CPU (from `/sys/devices/system/node/node*/cpulist`).
+    pub numa_nodes: BTreeMap<u32, Option<u32>>,
+    pub numa_reason: Option<String>,
+}
+
+impl HardwareSnapshot {
+    /// Snapshot the host clocksource/governors plus the affinity and NUMA
+    /// placement of every target process and thread.
+    ///
+    /// Collection never fails: an unreadable sysfs/procfs entry becomes a
+    /// missing value with a reason so the session still records that the guard
+    /// rail could not be evaluated.
+    pub fn collect(pids: &[u32], tids: &[u32]) -> Self {
+        let mut snapshot = Self {
+            captured_mono_ns: mono_now_ns(),
+            ..Self::default()
+        };
+
+        match read_trim(Path::new(
+            "/sys/devices/system/clocksource/clocksource0/current_clocksource",
+        )) {
+            Ok(value) => snapshot.clocksource = Some(value),
+            Err(err) => {
+                snapshot.clocksource_reason =
+                    Some(format!("reading current_clocksource failed: {err:#}"))
+            }
+        }
+
+        snapshot.online_cpus = read_trim(Path::new("/sys/devices/system/cpu/online"))
+            .ok()
+            .and_then(|list| parse_cpu_list(&list).ok())
+            .unwrap_or_default();
+
+        let mut missing_governors = Vec::new();
+        for cpu in &snapshot.online_cpus {
+            let path = format!("/sys/devices/system/cpu/cpu{cpu}/cpufreq/scaling_governor");
+            match read_trim(Path::new(&path)) {
+                Ok(value) => {
+                    snapshot.cpu_governors.insert(*cpu, Some(value));
+                }
+                Err(_) => {
+                    snapshot.cpu_governors.insert(*cpu, None);
+                    missing_governors.push(*cpu);
+                }
+            }
+        }
+        if !snapshot.cpu_governors.is_empty()
+            && missing_governors.len() == snapshot.cpu_governors.len()
+        {
+            snapshot.governor_reason = Some(format!(
+                "scaling_governor is unavailable for every online CPU ({})",
+                summarize_cpus(&missing_governors)
+            ));
+        } else if !missing_governors.is_empty() {
+            snapshot.governor_reason = Some(format!(
+                "scaling_governor is unavailable for CPU(s) {}",
+                summarize_cpus(&missing_governors)
+            ));
+        }
+
+        let mut failed_affinity = Vec::new();
+        for pid in pids {
+            match read_affinity(*pid) {
+                Ok(cpus) => {
+                    snapshot.affinity.insert(format!("pid:{pid}"), cpus);
+                }
+                Err(err) => failed_affinity.push(format!("pid {pid}: {err}")),
+            }
+        }
+        for tid in tids {
+            if pids.contains(tid) {
+                continue;
+            }
+            match read_affinity(*tid) {
+                Ok(cpus) => {
+                    snapshot.affinity.insert(format!("tid:{tid}"), cpus);
+                }
+                Err(err) => failed_affinity.push(format!("tid {tid}: {err}")),
+            }
+        }
+        if !failed_affinity.is_empty() {
+            snapshot.affinity_reason = Some(format!(
+                "sched_getaffinity failed for {}",
+                failed_affinity.join(", ")
+            ));
+        }
+
+        match collect_numa_nodes() {
+            Ok(nodes) => snapshot.numa_nodes = nodes,
+            Err(err) => snapshot.numa_reason = Some(format!("{err:#}")),
+        }
+
+        snapshot
+    }
+
+    /// NUMA nodes covered by each affinity mask, derived from `numa_nodes`.
+    pub fn affinity_nodes(&self) -> BTreeMap<String, Vec<u32>> {
+        let mut result = BTreeMap::new();
+        for (key, cpus) in &self.affinity {
+            let mut nodes: Vec<u32> = cpus
+                .iter()
+                .filter_map(|cpu| self.numa_nodes.get(cpu).copied().flatten())
+                .collect();
+            nodes.sort_unstable();
+            nodes.dedup();
+            result.insert(key.clone(), nodes);
+        }
+        result
+    }
+
+    /// CPUs that actually took part in this session: the union of every
+    /// recorded affinity mask, falling back to the online CPU set.
+    pub fn active_cpus(&self) -> Vec<u32> {
+        let mut cpus: Vec<u32> = self.affinity.values().flatten().copied().collect();
+        if cpus.is_empty() {
+            cpus = self.online_cpus.clone();
+        }
+        if cpus.is_empty() {
+            cpus = self.cpu_governors.keys().copied().collect();
+        }
+        cpus.sort_unstable();
+        cpus.dedup();
+        cpus
+    }
+
+    /// Stable JSON shape stored under `session_metadata.hardware`.
+    pub fn to_json(&self) -> Value {
+        json!({
+            "captured_mono_ns": self.captured_mono_ns,
+            "clocksource": self.clocksource,
+            "clocksource_reason": self.clocksource_reason,
+            "online_cpus": self.online_cpus,
+            "cpu_governors": self.cpu_governors,
+            "governor_reason": self.governor_reason,
+            "affinity": self.affinity,
+            "affinity_nodes": self.affinity_nodes(),
+            "affinity_reason": self.affinity_reason,
+            "numa_nodes": self.numa_nodes,
+            "numa_reason": self.numa_reason,
+            "active_cpus": self.active_cpus(),
+        })
+    }
+}
+
+fn summarize_cpus(cpus: &[u32]) -> String {
+    if cpus.len() <= 8 {
+        cpus.iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(",")
+    } else {
+        format!(
+            "{} ({} CPUs)",
+            cpus.iter()
+                .take(8)
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(","),
+            cpus.len()
+        )
+    }
+}
+
+/// Read a task's CPU affinity mask with `sched_getaffinity(2)`.
+///
+/// `libc::cpu_set_t` has private fields, so the mask is passed as a zeroed
+/// byte buffer and decoded as little-endian 64-bit words.  The kernel fills at
+/// most `size_of::<cpu_set_t>()` bytes; CPUs beyond that cannot be addressed by
+/// the current libc ABI and are simply absent from the mask.
+pub fn read_affinity(pid: u32) -> std::result::Result<Vec<u32>, String> {
+    const MAX_WORDS: usize = 32;
+    let mut words = [0u64; MAX_WORDS];
+    let size = std::mem::size_of::<libc::cpu_set_t>();
+    let ret = unsafe {
+        libc::syscall(
+            libc::SYS_sched_getaffinity,
+            libc::pid_t::try_from(pid).map_err(|_| format!("invalid pid {pid}"))?,
+            size,
+            words.as_mut_ptr(),
+        )
+    };
+    if ret < 0 {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    let mut cpus = Vec::new();
+    let addressable_bits = size * 8;
+    for (word_index, word) in words.iter().enumerate() {
+        for bit in 0..64 {
+            if word & (1u64 << bit) != 0 {
+                let cpu = (word_index * 64 + bit) as u32;
+                if (cpu as usize) < addressable_bits {
+                    cpus.push(cpu);
+                }
+            }
+        }
+    }
+    Ok(cpus)
+}
+
+fn collect_numa_nodes() -> Result<BTreeMap<u32, Option<u32>>> {
+    let entries =
+        fs::read_dir("/sys/devices/system/node").context("reading /sys/devices/system/node")?;
+    let mut nodes = BTreeMap::new();
+    let mut found_node = false;
+    for entry in entries {
+        let entry = entry.context("iterating /sys/devices/system/node")?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(id) = name
+            .strip_prefix("node")
+            .and_then(|id| id.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        found_node = true;
+        // A memoryless node can omit cpulist; skip it rather than discarding
+        // the nodes that are readable.
+        let Some(cpulist) = read_trim_opt(entry.path().join("cpulist")) else {
+            continue;
+        };
+        for cpu in parse_cpu_list(&cpulist)? {
+            nodes.insert(cpu, Some(id));
+        }
+    }
+    if !found_node {
+        bail!("no NUMA node directories under /sys/devices/system/node");
+    }
+    Ok(nodes)
+}
+
 /// Expand a Linux CPU list such as `0-3,5,7-8` into sorted unique CPU ids.
 pub fn parse_cpu_list(list: &str) -> Result<Vec<u32>> {
     let mut cpus = Vec::new();
@@ -400,6 +651,33 @@ mod tests {
         let limited = parse_cpu_max(Some("20000 100000"));
         assert_eq!(limited["quota_us"], json!(20000));
         assert_eq!(parse_cpu_max(None), Value::Null);
+    }
+
+    #[test]
+    fn hardware_snapshot_reports_affinity_and_reasons() {
+        let pid = std::process::id();
+        let cpus = read_affinity(pid).expect("sched_getaffinity for self");
+        assert!(!cpus.is_empty(), "the current process must have a CPU mask");
+        let snapshot = HardwareSnapshot::collect(&[pid], &[]);
+        assert_eq!(
+            snapshot.affinity.get(&format!("pid:{pid}")),
+            Some(&cpus),
+            "the pid mask must be recorded verbatim"
+        );
+        assert!(
+            snapshot.clocksource.is_some() || snapshot.clocksource_reason.is_some(),
+            "clocksource must be a value or a reason"
+        );
+        assert!(
+            snapshot.numa_reason.is_some() || !snapshot.numa_nodes.is_empty(),
+            "NUMA placement must be a value or a reason"
+        );
+        let json = snapshot.to_json();
+        assert!(json["active_cpus"].is_array());
+        // Missing governor entries are explicit nulls, never invented strings.
+        for governor in snapshot.cpu_governors.values() {
+            assert!(governor.as_deref().is_none_or(|g| !g.is_empty()));
+        }
     }
 
     #[test]

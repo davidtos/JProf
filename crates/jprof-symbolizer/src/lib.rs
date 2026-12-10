@@ -11,14 +11,19 @@
 //! innermost-first PC array returned by libbpf's stack-trace map and returns
 //! frames in bottom-to-top order for folded-stack storage.
 
+pub mod disasm;
 pub mod jit;
 pub mod native;
 
 use anyhow::Result;
 
+pub use disasm::{
+    normalize_method_name, AsmInstruction, AsmJavaFrame, MethodAsm, MAX_DECODE_INSTRUCTIONS,
+    MAX_DISASM_INSTRUCTIONS, MAX_KEY_INSTRUCTIONS,
+};
 pub use jit::{
     java_frames_for_pc, CompiledRegion, InlineFrame, JavaMethod, JitLog, LineEntry, MethodEnter,
-    PcEntry, DEFAULT_METHOD_ENTER_MAX_AGE_NS,
+    PcEntry, DEFAULT_METHOD_ENTER_MAX_AGE_NS, REC_METHOD_CODE,
 };
 pub use native::NativeSymbolizer;
 
@@ -158,6 +163,7 @@ mod tests {
             load_ts_ns: 1_000,
             unload_ts_ns: jit::LIVE,
             root_method_id: 100,
+            code: None,
             pcs: vec![PcEntry {
                 pc: 0x1010,
                 frames: vec![

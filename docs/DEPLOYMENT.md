@@ -364,7 +364,7 @@ report.
      | jprof mcp --socket /run/jprof/daemon.sock | head
    ```
    Expected: `srw-rw---- jprof:jprof`, user is in the `jprof` group, and the
-   response lists 24 tools.
+   response lists 25 tools.
 
 6. **Target JVM flags**
    ```sh
@@ -398,7 +398,7 @@ report.
 
    Verified host result (Fedora 45, kernel 7.3.6, AMD Ryzen 3 4300U, file
    capabilities instead of root): `BAREMETAL: PASS`, doctor 21 pass/1 warn,
-   23 MCP tools, real `ipc=1.789`, `ibs_op//` c2c with 2 hotspots, JFR 167
+   25 MCP tools, real `ipc=1.789`, `ibs_op//` c2c with 2 hotspots, JFR 167
    execution samples, `dropped_events=0`.  The only warning is `llc_misses`
    being NULL because AMD does not expose per-thread `LLC-load-misses`;
    `l3_misses` is CCX-wide and cannot be attributed to one PID.

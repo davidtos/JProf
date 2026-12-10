@@ -22,14 +22,17 @@ use jprof_bpf::collector::{
 use jprof_common::{
     annotate_mappings, build_syscall_probe_specs, c2c_config_value, capture_c2c, create_session_at,
     detect_c2c_availability, diff_sessions, expand_process_group, finish_session,
-    insert_custom_probe_rows, insert_folded_stacks, insert_handoff_latency, insert_methods,
-    insert_thread_cpu, insert_uring_histograms, insert_uring_outliers, load_session, mono_now_ns,
-    normalize_jfr_event_names, normalize_jfr_pair_specs, normalize_target_pids, open_db,
+    insert_custom_probe_rows, insert_folded_stacks, insert_handoff_latency, insert_method_asm,
+    insert_methods, insert_thread_cpu, insert_uring_histograms, insert_uring_outliers,
+    load_method_asm, load_session, mono_now_ns, normalize_jfr_event_names,
+    normalize_jfr_pair_specs, normalize_jfr_series_specs, normalize_target_pids, open_db,
     persist_pmu_window, replace_c2c_hotspots, require_alive, session_target_pids,
-    update_session_c2c_config, wall_iso8601_now, C2cAvailability, CpuAccountingSession,
-    CustomProbeSpec, EnvSnapshot, JfrCapture, JfrPairSpec, JfrSession, PmuSession,
-    DEFAULT_C2C_CAPTURE_SECS, MAX_C2C_CAPTURE_SECS, MAX_CUSTOM_PROBES, MAX_JFR_METHODS,
+    update_session_c2c_config, upsert_session_metadata, wall_iso8601_now, C2cAvailability,
+    CpuAccountingSession, CustomProbeSpec, EnvSnapshot, HardwareSnapshot, JfrCapture, JfrPairSpec,
+    JfrSeriesSpec, JfrSession, PmuSession, DEFAULT_C2C_CAPTURE_SECS,
+    MAX_ASM_INSTRUCTIONS_PERSISTED, MAX_C2C_CAPTURE_SECS, MAX_CUSTOM_PROBES, MAX_JFR_METHODS,
 };
+use jprof_symbolizer::{AsmInstruction, JitLog};
 
 use crate::c2c::{
     annotate_java_methods, c2c_hotspots, evaluate_auto_c2c, load_pmu_reason, load_pmu_window,
@@ -38,9 +41,9 @@ use crate::overview::{
     folded_stacks, insert_psi_samples, session_overview, uring_outliers, DEFAULT_URING_OUTLIERS,
 };
 use crate::pipeline::{
-    build_custom_probe_rows, build_folded_rows, build_handoff_rows, build_uring_histogram_rows,
-    build_uring_outlier_rows, futex_summary_json, load_symbolizers, methods_from_symbolizers,
-    uring_summary_json,
+    build_custom_probe_rows, build_folded_rows, build_handoff_rows, build_method_asm_rows,
+    build_uring_histogram_rows, build_uring_outlier_rows, futex_summary_json, load_symbolizers,
+    methods_from_symbolizers, uring_summary_json,
 };
 use crate::psi;
 use crate::query::execute_query;
@@ -166,6 +169,9 @@ pub struct CaptureWindowParams {
     /// Generic start/end event pairing specs (max 8).
     #[serde(default)]
     pub jfr_pairs: Option<Vec<JfrPairSpec>>,
+    /// Bounded per-group time-series specs (max 8).
+    #[serde(default)]
+    pub jfr_series: Option<Vec<JfrSeriesSpec>>,
 }
 
 /// Parameters of the `capture_c2c` extension tool.
@@ -193,6 +199,25 @@ struct C2cHotspotsParams {
 /// Default auto-trigger thresholds (documented in README).
 pub const DEFAULT_C2C_IPC_MAX: f64 = 1.0;
 pub const DEFAULT_C2C_LLC_MISSES_PER_INSTRUCTION_MIN: f64 = 0.02;
+
+#[derive(Debug, Clone, Deserialize)]
+struct MethodAsmParams {
+    session_id: String,
+    method: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct AnnotateSessionParams {
+    session_id: String,
+    /// One named metadata block (`jmh`, `hardware`, ...).  Either `key`+`value`
+    /// or a `metadata` object of key -> value may be supplied.
+    #[serde(default)]
+    key: Option<String>,
+    #[serde(default)]
+    value: Option<Value>,
+    #[serde(default)]
+    metadata: Option<serde_json::Map<String, Value>>,
+}
 
 #[derive(Debug, Clone, Deserialize)]
 struct SessionParams {
@@ -337,6 +362,7 @@ fn validate_jfr_request(
     methods: &[String],
     events: &[String],
     pairs: &[JfrPairSpec],
+    series: &[JfrSeriesSpec],
 ) -> Result<()> {
     if methods.len() > MAX_JFR_METHODS {
         bail!(
@@ -361,8 +387,12 @@ fn validate_jfr_request(
     if !pairs.is_empty() && !enable_jfr {
         bail!("jfr_pairs requires enable_jfr=true");
     }
+    if !series.is_empty() && !enable_jfr {
+        bail!("jfr_series requires enable_jfr=true");
+    }
     normalize_jfr_event_names(events)?;
     normalize_jfr_pair_specs(pairs)?;
+    normalize_jfr_series_specs(series)?;
     Ok(())
 }
 
@@ -455,6 +485,11 @@ pub struct DaemonState {
     pub db: Mutex<Connection>,
     pub active: Mutex<ActiveConfigs>,
     pub capturing: AtomicBool,
+    /// Set by `stop_capture`; a graceful stop persists the partial session and
+    /// returns it, unlike a client disconnect.
+    pub stop_requested: AtomicBool,
+    /// Cancel flag of the in-flight capture, so `stop_capture` can end it.
+    pub current_cancel: Mutex<Option<Arc<AtomicBool>>>,
 }
 
 impl DaemonState {
@@ -464,6 +499,8 @@ impl DaemonState {
             db: Mutex::new(conn),
             active: Mutex::new(ActiveConfigs::default()),
             capturing: AtomicBool::new(false),
+            stop_requested: AtomicBool::new(false),
+            current_cancel: Mutex::new(None),
         }
     }
 
@@ -914,8 +951,208 @@ fn dispatch(
             )
             .map_err(map_query_error)
         }
+        "get_method_asm" => {
+            let params: MethodAsmParams = parse_params(params)?;
+            let conn = state.lock_db();
+            get_method_asm(&conn, &params.session_id, &params.method).map_err(map_query_error)
+        }
+        "annotate_session" => annotate_session(state, params),
+        "stop_capture" => stop_capture(state),
         other => Err(RpcError::method_not_found(other)),
     }
+}
+
+/// `get_method_asm`: return the persisted disassembly for one hot method.
+///
+/// When the session has no persisted row (for example a session captured
+/// before code dumping, or a method that was not hot), fall back to the live
+/// `/tmp/jprof-<pid>.jitbin` if it still exists.  The fallback is reported as
+/// `source = "live-jitbin"`; the tool never fabricates instructions.
+fn get_method_asm(conn: &Connection, session_id: &str, method: &str) -> Result<Value> {
+    let session = load_session(conn, session_id)?;
+    if let Some(row) = load_method_asm(conn, session_id, method)? {
+        let instructions = parse_json_or_empty(&row.instructions_json);
+        let key_instructions = parse_json_or_empty(&row.key_json);
+        return Ok(json!({
+            "session_id": session_id,
+            "method": row.method,
+            "available": row.available,
+            "bytes_available": row.bytes_available,
+            "source": "session",
+            "code_addr": row.code_addr,
+            "code_size": row.code_size,
+            "load_ts_ns": row.load_ts_ns,
+            "samples": row.samples,
+            "instruction_count": row.instruction_count,
+            "instruction_limit": row.instruction_limit,
+            "instructions_truncated": row
+                .instruction_count
+                .map(|count| count > row.instruction_limit),
+            "bounds_checks": row.bounds_checks,
+            "memory_barriers": row.memory_barriers,
+            "safepoint_polls": row.safepoint_polls,
+            "null_checks": row.null_checks,
+            "reason": row.reason,
+            "instructions": instructions,
+            "key_instructions": key_instructions,
+            "read_only": true,
+        }));
+    }
+
+    // Fallback: the target may still be alive and its jitbin still on disk.
+    let pid = u32::try_from(session.pid).ok();
+    if let Some(pid) = pid {
+        let path = std::path::PathBuf::from(format!("/tmp/jprof-{pid}.jitbin"));
+        if path.exists() {
+            let jit = JitLog::from_pid(pid)
+                .with_context(|| format!("loading JVMTI log {}", path.display()))?;
+            let at_ts = session
+                .end_mono_ns
+                .and_then(|end| u64::try_from(end).ok())
+                .unwrap_or(u64::MAX - 1);
+            if let Some(asm) = jit.disassemble_method(method, at_ts) {
+                let (instructions, key_instructions, truncated) = bounded_asm_json(&asm);
+                return Ok(json!({
+                    "session_id": session_id,
+                    "method": asm.method,
+                    "available": asm.available,
+                    "bytes_available": asm.bytes_available,
+                    "source": "live-jitbin",
+                    "jitbin": path.display().to_string(),
+                    "code_addr": asm.code_addr,
+                    "code_size": asm.code_size,
+                    "load_ts_ns": asm.load_ts_ns,
+                    "samples": Value::Null,
+                    "instruction_count": if asm.available { json!(asm.instruction_count) } else { Value::Null },
+                    "instruction_limit": MAX_ASM_INSTRUCTIONS_PERSISTED,
+                    "instructions_truncated": if asm.available { json!(truncated) } else { Value::Null },
+                    "bounds_checks": if asm.available { json!(asm.bounds_checks) } else { Value::Null },
+                    "memory_barriers": if asm.available { json!(asm.memory_barriers) } else { Value::Null },
+                    "safepoint_polls": if asm.available { json!(asm.safepoint_polls) } else { Value::Null },
+                    "null_checks": if asm.available { json!(asm.null_checks) } else { Value::Null },
+                    "reason": asm.reason,
+                    "instructions": instructions,
+                    "key_instructions": key_instructions,
+                    "read_only": true,
+                }));
+            }
+        }
+    }
+
+    bail!(
+        "no disassembly for method {method:?} in session {session_id}: it was not persisted as a \
+         hot method and no live /tmp/jprof-<pid>.jitbin contains a compiled region for it. \
+         Methods are only persisted when the capture included the JVMTI code dump \
+         (application methods by default; use the agent include= option for others)"
+    )
+}
+
+fn parse_json_or_empty(raw: &str) -> Value {
+    serde_json::from_str(raw).unwrap_or_else(|_| Value::Array(Vec::new()))
+}
+
+fn bounded_asm_json(asm: &jprof_symbolizer::MethodAsm) -> (Value, Value, bool) {
+    let truncated = asm.instructions.len() > MAX_ASM_INSTRUCTIONS_PERSISTED
+        || asm.instruction_count > asm.instructions.len() as u64;
+    let instructions: Vec<&AsmInstruction> = asm
+        .instructions
+        .iter()
+        .take(MAX_ASM_INSTRUCTIONS_PERSISTED)
+        .collect();
+    let key: Vec<Value> = instructions
+        .iter()
+        .filter(|instruction| instruction.kind.is_some())
+        .take(256)
+        .map(|instruction| {
+            json!({
+                "kind": instruction.kind,
+                "text": instruction.text,
+                "address": instruction.address,
+            })
+        })
+        .collect();
+    (json!(instructions), Value::Array(key), truncated)
+}
+
+/// `annotate_session`: attach an additive metadata block (JMH params/scores,
+/// wrapper labels, ...) to an existing session.
+fn annotate_session(
+    state: &Arc<DaemonState>,
+    params: Value,
+) -> std::result::Result<Value, RpcError> {
+    let params: AnnotateSessionParams = parse_params(params)?;
+    let mut entries: Vec<(String, Value)> = Vec::new();
+    if let Some(metadata) = params.metadata {
+        for (key, value) in metadata {
+            entries.push((key, value));
+        }
+    }
+    if let Some(key) = params.key {
+        let value = params
+            .value
+            .ok_or_else(|| RpcError::invalid_params("key was supplied without value"))?;
+        entries.push((key, value));
+    }
+    if entries.is_empty() {
+        return Err(RpcError::invalid_params(
+            "annotate_session requires key+value or a metadata object",
+        ));
+    }
+    for (key, _) in &entries {
+        let key = key.trim();
+        if key.is_empty() || key.len() > 64 {
+            return Err(RpcError::invalid_params(
+                "metadata key must be 1..=64 non-empty characters",
+            ));
+        }
+        if !key
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.')
+        {
+            return Err(RpcError::invalid_params(format!(
+                "invalid metadata key {key:?}: use ASCII letters, digits, '_', '-' or '.'"
+            )));
+        }
+    }
+    let conn = state.lock_db();
+    load_session(&conn, &params.session_id)
+        .map_err(|err| RpcError::invalid_params(format!("{err:#}")))?;
+    let mut stored = Vec::new();
+    for (key, value) in &entries {
+        upsert_session_metadata(&conn, &params.session_id, key, value)
+            .map_err(|err| RpcError::server(format!("{err:#}")))?;
+        stored.push(key.clone());
+    }
+    Ok(json!({
+        "session_id": params.session_id,
+        "stored": stored,
+        "updated": true,
+        "read_only": false,
+    }))
+}
+
+/// `stop_capture`: gracefully end the in-flight capture.  The partial session
+/// is persisted and returned normally (unlike a client disconnect).
+fn stop_capture(state: &Arc<DaemonState>) -> std::result::Result<Value, RpcError> {
+    if !state.capturing.load(Ordering::SeqCst) {
+        return Ok(json!({
+            "stopped": false,
+            "reason": "no capture is in progress",
+        }));
+    }
+    state.stop_requested.store(true, Ordering::SeqCst);
+    let cancel = state
+        .current_cancel
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    if let Some(cancel) = cancel {
+        cancel.store(true, Ordering::SeqCst);
+    }
+    Ok(json!({
+        "stopped": true,
+        "reason": "graceful stop requested; the capture will persist and return its session",
+    }))
 }
 
 fn map_query_error(err: anyhow::Error) -> RpcError {
@@ -1024,11 +1261,20 @@ fn capture_window(
     let jfr_methods = params.jfr_methods.clone().unwrap_or_default();
     let jfr_events = params.jfr_events.clone().unwrap_or_default();
     let jfr_pairs = params.jfr_pairs.clone().unwrap_or_default();
-    validate_jfr_request(enable_jfr, &jfr_methods, &jfr_events, &jfr_pairs)
-        .map_err(|err| RpcError::invalid_params(format!("{err:#}")))?;
+    let jfr_series = params.jfr_series.clone().unwrap_or_default();
+    validate_jfr_request(
+        enable_jfr,
+        &jfr_methods,
+        &jfr_events,
+        &jfr_pairs,
+        &jfr_series,
+    )
+    .map_err(|err| RpcError::invalid_params(format!("{err:#}")))?;
     let jfr_events = normalize_jfr_event_names(&jfr_events)
         .map_err(|err| RpcError::invalid_params(format!("{err:#}")))?;
     let jfr_pairs = normalize_jfr_pair_specs(&jfr_pairs)
+        .map_err(|err| RpcError::invalid_params(format!("{err:#}")))?;
+    let jfr_series = normalize_jfr_series_specs(&jfr_series)
         .map_err(|err| RpcError::invalid_params(format!("{err:#}")))?;
 
     // `pid` keeps the pre-multi-PID behaviour: a single-target capture that
@@ -1083,6 +1329,12 @@ fn capture_window(
         .validate()
         .map_err(|err| RpcError::invalid_params(format!("invalid probe config: {err:#}")))?;
 
+    // Hardware/clock hygiene must be sampled before the BPF window starts so
+    // the recorded clocksource/governor/affinity describe the conditions the
+    // samples were taken under.  Collection never fails; missing values carry
+    // a reason.
+    let hardware = HardwareSnapshot::collect(&config.target_pids, &config.tids);
+
     if state
         .capturing
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -1095,6 +1347,7 @@ fn capture_window(
         });
     }
     let _guard = CaptureGuard(&state.capturing);
+    state.stop_requested.store(false, Ordering::SeqCst);
 
     eprintln!(
         "jprof daemon: capture started: pids={:?} primary={} duration={}s sample_hz={} offcpu={} uring={} block_io={} futex={} jfr={} label={}",
@@ -1113,6 +1366,10 @@ fn capture_window(
     let start_wall_iso = wall_iso8601_now();
 
     let cancel = Arc::new(AtomicBool::new(false));
+    *state
+        .current_cancel
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::clone(&cancel));
     let watcher = DisconnectWatcher::start(client_fd, Arc::clone(&cancel))
         .map_err(|err| RpcError::server(format!("starting disconnect watcher: {err:#}")))?;
 
@@ -1126,6 +1383,7 @@ fn capture_window(
             &jfr_methods,
             &jfr_events,
             &jfr_pairs,
+            &jfr_series,
         ))
     } else {
         None
@@ -1143,6 +1401,12 @@ fn capture_window(
 
     let outcome = capture_with_cancel(&config, Duration::from_secs(params.duration_sec), &cancel);
     let end_mono_ns = mono_now_ns();
+    let graceful_stop = state.stop_requested.swap(false, Ordering::SeqCst);
+    state
+        .current_cancel
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take();
     let pmu_capture = pmu_session.finish();
     let cpu_capture = cpu_session.finish();
     let jfr_capture = match jfr_session {
@@ -1194,14 +1458,20 @@ fn capture_window(
         window.futex_samples.len()
     );
 
-    if window.cancelled {
+    let disconnected = window.cancelled && !graceful_stop;
+    if disconnected {
         eprintln!(
             "jprof daemon: client disconnected mid-capture: pids={:?} cancelling and detaching probes",
             config.target_pids
         );
+    } else if graceful_stop {
+        eprintln!(
+            "jprof daemon: graceful stop requested: pids={:?} persisting the partial window",
+            config.target_pids
+        );
     }
 
-    if window.cancelled && window.cpu_samples.is_empty() && window.off_cpu_samples.is_empty() {
+    if disconnected && window.cpu_samples.is_empty() && window.off_cpu_samples.is_empty() {
         return Err(RpcError {
             code: -32002,
             message: "capture cancelled: client disconnected before samples were collected"
@@ -1216,6 +1486,11 @@ fn capture_window(
         let symbolizers = load_symbolizers(&config.target_pids)?;
         let folded = build_folded_rows(&window, &symbolizers, config.sample_hz);
         let methods = methods_from_symbolizers(&symbolizers);
+        let method_asm = build_method_asm_rows(
+            &symbolizers,
+            &folded,
+            u64::try_from(end_mono_ns).unwrap_or(u64::MAX - 1),
+        );
         let uring_histograms = build_uring_histogram_rows(&window);
         let uring_outliers = build_uring_outlier_rows(&window, &symbolizers);
         let handoffs = build_handoff_rows(&window);
@@ -1269,7 +1544,8 @@ fn capture_window(
 
         let config_json = json!({
             "command": "capture_window",
-            "spec_version": 4,
+            "spec_version": 5,
+            "hardware": hardware.to_json(),
             "duration_sec": params.duration_sec,
             "sample_hz": config.sample_hz,
             "primary_pid": primary_pid,
@@ -1282,6 +1558,7 @@ fn capture_window(
             "jfr_methods": jfr_methods,
             "jfr_events": jfr_events,
             "jfr_pairs": jfr_pairs,
+            "jfr_series": jfr_series,
             "tids": config.tids,
             "uring_min_latency_us": config.uring_min_latency_us,
             "io_uring_summary": uring_summary,
@@ -1332,7 +1609,9 @@ fn capture_window(
                 start_mono_ns,
                 &start_wall_iso,
             )?;
+            upsert_session_metadata(&conn, &session.id, "hardware", &hardware.to_json())?;
             insert_methods(&mut conn, &session.id, &methods)?;
+            insert_method_asm(&mut conn, &session.id, &method_asm)?;
             insert_folded_stacks(&mut conn, &session.id, &folded)?;
             insert_handoff_latency(&mut conn, &session.id, &handoffs)?;
             insert_uring_histograms(&mut conn, &session.id, &uring_histograms)?;
@@ -1350,7 +1629,7 @@ fn capture_window(
     let session_id = match persist_result {
         Ok(session_id) => session_id,
         Err(err) => {
-            if window.cancelled {
+            if disconnected {
                 eprintln!(
                     "jprof daemon: could not persist partial session after client disconnect: {err:#}"
                 );
@@ -1366,7 +1645,7 @@ fn capture_window(
     };
 
     let duration_ms = (end_mono_ns - start_mono_ns) as f64 / 1_000_000.0;
-    if window.cancelled {
+    if disconnected {
         eprintln!(
             "jprof daemon: persisted partial session {} after client disconnect (pids={:?})",
             session_id, config.target_pids
@@ -1419,6 +1698,8 @@ fn capture_window(
 
     Ok(json!({
         "session_id": session_id,
+        "stopped": graceful_stop,
+        "cancelled": window.cancelled,
         "duration_ms": duration_ms,
         "dropped_events": dropped_events,
         "pid": primary_pid,
@@ -2052,29 +2333,38 @@ mod tests {
 
     #[test]
     fn jfr_request_validation_caps_methods_and_requires_enable() {
-        assert!(validate_jfr_request(false, &[], &[], &[]).is_ok());
-        assert!(validate_jfr_request(true, &[], &[], &[]).is_ok());
-        assert!(validate_jfr_request(true, &["Bench::work".to_string()], &[], &[]).is_ok());
-        assert!(validate_jfr_request(false, &["Bench::work".to_string()], &[], &[]).is_err());
-        assert!(validate_jfr_request(true, &["".to_string()], &[], &[]).is_err());
-        assert!(validate_jfr_request(true, &["A::b;C::d".to_string()], &[], &[]).is_err());
+        assert!(validate_jfr_request(false, &[], &[], &[], &[]).is_ok());
+        assert!(validate_jfr_request(true, &[], &[], &[], &[]).is_ok());
+        assert!(validate_jfr_request(true, &["Bench::work".to_string()], &[], &[], &[]).is_ok());
+        assert!(validate_jfr_request(false, &["Bench::work".to_string()], &[], &[], &[]).is_err());
+        assert!(validate_jfr_request(true, &["".to_string()], &[], &[], &[]).is_err());
+        assert!(validate_jfr_request(true, &["A::b;C::d".to_string()], &[], &[], &[]).is_err());
         let too_many: Vec<String> = (0..=MAX_JFR_METHODS)
             .map(|index| format!("A::m{index}"))
             .collect();
-        assert!(validate_jfr_request(true, &too_many, &[], &[]).is_err());
+        assert!(validate_jfr_request(true, &too_many, &[], &[], &[]).is_err());
 
-        assert!(
-            validate_jfr_request(true, &[], &["com.example.QueueEnqueue".to_string()], &[]).is_ok()
-        );
-        assert!(
-            validate_jfr_request(false, &[], &["com.example.QueueEnqueue".to_string()], &[])
-                .is_err()
-        );
-        assert!(validate_jfr_request(true, &[], &["bad,name".to_string()], &[]).is_err());
+        assert!(validate_jfr_request(
+            true,
+            &[],
+            &["com.example.QueueEnqueue".to_string()],
+            &[],
+            &[]
+        )
+        .is_ok());
+        assert!(validate_jfr_request(
+            false,
+            &[],
+            &["com.example.QueueEnqueue".to_string()],
+            &[],
+            &[]
+        )
+        .is_err());
+        assert!(validate_jfr_request(true, &[], &["bad,name".to_string()], &[], &[]).is_err());
         let too_many_events: Vec<String> = (0..=jprof_common::MAX_JFR_CUSTOM_EVENT_TYPES)
             .map(|index| format!("com.example.Event{index}"))
             .collect();
-        assert!(validate_jfr_request(true, &[], &too_many_events, &[]).is_err());
+        assert!(validate_jfr_request(true, &[], &too_many_events, &[], &[]).is_err());
 
         let pair = JfrPairSpec {
             name: "ring".into(),
@@ -2083,8 +2373,19 @@ mod tests {
             key_fields: vec!["queue".into(), "seq".into()],
             timestamp_field: None,
         };
-        assert!(validate_jfr_request(true, &[], &[], &[pair.clone()]).is_ok());
-        assert!(validate_jfr_request(false, &[], &[], &[pair]).is_err());
+        assert!(validate_jfr_request(true, &[], &[], &[pair.clone()], &[]).is_ok());
+        assert!(validate_jfr_request(false, &[], &[], &[pair], &[]).is_err());
+
+        let series = JfrSeriesSpec {
+            name: "backlog".into(),
+            event: "com.example.QueueEnqueue".into(),
+            field: "occupancy".into(),
+            group_by: Some("queue".into()),
+            bucket_ms: Some(100),
+        };
+        assert!(validate_jfr_request(true, &[], &[], &[], &[series.clone()]).is_ok());
+        assert!(validate_jfr_request(false, &[], &[], &[], &[series]).is_err());
+        assert!(validate_jfr_request(true, &[], &[], &[], &[]).is_ok());
     }
 
     #[test]
@@ -2162,6 +2463,112 @@ mod tests {
             "pid": self_pid(), "tids": tids
         })))
         .is_err());
+    }
+
+    #[test]
+    fn method_asm_and_annotate_session_dispatch() {
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        jprof_common::init_schema(&conn).unwrap();
+        let env = EnvSnapshot {
+            kernel_release: "test".into(),
+            cpu_topology_json: "{}".into(),
+            block_devices_json: "[]".into(),
+            cgroup_limits_json: "{}".into(),
+            jvm_flags_text: String::new(),
+        };
+        let session = jprof_common::create_session(
+            &mut conn,
+            self_pid(),
+            Some("asm"),
+            &json!({"command": "test"}),
+            &env,
+        )
+        .unwrap();
+        let id = session.id.clone();
+        jprof_common::insert_method_asm(
+            &mut conn,
+            &id,
+            &[jprof_common::MethodAsmRow {
+                method: "pkg.C.hot".into(),
+                code_addr: 0x401000,
+                code_size: 0x20,
+                load_ts_ns: 10,
+                instruction_count: Some(12),
+                bounds_checks: Some(1),
+                memory_barriers: Some(1),
+                safepoint_polls: Some(1),
+                null_checks: Some(0),
+                available: true,
+                bytes_available: true,
+                samples: 9,
+                instruction_limit: jprof_common::MAX_ASM_INSTRUCTIONS_PERSISTED as u64,
+                instructions_json: json!([{
+                    "address": 0x401000,
+                    "offset": 0,
+                    "length": 3,
+                    "bytes": "4885c0",
+                    "text": "test rax,rax",
+                    "java": [],
+                    "kind": "null_check"
+                }])
+                .to_string(),
+                key_json: json!([{"kind": "null_check", "text": "test rax,rax"}]).to_string(),
+                reason: None,
+            }],
+        )
+        .unwrap();
+        let state = Arc::new(DaemonState::new(PathBuf::from(":memory:"), conn));
+
+        let asm = dispatch(
+            &state,
+            -1,
+            "get_method_asm",
+            json!({"session_id": id, "method": "pkg.C::hot"}),
+        )
+        .unwrap();
+        assert_eq!(asm["available"], true);
+        assert_eq!(asm["source"], "session");
+        assert_eq!(asm["instruction_count"], 12);
+        assert_eq!(asm["instructions"][0]["kind"], "null_check");
+        assert_eq!(asm["key_instructions"][0]["kind"], "null_check");
+
+        // A method with no persisted/live code is an error, not an empty asm.
+        assert!(dispatch(
+            &state,
+            -1,
+            "get_method_asm",
+            json!({"session_id": id, "method": "pkg.Missing.method"}),
+        )
+        .is_err());
+
+        let annotated = dispatch(
+            &state,
+            -1,
+            "annotate_session",
+            json!({
+                "session_id": id,
+                "key": "jmh",
+                "value": {"benchmark": "pkg.Bench.run", "primary": {"score": 42.0}}
+            }),
+        )
+        .unwrap();
+        assert_eq!(annotated["updated"], true);
+        let list = dispatch(
+            &state,
+            -1,
+            "list_sessions",
+            json!({"limit": 5, "offset": 0}),
+        )
+        .unwrap();
+        assert_eq!(
+            list["sessions"][0]["benchmark"]["benchmark"],
+            "pkg.Bench.run"
+        );
+        assert!(list["sessions"][0]["metadata_keys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|key| key == "jmh"));
     }
 
     #[test]

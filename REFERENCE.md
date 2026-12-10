@@ -213,7 +213,7 @@ MCP tools implemented (SPEC.md §4.5 tools 1–7 plus the direct session-data ex
 | `list_sessions` | Bounded page of persisted sessions (newest first; `limit` 1..=200 default 50, `offset`, optional case-insensitive `label` substring). Each row has id/pid/label/start/end/wall/duration/`dropped_events`, `config_json` target pids, per-kind folded-stack row+sample totals, and PMU/JFR/c2c/CPU-accounting presence (`pmu_present`, `jfr_present`, `c2c_present`, `cpu_accounting_present`/`cpu_accounting_threads`) with availability when recorded. |
 | `get_session_details` | One comprehensive bounded document: session row, `config_json`, `env_snapshot`, per-kind folded totals, recent PSI samples+summary, PMU row/availability, per-thread CPU-accounting summary (totals + top 10 threads), JFR summary incl. `execution_samples.top_methods`/`top_stacks`, top handoffs, io_uring histogram summary + full-DB outlier stack aggregate + block-stitch diagnostics, c2c availability/top hotspots, and the method count (not the method list). Embedded caps are echoed in `limits`. |
 | `get_pmu` | Persisted PMU aggregate counters/IPC plus real per-thread `threads`/`top_threads`, `available` and a concrete `reason`; unavailable counters stay explicit `null`. |
-| `get_jfr` | Persisted JFR summary: GC/safepoint totals, JEP 520 method timing, heap memory/GC summary and old-object leak suspects, execution samples top methods/stacks, allocation samples by class/stack/thread, monitor contention by monitor/stack/thread, virtual-thread pinning by reason/operation/carrier/stack, generic `custom_events` aggregates for `jfr_events`, configurable `custom_pairs` residence for `jfr_pairs`, or `available:false` per channel with the exact reason. |
+| `get_jfr` | Persisted JFR summary: GC/safepoint totals, JEP 520 method timing, heap memory/GC summary and old-object leak suspects, execution samples top methods/stacks, allocation samples by class/stack/thread, monitor contention by monitor/stack/thread, virtual-thread pinning by reason/operation/carrier/stack, generic `custom_events` aggregates for `jfr_events`, configurable `custom_pairs` residence for `jfr_pairs`, bounded per-group `custom_series` for numeric event fields, or `available:false` per channel with the exact reason. |
 | `get_handoffs` | Top producer→consumer handoff pairs (`limit` 1..=1000 default 50) with count/total/avg/max/p50/p99, plus session-wide pair/count/latency totals. |
 | `get_syscalls` | Built-in syscall profile: per-syscall count, total/avg/p50/p99/max latency, orphan ends, overwrites, dropped events, up to three slow outliers, and per-thread slices (top 8 tids by total, with tgid/name/count/avg/max; `threads_truncated` and `thread_rows_dropped` report bounds); backed by thread-scoped `syscall_<name>` custom-probe pairs. |
 | `get_cpu_accounting` | Per-thread OS CPU accounting: window deltas of `utime`/`stime` from `/proc/<tid>/stat` and voluntary/involuntary context switches from `/proc/<tid>/status` (paged, default 100, max 2000), plus session totals, per-process aggregates and the capture metadata (`threads_new`/`threads_exited`/`rows_truncated`). Only threads present in both snapshots are listed; null switches mean the status file was unreadable. |
@@ -804,10 +804,57 @@ outliers with their key values.  A start overwritten before its end increments
 The default `startTime` is wall-clock time and is suitable for two JVMs on the
 same host.  A custom timestamp must not mix unrelated clock domains (for
 example, `System.nanoTime()` from two processes).  This layer measures the
-application's stated interval; it does not infer queue occupancy or an
-enqueue/dequeue ABI.  The parser and merge tests use the same custom-event
-fixture plus synthetic pair arrays; an end-to-end check uses two
-`jdk.jfr.Event` subclasses.
+application's stated interval; it does not infer a canonical enqueue/dequeue
+ABI.  The parser and merge tests use the same custom-event fixture plus
+synthetic pair arrays; an end-to-end check uses two `jdk.jfr.Event` subclasses.
+
+#### Custom JFR time series (`jfr_series`)
+
+`jfr_series` / `--jfr-series` adds up to **8** bounded metric-series recipes to
+the same custom-event capture.  A recipe is:
+
+```json
+{
+  "name": "backlog",
+  "event": "com.example.QueueStats",
+  "field": "backlogBytes",
+  "group_by": "queue",
+  "bucket_ms": 100
+}
+```
+
+- `name` is the key used in `get_jfr.custom_series.series.<name>`;
+- `event` is an exact JFR event type and is automatically added to the
+  custom-event capture;
+- `field` is a numeric (integer) event field to aggregate;
+- `group_by` is optional.  When present, the series is split by that scalar
+  field (for example `queue`); without it, the group key is `all`;
+- `bucket_ms` is optional (default 100, range 1..=3,600,000).  It is widened
+  when the capture window would otherwise exceed 256 buckets, and the effective
+  width is reported as `bucket_ms` with `coalesced=true`.
+
+Each bucket is an absolute epoch-nanosecond range aligned to the effective
+width.  A bucket exists only if at least one sample landed in it; a gap is
+missing data and is never zero-filled.  Per group and per bucket the summary
+reports `count`, `min`, `max`, `sum`, `avg` and `last`.  Group totals add
+`points` (the number of non-empty buckets).
+
+The contract is deliberately bounded and lossy:
+
+| Bound | Value |
+|---|---|
+| series specs | 8 |
+| matching events considered per spec | 20,000 |
+| groups per spec | 16; overflow folds into `__other__` |
+| buckets per group | 256; overflow coalesces adjacent buckets |
+| scalar value length | 160 chars |
+
+Only integer values are aggregated.  Null/missing values are counted in
+`nulls`; floats, strings and booleans in `non_numeric`; they are never coerced
+to a number.  `events_truncated` reports the 20,000-event cap and
+`groups_truncated` reports the group cap.  This is the supported path for
+periodic application telemetry such as queue occupancy and backpressure;
+per-message residence remains `jfr_pairs` (or a custom probe pair).
 
 #### Java-boundary `METHOD_ENTER` capture (FFM downcalls)
 
@@ -1357,6 +1404,9 @@ adds seven blocks:
 - `jfr.custom_pairs`: per configured pair name: `matched`, `p50_us`, `p99_us`,
   `max_us`, `unmatched_starts`, `unmatched_ends`, `inflight_overflow`. Latency
   is `null` when the pair is absent from a session; counts compare against zero.
+- `jfr.custom_series`: per configured series name, `events` and per-group
+  `count`/`max`/`last` deltas. A series or group absent from one session is
+  `null`, not zero; the bucket curve itself is only in `get_jfr.custom_series`.
 - `c2c`: `rows`, `local_hitm`, `remote_hitm`, `mappings_resolved` and
   availability flags. `null` means perf c2c was unavailable, not zero HITM.
   `baseline_mappings` / `candidate_mappings` list up to 16 resolved
@@ -1677,3 +1727,63 @@ jprof mcp --socket /tmp/jprof-daemon.sock
 # {"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}
 # {"jsonrpc":"2.0","id":2,"method":"tools/list"}
 ```
+
+---
+
+## Local-development upgrades
+
+### Hardware/clock guardrails
+
+`capture_window` snapshots the host clocksource, every online CPU's
+`scaling_governor`, and the target PID/TID `sched_getaffinity` masks plus NUMA
+node placement **before** the BPF window. The snapshot lives in
+`session_metadata` under key `hardware` (the same JSON is mirrored in
+`config_json.hardware` for older readers). `diff_sessions.warnings` is explicit:
+
+- `clocksource_not_tsc` — e.g. `hpet`, whose resolution can skew
+  sub-microsecond latency/handoff measurements;
+- `non_performance_governor` / `governor_unavailable` — active CPUs not on
+  `performance`, or the cpufreq file missing;
+- `governor_mismatch` / `affinity_mismatch` — baseline and candidate were not
+  measured under the same conditions;
+- `hardware_metadata_unavailable` — the guardrail could not be evaluated, which
+  must not be read as "clean".
+
+### JIT machine-code disassembly
+
+The JVMTI agent writes an additive `METHOD_CODE` record (type 5) after the
+matching `METHOD_LOAD`, bounded to non-JDK application methods by default, with
+`include=pkg` to narrow and a 256 KiB/region + 16 MiB/process budget.
+`jprof-symbolizer` decodes the bytes with `iced-x86` 1.22.0, annotating every
+instruction with the innermost JVMTI inline frame and BCI/line, and classifies
+bounds checks, memory barriers, safepoint polls and null checks. Hot methods
+are disassembled at capture persistence into `method_asm`; `get_method_asm`
+returns the persisted result (or falls back to a still-existing
+`/tmp/jprof-<pid>.jitbin`). `diff_sessions.method_asm` compares instruction and
+feature counts plus key-instruction text for methods present in both sessions.
+A method whose code bytes were not captured is `available:false` with a reason
+and SQL `NULL` counts, never a zero-instruction measurement.
+
+### JEP 509 CPU-time samples
+
+Linux targets on JDK 25+ get `+jdk.CPUTimeSample#enabled=true` (throttle 10 ms)
+and `+jdk.CPUTimeSamplesLost#enabled=true` in the `JFR.start` settings; the
+print list only includes those types for a JDK that can emit them. Parsed
+stacks (Java frames plus native FFM frames executed on the sampled thread) and
+the summed `lostSamples` counter appear as `jfr.cputime` in `get_jfr` and as
+`get_folded_stacks(kind="jfr_cpu")`. The sample count is the weight; no
+per-sample nanoseconds are synthesized. `break=` remains the opt-in fallback
+for Java-boundary capture.
+
+### `jprof run` and JMH
+
+`jprof run --duration --delay --filter --label -- <command...>` injects
+`JAVA_TOOL_OPTIONS`, waits, calls the daemon's `capture_window`, and prints the
+summary plus session id. The agent's `filter=pkg` is a positive main-class
+selector: only a JVM whose main class matches keeps profiling, so wrapper JVMs
+(Gradle/Maven daemons) disable the agent before any `.jitbin` is created. `jmh-jprof/` is an
+`ExternalProfiler`: it injects the agent, starts capture after the estimated
+warmup, stops it through the daemon `stop_capture` RPC at the end of the
+measurement iterations, and attaches `@Param` values and primary/secondary JMH
+scores with `annotate_session`. `list_sessions` exposes that block as
+`benchmark`; `diff_sessions.benchmark` compares scores, units and params.

@@ -315,6 +315,8 @@ fn mcp_translates_tools_and_rejects_writes_and_handles_missing_bpf() {
             "get_pmu",
             "get_jfr",
             "get_handoffs",
+            "get_syscalls",
+            "get_cpu_accounting",
             "get_custom_probes",
             "get_custom_probe_stacks",
             "get_custom_probe_histograms",
@@ -322,6 +324,7 @@ fn mcp_translates_tools_and_rejects_writes_and_handles_missing_bpf() {
             "get_custom_probe_outliers",
             "get_psi",
             "get_methods",
+            "get_method_asm",
             "get_outlier_stacks"
         ]
     );
