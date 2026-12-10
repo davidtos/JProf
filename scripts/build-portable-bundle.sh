@@ -23,7 +23,10 @@ cd "$ROOT"
 
 IMAGE=${JPROF_PORTABLE_IMAGE:-debian:bookworm}
 STAGE=${JPROF_PORTABLE_STAGE:-"$ROOT/target/portable-stage"}
-CACHE=${JPROF_PORTABLE_CACHE:-"$ROOT/target/portable-cache"}
+# Cache rust/crates in podman volumes: bind-mounted host directories are not
+# writable from inside the container under SELinux.
+CARGO_VOLUME=${JPROF_PORTABLE_CARGO_VOLUME:-jprof-portable-cargo}
+RUSTUP_VOLUME=${JPROF_PORTABLE_RUSTUP_VOLUME:-jprof-portable-rustup}
 VERSION=$(awk -F'"' '/^version = "/ { print $2; exit }' Cargo.toml)
 
 if [ -z "$VERSION" ]; then
@@ -41,14 +44,16 @@ fi
 
 echo "== stage a clean HEAD tree =="
 rm -rf "$STAGE"
-mkdir -p "$STAGE" "$CACHE/cargo" "$CACHE/rustup"
+mkdir -p "$STAGE"
+podman volume create "$CARGO_VOLUME" >/dev/null 2>&1 || true
+podman volume create "$RUSTUP_VOLUME" >/dev/null 2>&1 || true
 git archive HEAD | tar -x -C "$STAGE"
 
 echo "== build jprof $VERSION in $IMAGE =="
 podman run --rm \
     -v "$STAGE:/src:Z" \
-    -v "$CACHE/cargo:/opt/cargo" \
-    -v "$CACHE/rustup:/opt/rustup" \
+    -v "$CARGO_VOLUME:/opt/cargo" \
+    -v "$RUSTUP_VOLUME:/opt/rustup" \
     -w /src \
     -e CARGO_HOME=/opt/cargo \
     -e RUSTUP_HOME=/opt/rustup \
