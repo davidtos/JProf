@@ -228,7 +228,7 @@ aggregates, c2c, and method count.
 | Method metadata | `get_methods` |
 | JIT machine code / inline BCI | `get_method_asm` (persisted hot methods; live `.jitbin` fallback) |
 | Cache-line contention | `get_c2c_hotspots` (`mapping_groups`, `java_mapping`), `capture_c2c` |
-| External counters (ring occupancy, queue depth) | `jprof sample` → `get_series` |
+| External counters (ring occupancy, queue depth) | `jprof sample` → `get_series` (or `jprof series --db … --session …`) |
 | Compare two runs | `diff_sessions` (CPU, off-CPU, futex, handoffs, syscalls, per-thread PMU + dTLB, OS CPU accounting, custom JFR pairs, c2c + mapping groups, hot-method assembly, JMH scores, hardware/clock and instrumentation warnings) |
 | Raw table access | `query_sql` (read-only, 200 rows, 2 s) |
 
@@ -253,8 +253,10 @@ aggregates, c2c, and method count.
   still says "ring data + 0x180" when `java_method` cannot be resolved.
   `java_mapping.available:false` carries the reason (usually a missing
   `/tmp/jprof-<pid>.jitbin`); HITM counts remain valid.
-- `get_series` returns what an external collector pushed with `jprof sample`:
-  ring head/tail distance, occupancy, wraps or any other sampled `u64`. The
+- `get_series` returns what an external collector pushed with `jprof sample`
+  (`jprof series` prints the same data from the CLI):
+  ring head/tail distance, occupancy, wraps or any other sampled `u64`,
+  with min/p50/p95/p99/max/mean/last. The
   sampler is workload-agnostic — `examples/spsc-ring.json` is just a layout
   (offsets + `(tail - head) mod capacity`). It samples, so a fast ring turns
   over between polls: use it for occupancy/backpressure, not per-message

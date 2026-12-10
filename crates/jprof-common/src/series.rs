@@ -317,6 +317,12 @@ pub fn series_summary(
                     "max": round6(max),
                     "mean": round6(mean),
                     "last": round6(last),
+                    "p50": percentile(conn, session_id, &series_name, &group_key, count, 0.50)?
+                        .map(round6),
+                    "p95": percentile(conn, session_id, &series_name, &group_key, count, 0.95)?
+                        .map(round6),
+                    "p99": percentile(conn, session_id, &series_name, &group_key, count, 0.99)?
+                        .map(round6),
                     "first_ts_ns": first_ts,
                     "last_ts_ns": last_ts,
                 });
@@ -353,6 +359,35 @@ pub fn series_summary(
                  coalesce by doubling when a group exceeds the bucket cap. Values are exactly what \
                  the collector sampled; they are not interpolated.",
     }))
+}
+
+/// Nearest-rank percentile over the stored raw samples.
+///
+/// Rank is `ceil(p * n) - 1` clamped to `[0, n-1]`, so `p=0.5` on ten values
+/// returns the fifth smallest and `p=0.99` returns the largest.  Percentiles
+/// are computed from the samples themselves (never interpolated), which is why
+/// the ingest path keeps raw values instead of pre-bucketed sums.
+fn percentile(
+    conn: &Connection,
+    session_id: &str,
+    name: &str,
+    group_key: &str,
+    count: i64,
+    p: f64,
+) -> Result<Option<f64>> {
+    if count <= 0 {
+        return Ok(None);
+    }
+    let rank = ((p * count as f64).ceil() as i64).clamp(1, count) - 1;
+    conn.query_row(
+        "SELECT value FROM session_series
+         WHERE session_id = ?1 AND name = ?2 AND group_key = ?3
+         ORDER BY value ASC LIMIT 1 OFFSET ?4",
+        params![session_id, name, group_key, rank],
+        |row| row.get(0),
+    )
+    .optional()
+    .with_context(|| format!("computing p{} for series {name}", (p * 100.0) as u32))
 }
 
 fn buckets(
@@ -483,6 +518,10 @@ mod tests {
         assert_eq!(group["min"], 0.0);
         assert_eq!(group["max"], 9.0);
         assert_eq!(group["last"], 9.0);
+        // Nearest rank on 0..=9: p50 -> 4, p95/p99 -> 9.
+        assert_eq!(group["p50"], 4.0);
+        assert_eq!(group["p95"], 9.0);
+        assert_eq!(group["p99"], 9.0);
         let buckets = group["buckets"]["buckets"].as_array().unwrap();
         assert_eq!(buckets.len(), 10);
         assert_eq!(buckets[9]["mean"], 9.0);

@@ -479,11 +479,15 @@ same shape.
   evicted and `evicted` reports the count, so a gap is never silent.
 - MCP tool `get_series(session_id, name?, bucket_ms?, limit?)`: bounded
   per-series/per-group `samples`, `min`, `max`, `mean`, `last`, `first_ts_ns`,
-  `last_ts_ns`, plus an optional sparse bucket curve.  Buckets coalesce by
+  `last_ts_ns`, `p50`/`p95`/`p99` (nearest rank, `ceil(p*n)-1`, over the raw
+  samples), plus an optional sparse bucket curve.  Buckets coalesce by
   doubling the width when a group would exceed 256 buckets and report the final
   `bucket_ms` + `coalesced`.  Names (100), groups per series (16) and buckets
   (256) are capped with explicit `*_truncated` flags.  A session with no
   collector samples returns `available=false` and a concrete reason.
+- CLI `jprof series --db <path> --session <id> [--name] [--bucket-ms]
+  [--limit] [--json]` prints the same bounded summary from the database
+  directly (no daemon needed).
 - CLI `jprof sample --spec <file.json> --session <id> --socket <path>
   [--duration 1..=3600] [--interval-ms 1..=1000] [--json]`.  The spec is JSON:
   `{source?, path, sample_ms?, group?, counters[{name, offset}],

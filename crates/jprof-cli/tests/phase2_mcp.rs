@@ -325,7 +325,8 @@ fn mcp_translates_tools_and_rejects_writes_and_handles_missing_bpf() {
             "get_psi",
             "get_methods",
             "get_method_asm",
-            "get_outlier_stacks"
+            "get_outlier_stacks",
+            "get_series"
         ]
     );
 

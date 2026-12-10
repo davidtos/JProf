@@ -290,6 +290,7 @@ fn mcp_exposes_uring_outliers_and_session_diff() {
             "get_methods",
             "get_method_asm",
             "get_outlier_stacks",
+            "get_series",
         ]
     );
 

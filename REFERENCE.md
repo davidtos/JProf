@@ -645,7 +645,8 @@ Read it back with `get_series`:
         {
           "group": "ring-0",
           "samples": 200,
-          "min": 41.0, "max": 889.0, "mean": 486.7, "last": 889.0,
+          "min": 41.0, "p50": 486.0, "p95": 861.0, "p99": 889.0,
+          "max": 889.0, "mean": 486.7, "last": 889.0,
           "first_ts_ns": 123, "last_ts_ns": 456,
           "buckets": {"bucket_ms": 100, "coalesced": false, "buckets": [ ... ]}
         }
@@ -655,11 +656,27 @@ Read it back with `get_series`:
 }
 ```
 
-`last` is the newest raw sample (not an interpolation).  `bucket_ms` is
+`last` is the newest raw sample (not an interpolation).  `p50`/`p95`/`p99` use
+the nearest-rank definition over the stored raw samples (`ceil(p*n)-1`), so
+they are exact order statistics, not interpolated estimates.  `bucket_ms` is
 optional; buckets are sparse and coalesce by doubling when a group would exceed
 256, and the final width is echoed.  Names (100), groups (16) and buckets (256)
 are capped with `*_truncated` flags.  A session with no collector samples
 returns `available=false` with a reason — never an empty success.
+
+The CLI reads the same data without MCP:
+
+```sh
+jprof series --db /tmp/jprof.db --session <id> [--name occupancy] \
+  [--bucket-ms 100] [--limit 20] [--json]
+```
+
+```text
+series: session=... rows=600 series=1
+  occupancy samples=200
+    group=ring-0 samples=200 min=41.000 p50=486.000 p95=861.000 p99=889.000 max=889.000 mean=486.700 last=889.000
+    buckets=21 bucket_ms=100 coalesced=false
+```
 
 Ingest is daemon-only (`ingest_series`) and bounded: at most 4096 samples per
 call, 64 distinct names per session and 500,000 rows per session; the oldest

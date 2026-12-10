@@ -60,6 +60,8 @@ enum Command {
     Record(RecordArgs),
     /// Print an aggregated summary of a recorded session.
     Summarize(SummarizeArgs),
+    /// Print collector series pushed into a session by `jprof sample`.
+    Series(SeriesArgs),
     /// Run the privileged collector daemon (Unix socket + JSON-RPC).
     Daemon(DaemonArgs),
     /// Run the unprivileged MCP stdio server that talks to the daemon.
@@ -384,12 +386,40 @@ struct SummarizeArgs {
     session: String,
 }
 
+#[derive(Debug, Args)]
+struct SeriesArgs {
+    /// SQLite session database.
+    #[arg(long, value_name = "PATH")]
+    db: PathBuf,
+
+    /// Session id that received collector samples (`jprof sample`).
+    #[arg(long)]
+    session: String,
+
+    /// Optional series name filter (exact match).
+    #[arg(long, value_name = "NAME")]
+    name: Option<String>,
+
+    /// Bucket width in milliseconds for the per-group curve (1..=60000).
+    #[arg(long, value_name = "MS")]
+    bucket_ms: Option<u64>,
+
+    /// Maximum series names to print (1..=100).
+    #[arg(long, default_value_t = jprof_common::DEFAULT_SERIES_LIMIT)]
+    limit: usize,
+
+    /// Print the complete result as JSON.
+    #[arg(long)]
+    json: bool,
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
         Command::Env(args) => run_env(args),
         Command::Record(args) => run_record(args),
         Command::Summarize(args) => run_summarize(args),
+        Command::Series(args) => run_series(args),
         Command::Daemon(args) => {
             let mode = jprof_daemon::parse_socket_mode(&args.socket_mode)?;
             jprof_daemon::serve_with_options(
@@ -1650,6 +1680,74 @@ fn optional_counter(value: Option<u64>) -> String {
     value
         .map(|count| count.to_string())
         .unwrap_or_else(|| "null".to_string())
+}
+
+fn run_series(args: SeriesArgs) -> Result<()> {
+    if !args.db.exists() {
+        bail!("database {} does not exist", args.db.display());
+    }
+    let conn = open_db(&args.db)?;
+    let summary = jprof_common::series_summary(
+        &conn,
+        &args.session,
+        args.name.as_deref(),
+        args.bucket_ms,
+        args.limit,
+    )?;
+    if args.json {
+        println!("{}", serde_json::to_string(&summary)?);
+        return Ok(());
+    }
+    if summary["available"].as_bool() != Some(true) {
+        println!(
+            "series: unavailable: {}",
+            summary["reason"]
+                .as_str()
+                .unwrap_or("no collector series for this session")
+        );
+        return Ok(());
+    }
+    let value = |v: &Value| v.as_f64().unwrap_or(f64::NAN);
+    println!(
+        "series: session={} rows={} series={}",
+        args.session,
+        summary["row_count"].as_u64().unwrap_or(0),
+        summary["series"].as_array().map(|s| s.len()).unwrap_or(0),
+    );
+    for series in summary["series"].as_array().into_iter().flatten() {
+        println!(
+            "  {} samples={}",
+            series["name"].as_str().unwrap_or("<unnamed>"),
+            series["samples"].as_u64().unwrap_or(0),
+        );
+        for group in series["groups"].as_array().into_iter().flatten() {
+            println!(
+                "    group={} samples={} min={:.3} p50={:.3} p95={:.3} p99={:.3} \
+                 max={:.3} mean={:.3} last={:.3}",
+                group["group"].as_str().unwrap_or("<ungrouped>"),
+                group["samples"].as_u64().unwrap_or(0),
+                value(&group["min"]),
+                value(&group["p50"]),
+                value(&group["p95"]),
+                value(&group["p99"]),
+                value(&group["max"]),
+                value(&group["mean"]),
+                value(&group["last"]),
+            );
+            if let Some(buckets) = group.get("buckets") {
+                println!(
+                    "    buckets={} bucket_ms={} coalesced={}",
+                    buckets["buckets"].as_array().map(|b| b.len()).unwrap_or(0),
+                    buckets["bucket_ms"].as_u64().unwrap_or(0),
+                    buckets["coalesced"].as_bool().unwrap_or(false),
+                );
+            }
+        }
+    }
+    if summary["names_truncated"].as_bool() == Some(true) {
+        println!("  (series names truncated; raise --limit)");
+    }
+    Ok(())
 }
 
 fn run_summarize(args: SummarizeArgs) -> Result<()> {

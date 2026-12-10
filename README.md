@@ -1,5 +1,7 @@
 # jprof
 
+[![CI](https://github.com/davidtos/JProf/actions/workflows/ci.yml/badge.svg)](https://github.com/davidtos/JProf/actions/workflows/ci.yml)
+
 `jprof` is a Linux profiler for JVM, mixed Java/native, and native poll-mode
 workloads such as DPDK and AF_XDP. It combines JVMTI Java stacks (including
 `[inlined]` frames), eBPF CPU/off-CPU sampling, futex waits, `io_uring` and
@@ -51,7 +53,7 @@ The full development log, measurement evidence and design notes are in
 | Custom probes | declarative uprobe/uretprobe, kprobe/kretprobe, tracepoint/raw tracepoint and USDT, with args, filters, stacks, arg histograms and latency pairs |
 | Syscall profile | built-in presets for `futex`, `clock_gettime`, `sched_yield`, `madvise`, etc.; per-syscall count/latency histogram and slow outliers |
 | Multi-process handoff | producer wakeup → consumer switch latency |
-| External counters | `jprof sample` reads `u64` counters at offsets in a mapped file (ring head/tail, queue depth, any stats file) and pushes them as bounded series; `get_series` returns min/max/mean/last + a bucket curve. Workload-agnostic: the layout is a JSON spec, the collector needs no BPF or extra capabilities |
+| External counters | `jprof sample` reads `u64` counters at offsets in a mapped file (ring head/tail, queue depth, any stats file) and pushes them as bounded series; `get_series` (or `jprof series`) returns min/p50/p95/p99/max/mean/last + a bucket curve. Workload-agnostic: the layout is a JSON spec, the collector needs no BPF or extra capabilities |
 | Cache-line false sharing | per-cacheline HITM rows with pid/tid/symbol |
 
 Unavailable data is stored as SQL `NULL` with a concrete reason. It is never
