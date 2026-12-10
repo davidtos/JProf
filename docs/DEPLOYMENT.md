@@ -4,8 +4,8 @@ This document covers a host installation of `jprof` with a privileged
 `jprof-daemon` service and unprivileged MCP clients. It mirrors what
 `scripts/install-systemd.sh` and `packaging/` actually install.
 
-For a short user quickstart see [USAGE.md](USAGE.md); for the full feature
-reference see [README.md](../README.md).  To install on a separate benchmark
+For a short user quickstart see [USAGE.md](USAGE.md); for setup and the feature overview see [README.md](../README.md); for the
+full development reference see [REFERENCE.md](../REFERENCE.md).  To install on a separate benchmark
 host and drive it from this workstation over SSH, see [REMOTE.md](REMOTE.md).
 
 ## What gets installed

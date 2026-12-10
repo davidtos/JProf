@@ -10,7 +10,7 @@ multi-process handoff latency, or cache-line contention.
 1. `docs/USAGE.md` — short human/agent quickstart, MCP configuration, tool
    cheat sheet, interpretation, troubleshooting.
 2. `.dsh/skills/jprof/SKILL.md` — DSH skill with capture recipes and pitfalls.
-3. `README.md` — full reference; `SPEC.md` — data contracts.
+3. `README.md` — setup guide; `REFERENCE.md` — full reference; `SPEC.md` — data contracts.
 4. `docs/DEPLOYMENT.md` — systemd, capabilities, socket group, SELinux/AppArmor,
    upgrade/uninstall, bare-metal checklist.
 5. `docs/REMOTE.md` — portable benchmark-host bundle, MCP over SSH stdio,

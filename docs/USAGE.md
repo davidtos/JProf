@@ -2,8 +2,8 @@
 
 jprof profiles JVM and mixed Java/native Linux workloads and stores each run in
 one SQLite session. A privileged daemon collects; an unprivileged MCP server
-exposes the data. This guide is the short entry point. `README.md` is the full
-reference and `SPEC.md` holds the data contracts.
+exposes the data. This guide is the short entry point. `README.md` is the setup guide; `REFERENCE.md` is the full
+development reference and `SPEC.md` holds the data contracts.
 
 ## 1. Build
 
