@@ -18,10 +18,11 @@ use serde_json::{json, Value};
 
 use jprof_common::{
     aggregate_uring_outlier_stacks, aggregate_uring_outlier_stacks_top, async_wq_fallback_count,
-    handoff_percentile_ns, load_custom_probe_histograms, load_custom_probe_latency,
-    load_custom_probe_outliers, load_custom_probe_stacks, load_custom_probes, load_env_snapshot,
-    load_handoff_latency, load_session, load_thread_cpu, load_uring_histograms,
-    thread_cpu_per_process, thread_cpu_totals, UringOutlierAggregate, CUSTOM_HIST_BUCKETS,
+    count_custom_probe_pair_threads, handoff_percentile_ns, load_custom_probe_histograms,
+    load_custom_probe_latency, load_custom_probe_outliers, load_custom_probe_pair_threads,
+    load_custom_probe_stacks, load_custom_probes, load_env_snapshot, load_handoff_latency,
+    load_session, load_thread_cpu, load_uring_histograms, thread_cpu_per_process,
+    thread_cpu_totals, UringOutlierAggregate, CUSTOM_HIST_BUCKETS,
 };
 
 use crate::c2c::c2c_overview;
@@ -62,6 +63,8 @@ pub const DEFAULT_CUSTOM_OUTLIER_LIMIT: u32 = 200;
 pub const MAX_CUSTOM_OUTLIER_LIMIT: u32 = 2_000;
 
 const OFFSET_ERROR: &str = "offset must be at most 10000000";
+/// Thread slices embedded per syscall row in `get_syscalls` (largest total first).
+const SYSCALL_THREADS_RETURNED: usize = 8;
 
 fn validate_limit(limit: u32, max: u32) -> Result<()> {
     if limit == 0 || limit > max {
@@ -715,6 +718,12 @@ pub fn custom_probe_latency(
 /// works for sessions captured before the dedicated tool existed.
 pub fn syscalls(conn: &Connection, session_id: &str) -> Result<Value> {
     ensure_session(conn, session_id)?;
+    let config_json = session_config_json(conn, session_id)?;
+    let config: Value = serde_json::from_str(&config_json).unwrap_or(Value::Null);
+    let thread_rows_dropped = config
+        .pointer("/custom_probes/pair_thread_dropped")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
     let pairs = load_custom_probe_latency(conn, session_id, None)?;
     let mut rows = Vec::new();
     for pair in pairs
@@ -740,6 +749,33 @@ pub fn syscalls(conn: &Connection, session_id: &str) -> Result<Value> {
                 })
             })
             .collect();
+        let mut thread_slices = load_custom_probe_pair_threads(
+            conn,
+            session_id,
+            Some(pair.pair_id),
+            (SYSCALL_THREADS_RETURNED + 1) as u32,
+        )?;
+        let threads_truncated = thread_slices.len() > SYSCALL_THREADS_RETURNED;
+        thread_slices.truncate(SYSCALL_THREADS_RETURNED);
+        let threads_total = count_custom_probe_pair_threads(conn, session_id, Some(pair.pair_id))?;
+        let threads: Vec<Value> = thread_slices
+            .iter()
+            .map(|thread| {
+                json!({
+                    "tid": thread.tid,
+                    "tgid": thread.tgid,
+                    "thread_name": thread.thread_name,
+                    "count": thread.count,
+                    "total_ms": thread.total_ns as f64 / 1_000_000.0,
+                    "avg_us": if thread.count > 0 {
+                        thread.total_ns as f64 / thread.count as f64 / 1_000.0
+                    } else {
+                        0.0
+                    },
+                    "max_us": thread.max_ns as f64 / 1_000.0,
+                })
+            })
+            .collect();
         rows.push(json!({
             "name": name,
             "pair_name": pair.pair_name,
@@ -755,6 +791,9 @@ pub fn syscalls(conn: &Connection, session_id: &str) -> Result<Value> {
             "orphan_ends": pair.orphan_ends,
             "overwrites": pair.overwrites,
             "dropped_events": pair.dropped_events,
+            "threads": threads,
+            "threads_total": threads_total,
+            "threads_truncated": threads_truncated,
             "top_outliers": outliers,
         }));
     }
@@ -769,8 +808,9 @@ pub fn syscalls(conn: &Connection, session_id: &str) -> Result<Value> {
         "implemented": true,
         "count": rows.len(),
         "syscalls": rows,
+        "thread_rows_dropped": thread_rows_dropped,
         "percentile_estimation": "log2(ns) buckets with linear interpolation, same as custom probe latency",
-        "note": "built-in syscall presets are ordinary thread-scoped custom-probe pairs named syscall_<name>; stack capture is opt-in at configure time",
+        "note": "built-in syscall presets are ordinary thread-scoped custom-probe pairs named syscall_<name>; stack capture is opt-in at configure time. Per-thread slices charge a pair to the tid that completed it; avg/max are exact, p50/p99 remain pair-wide because the per-thread map stores no histogram.",
     }))
 }
 
@@ -1061,8 +1101,9 @@ mod tests {
         insert_custom_probe_rows, insert_folded_stacks, insert_handoff_latency, insert_methods,
         insert_thread_cpu, insert_uring_histograms, insert_uring_outliers, C2cHotspotRow,
         CpuAccountingRow, CustomProbeHistogramRow, CustomProbeLatencyRow, CustomProbeOutlierRow,
-        CustomProbeRow, CustomProbeRows, CustomProbeStackRow, EnvSnapshot, FoldedStackRow,
-        HandoffLatencyRow, MethodRow, UringHistogramRow, UringOutlierRow, HANDOFF_BUCKETS,
+        CustomProbePairThreadRow, CustomProbeRow, CustomProbeRows, CustomProbeStackRow,
+        EnvSnapshot, FoldedStackRow, HandoffLatencyRow, MethodRow, UringHistogramRow,
+        UringOutlierRow, HANDOFF_BUCKETS,
     };
     use rusqlite::Connection;
 
@@ -1889,6 +1930,7 @@ mod tests {
                 overwrites: 0,
                 dropped_events: 0,
             }],
+            pair_threads: vec![],
             outliers: vec![CustomProbeOutlierRow {
                 pair_id: 0,
                 start_ts_ns: 1,
@@ -1928,5 +1970,107 @@ mod tests {
         assert_eq!(outliers["count"], 1);
         assert_eq!(outliers["outliers"][0]["key"], 7);
         assert!(custom_probe_outliers(&conn, &id, None, 0, 0).is_err());
+    }
+
+    #[test]
+    fn syscalls_report_per_thread_slices_and_truncation() {
+        let mut conn = db();
+        let id = create(
+            &mut conn,
+            100,
+            Some("syscalls"),
+            &json!({"custom_probes": {"pair_thread_dropped": 3}}),
+            0,
+        );
+        let mut pair_threads = vec![
+            CustomProbePairThreadRow {
+                pair_id: 0,
+                pair_name: "syscall_futex".into(),
+                tid: 10,
+                tgid: Some(100),
+                thread_name: "producer".into(),
+                count: 4,
+                total_ns: 8_000,
+                max_ns: 3_000,
+            },
+            CustomProbePairThreadRow {
+                pair_id: 0,
+                pair_name: "syscall_futex".into(),
+                tid: 20,
+                tgid: Some(200),
+                thread_name: "consumer".into(),
+                count: 2,
+                total_ns: 2_000,
+                max_ns: 1_500,
+            },
+        ];
+        for index in 0..9i64 {
+            pair_threads.push(CustomProbePairThreadRow {
+                pair_id: 1,
+                pair_name: "syscall_clock_gettime".into(),
+                tid: 100 + index,
+                tgid: None,
+                thread_name: format!("worker-{index}"),
+                count: 10 - index,
+                total_ns: (10 - index) * 1_000,
+                max_ns: 500,
+            });
+        }
+        let rows = CustomProbeRows {
+            latency: vec![
+                CustomProbeLatencyRow {
+                    pair_id: 0,
+                    pair_name: "syscall_futex".into(),
+                    count: 6,
+                    total_ns: 10_000,
+                    max_ns: 3_000,
+                    histogram: vec![0, 0, 6],
+                    orphan_ends: 0,
+                    overwrites: 0,
+                    dropped_events: 0,
+                },
+                CustomProbeLatencyRow {
+                    pair_id: 1,
+                    pair_name: "syscall_clock_gettime".into(),
+                    count: 45,
+                    total_ns: 45_000,
+                    max_ns: 500,
+                    histogram: vec![0, 45],
+                    orphan_ends: 0,
+                    overwrites: 0,
+                    dropped_events: 0,
+                },
+            ],
+            pair_threads,
+            ..CustomProbeRows::default()
+        };
+        insert_custom_probe_rows(&mut conn, &id, &rows).unwrap();
+
+        let value = syscalls(&conn, &id).unwrap();
+        assert_eq!(value["count"], 2);
+        assert_eq!(value["thread_rows_dropped"], 3);
+        let find = |name: &str| {
+            value["syscalls"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["name"] == name)
+                .unwrap()
+                .clone()
+        };
+        let futex = find("futex");
+        assert_eq!(futex["threads_total"], json!(2));
+        assert_eq!(futex["threads_truncated"], false);
+        assert_eq!(futex["threads"].as_array().unwrap().len(), 2);
+        assert_eq!(futex["threads"][0]["tid"], json!(10));
+        assert_eq!(futex["threads"][0]["avg_us"], 2.0);
+        assert_eq!(futex["threads"][0]["total_ms"], 0.008);
+        assert_eq!(futex["threads"][0]["thread_name"], "producer");
+
+        let clock = find("clock_gettime");
+        assert_eq!(clock["threads_total"], json!(9));
+        assert_eq!(clock["threads_truncated"], true);
+        assert_eq!(clock["threads"].as_array().unwrap().len(), 8);
+        assert_eq!(clock["threads"][0]["tgid"], Value::Null);
     }
 }

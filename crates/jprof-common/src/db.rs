@@ -217,6 +217,25 @@ CREATE TABLE IF NOT EXISTS custom_probe_latency (
     PRIMARY KEY (session_id, pair_id)
 );
 
+-- Per-(pair, thread) latency slice.  The BPF side is a bounded hash; a full
+-- map drops new (pair, tid) combinations and reports the count rather than
+-- overwriting an existing thread's counters.
+CREATE TABLE IF NOT EXISTS custom_probe_pair_threads (
+    session_id TEXT NOT NULL REFERENCES sessions(id),
+    pair_id INTEGER NOT NULL,
+    pair_name TEXT NOT NULL,
+    tid INTEGER NOT NULL,
+    tgid INTEGER,
+    thread_name TEXT NOT NULL,
+    count INTEGER NOT NULL,
+    total_ns INTEGER NOT NULL,
+    max_ns INTEGER NOT NULL,
+    PRIMARY KEY (session_id, pair_id, tid)
+);
+
+CREATE INDEX IF NOT EXISTS idx_custom_pair_threads_total
+    ON custom_probe_pair_threads(session_id, pair_id, total_ns DESC);
+
 CREATE TABLE IF NOT EXISTS custom_probe_outliers (
     session_id TEXT NOT NULL REFERENCES sessions(id),
     pair_id INTEGER NOT NULL,
@@ -427,6 +446,7 @@ mod tests {
             "custom_probe_arg_histograms",
             "custom_probe_latency",
             "custom_probe_outliers",
+            "custom_probe_pair_threads",
             "custom_probe_stacks",
             "custom_probes",
             "env_snapshot",

@@ -1313,6 +1313,8 @@ fn capture_window(
                     "dropped_events": pair.dropped_events,
                 })).collect::<Vec<_>>(),
                 "outlier_rows": custom.outliers.len(),
+                "pair_thread_rows": window.custom.as_ref().map(|c| c.pair_threads.len()).unwrap_or(0),
+                "pair_thread_dropped": window.custom.as_ref().map(|c| c.pair_thread_dropped).unwrap_or(0),
                 "dropped_events": window.custom.as_ref().map(|c| c.dropped_events).unwrap_or(0),
             },
         });

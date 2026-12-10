@@ -76,6 +76,15 @@ pub struct RawCustomPair {
 }
 
 #[derive(Debug, Clone, Default)]
+pub struct RawCustomPairThread {
+    pub pair_id: u32,
+    pub tid: u32,
+    pub matched: u64,
+    pub total_ns: u64,
+    pub max_ns: u64,
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct RawCustomOutlier {
     pub pair_id: u32,
     pub start_ts_ns: u64,
@@ -101,8 +110,10 @@ pub struct CustomProbeCapture {
     pub plan: CustomProbePlan,
     pub probes: Vec<RawCustomProbe>,
     pub pairs: Vec<RawCustomPair>,
+    pub pair_threads: Vec<RawCustomPairThread>,
     pub outliers: Vec<RawCustomOutlier>,
     pub dropped_events: u64,
+    pub pair_thread_dropped: u64,
     pub stack_user_failures: u64,
     pub stack_kernel_failures: u64,
     pub pair_inflight_leftover: u64,
@@ -630,6 +641,44 @@ pub fn read_custom_window(
                 .cloned();
         }
     }
+
+    // Per-(pair, thread) slices.  The map is bounded at 8192 entries; new
+    // combinations are dropped (and counted) rather than overwriting another
+    // thread's counters.
+    let mut pair_threads = Vec::new();
+    for key in skel.maps.custom_pair_thread_stats.keys() {
+        if key.len() != 8 {
+            bail!("unexpected custom_pair_thread_stats key size {}", key.len());
+        }
+        let pair_id = read_u32(&key, 0)?;
+        if !plan.pairs.iter().any(|pair| pair.pair_id == pair_id) {
+            continue;
+        }
+        let tid = read_u32(&key, 4)?;
+        let Some(value) = skel
+            .maps
+            .custom_pair_thread_stats
+            .lookup(&key, MapFlags::ANY)?
+        else {
+            continue;
+        };
+        pair_threads.push(RawCustomPairThread {
+            pair_id,
+            tid,
+            matched: read_u64(&value, 0)?,
+            total_ns: read_u64(&value, 8)?,
+            max_ns: read_u64(&value, 16)?,
+        });
+    }
+    pair_threads.sort_by(|a, b| b.total_ns.cmp(&a.total_ns).then_with(|| a.tid.cmp(&b.tid)));
+    let mut pair_thread_dropped = read_counter(&skel.maps.custom_pair_thread_dropped, 0)?;
+    if pair_threads.len() > jprof_common::MAX_CUSTOM_PAIR_THREADS {
+        pair_thread_dropped = pair_thread_dropped
+            .saturating_add((pair_threads.len() - jprof_common::MAX_CUSTOM_PAIR_THREADS) as u64);
+        pair_threads.truncate(jprof_common::MAX_CUSTOM_PAIR_THREADS);
+    }
+    capture.pair_threads = pair_threads;
+    capture.pair_thread_dropped = pair_thread_dropped;
 
     for outlier in &mut outliers {
         outlier.start_user_pcs = read_stack(

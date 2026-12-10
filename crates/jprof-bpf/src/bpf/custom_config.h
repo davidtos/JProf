@@ -169,6 +169,20 @@ struct jprof_custom_pair_stats {
     __u64 max_ns;
 };
 
+/* Per-thread slice of one latency pair.  A pair end is charged to the thread
+ * that completes it; keyed scope pairs can therefore attribute work to the
+ * completing thread rather than the starter. */
+struct jprof_custom_pair_thread_key {
+    __u32 pair_id;
+    __u32 tid;
+};
+
+struct jprof_custom_pair_thread_stats {
+    __u64 matched;
+    __u64 total_ns;
+    __u64 max_ns;
+};
+
 struct jprof_custom_outlier {
     __u64 start_ts_ns;
     __u64 end_ts_ns;
@@ -192,5 +206,9 @@ _Static_assert(sizeof(struct jprof_custom_outlier) == 72,
                "jprof_custom_outlier ABI is 72 bytes");
 _Static_assert(sizeof(struct jprof_custom_pair_start) == 32,
                "jprof_custom_pair_start ABI is 32 bytes");
+_Static_assert(sizeof(struct jprof_custom_pair_thread_key) == 8,
+               "jprof_custom_pair_thread_key ABI is 8 bytes");
+_Static_assert(sizeof(struct jprof_custom_pair_thread_stats) == 24,
+               "jprof_custom_pair_thread_stats ABI is 24 bytes");
 
 #endif /* JPROF_CUSTOM_CONFIG_H */

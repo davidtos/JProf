@@ -338,7 +338,7 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "get_syscalls",
-            "description": "Return the built-in syscall profile for a session: one row per configured syscall with count, total/avg/p50/p99/max latency, orphan ends, overwrites, dropped events and up to three slow outliers. The profile is implemented as thread-scoped custom-probe pairs named syscall_<name>; stack capture is opt-in at configure time. Read-only.",
+            "description": "Return the built-in syscall profile for a session: one row per configured syscall with count, total/avg/p50/p99/max latency, orphan ends, overwrites, dropped events, up to three slow outliers, and per-thread slices (top 8 tids by total time with tgid/name/count/avg/max; a pair is charged to the thread that completed it). The profile is implemented as thread-scoped custom-probe pairs named syscall_<name>; stack capture is opt-in at configure time. Read-only.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

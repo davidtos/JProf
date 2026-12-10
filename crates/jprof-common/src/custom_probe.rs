@@ -24,6 +24,8 @@ pub const MAX_CUSTOM_PROBES: usize = 32;
 pub const MAX_CUSTOM_PROBE_ARGS: usize = 8;
 pub const MAX_CUSTOM_PROBE_FILTERS: usize = 4;
 pub const MAX_CUSTOM_PAIRS: usize = 16;
+/// Hard cap on persisted per-(pair, thread) slices per capture.
+pub const MAX_CUSTOM_PAIR_THREADS: usize = 4096;
 pub const CUSTOM_HIST_BUCKETS: usize = 32;
 /// Default number of latency-gated pair outliers kept in userspace per
 /// session.  The BPF ring is larger; this is the persistence/reporting cap.
@@ -913,6 +915,7 @@ pub struct CustomProbeRows {
     pub stacks: Vec<CustomProbeStackRow>,
     pub histograms: Vec<CustomProbeHistogramRow>,
     pub latency: Vec<CustomProbeLatencyRow>,
+    pub pair_threads: Vec<CustomProbePairThreadRow>,
     pub outliers: Vec<CustomProbeOutlierRow>,
 }
 
@@ -977,6 +980,22 @@ pub struct CustomProbeOutlierRow {
     pub end_tgid: i64,
     pub start_stack_text: Option<String>,
     pub end_stack_text: Option<String>,
+}
+
+/// Per-(pair, thread) latency slice.  `count`/`total_ns`/`max_ns` are the
+/// matched pairs charged to `tid` (the thread that completed the pair).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CustomProbePairThreadRow {
+    pub pair_id: i64,
+    pub pair_name: String,
+    pub tid: i64,
+    /// Process id resolved from `/proc/<tid>/status` at collection time;
+    /// `None` when the thread had already exited.
+    pub tgid: Option<i64>,
+    pub thread_name: String,
+    pub count: i64,
+    pub total_ns: i64,
+    pub max_ns: i64,
 }
 
 /// Build the fixed custom-probe pair set for a built-in syscall profile.
@@ -1155,6 +1174,35 @@ pub fn insert_custom_probe_rows(
     {
         let mut stmt = tx
             .prepare_cached(
+                "INSERT OR REPLACE INTO custom_probe_pair_threads
+                     (session_id, pair_id, pair_name, tid, tgid, thread_name,
+                      count, total_ns, max_ns)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            )
+            .context("preparing custom_probe_pair_threads insert")?;
+        for row in &rows.pair_threads {
+            stmt.execute(params![
+                session_id,
+                row.pair_id,
+                row.pair_name,
+                row.tid,
+                row.tgid,
+                row.thread_name,
+                row.count,
+                row.total_ns,
+                row.max_ns,
+            ])
+            .with_context(|| {
+                format!(
+                    "inserting per-thread latency for pair {} tid {}",
+                    row.pair_name, row.tid
+                )
+            })?;
+        }
+    }
+    {
+        let mut stmt = tx
+            .prepare_cached(
                 "INSERT INTO custom_probe_outliers
                      (session_id, pair_id, start_ts_ns, end_ts_ns, latency_ns, key,
                       start_tid, start_tgid, end_tid, end_tgid,
@@ -1306,6 +1354,92 @@ pub fn load_custom_probe_latency(
         .context("querying custom_probe_latency")?
         .collect::<rusqlite::Result<Vec<_>>>()
         .context("reading custom_probe_latency")?;
+    Ok(rows)
+}
+
+fn pair_thread_from_sql(row: &rusqlite::Row<'_>) -> rusqlite::Result<CustomProbePairThreadRow> {
+    Ok(CustomProbePairThreadRow {
+        pair_id: row.get(0)?,
+        pair_name: row.get(1)?,
+        tid: row.get(2)?,
+        tgid: row.get::<_, Option<i64>>(3)?,
+        thread_name: row.get(4)?,
+        count: row.get(5)?,
+        total_ns: row.get(6)?,
+        max_ns: row.get(7)?,
+    })
+}
+
+/// Per-thread latency slices for one pair (or all pairs), largest total first.
+pub fn load_custom_probe_pair_threads(
+    conn: &Connection,
+    session_id: &str,
+    pair_id: Option<i64>,
+    limit: u32,
+) -> Result<Vec<CustomProbePairThreadRow>> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT pair_id, pair_name, tid, tgid, thread_name, count, total_ns, max_ns
+             FROM custom_probe_pair_threads
+             WHERE session_id = ?1 AND (?2 IS NULL OR pair_id = ?2)
+             ORDER BY total_ns DESC, tid ASC
+             LIMIT ?3",
+        )
+        .context("preparing custom_probe_pair_threads query")?;
+    let rows = stmt
+        .query_map(
+            params![session_id, pair_id, limit as i64],
+            pair_thread_from_sql,
+        )
+        .context("querying custom_probe_pair_threads")?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .context("reading custom_probe_pair_threads")?;
+    Ok(rows)
+}
+
+pub fn count_custom_probe_pair_threads(
+    conn: &Connection,
+    session_id: &str,
+    pair_id: Option<i64>,
+) -> Result<u64> {
+    let count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM custom_probe_pair_threads
+             WHERE session_id = ?1 AND (?2 IS NULL OR pair_id = ?2)",
+            params![session_id, pair_id],
+            |row| row.get(0),
+        )
+        .context("counting custom_probe_pair_threads")?;
+    Ok(count.max(0) as u64)
+}
+
+/// Per-thread slices for every configured syscall preset: the largest
+/// `per_pair` threads of each pair (window function), not a global cut.
+pub fn load_syscall_pair_threads(
+    conn: &Connection,
+    session_id: &str,
+    per_pair: u32,
+) -> Result<Vec<CustomProbePairThreadRow>> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT pair_id, pair_name, tid, tgid, thread_name, count, total_ns, max_ns
+             FROM (
+                 SELECT pair_id, pair_name, tid, tgid, thread_name, count, total_ns, max_ns,
+                        ROW_NUMBER() OVER (
+                            PARTITION BY pair_id ORDER BY total_ns DESC, tid ASC
+                        ) AS rn
+                 FROM custom_probe_pair_threads
+                 WHERE session_id = ?1 AND substr(pair_name, 1, 8) = 'syscall_'
+             )
+             WHERE rn <= ?2
+             ORDER BY total_ns DESC, pair_name ASC, tid ASC",
+        )
+        .context("preparing syscall per-thread query")?;
+    let rows = stmt
+        .query_map(params![session_id, per_pair as i64], pair_thread_from_sql)
+        .context("querying syscall per-thread slices")?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .context("reading syscall per-thread slices")?;
     Ok(rows)
 }
 
@@ -1533,6 +1667,16 @@ mod tests {
                 overwrites: 0,
                 dropped_events: 0,
             }],
+            pair_threads: vec![CustomProbePairThreadRow {
+                pair_id: 0,
+                pair_name: "ring".into(),
+                tid: 42,
+                tgid: Some(41),
+                thread_name: "worker".into(),
+                count: 2,
+                total_ns: 10,
+                max_ns: 7,
+            }],
             outliers: vec![CustomProbeOutlierRow {
                 pair_id: 0,
                 start_ts_ns: 1,
@@ -1564,6 +1708,21 @@ mod tests {
         assert_eq!(
             load_custom_probe_latency(&conn, "s1", None).unwrap()[0].max_ns,
             7
+        );
+        let threads = load_custom_probe_pair_threads(&conn, "s1", Some(0), 10).unwrap();
+        assert_eq!(threads.len(), 1);
+        assert_eq!(threads[0].tid, 42);
+        assert_eq!(threads[0].tgid, Some(41));
+        assert_eq!(threads[0].pair_name, "ring");
+        assert_eq!(
+            count_custom_probe_pair_threads(&conn, "s1", None).unwrap(),
+            1
+        );
+        assert!(
+            load_syscall_pair_threads(&conn, "s1", 10)
+                .unwrap()
+                .is_empty(),
+            "non-syscall pairs must not leak into the syscall per-thread view"
         );
         assert_eq!(
             load_custom_probe_outliers(&conn, "s1", None, 10, 0).unwrap()[0].key,

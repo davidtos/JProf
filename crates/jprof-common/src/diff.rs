@@ -24,7 +24,7 @@ use rusqlite::{params, Connection};
 use serde_json::{json, Value};
 
 use crate::cpu_accounting::{count_thread_cpu, load_thread_cpu, thread_cpu_totals};
-use crate::custom_probe::load_custom_probe_latency;
+use crate::custom_probe::{load_custom_probe_latency, load_syscall_pair_threads};
 use crate::handoff::{load_handoff_latency, percentile_ns, HandoffLatencyRow, HANDOFF_BUCKETS};
 use crate::pmu::PmuCounters;
 use crate::session::load_session;
@@ -39,6 +39,7 @@ pub const DEFAULT_MIN_DELTA_PCT: f64 = 5.0;
 const MAX_DIFFERENTIAL_STACKS: usize = 10;
 const MAX_DIFF_PMU_THREADS: usize = 32;
 const MAX_DIFF_CPU_THREADS: usize = 32;
+const MAX_DIFF_SYSCALL_THREADS: usize = 32;
 const MAX_DIFF_C2C_MAPPINGS: usize = 16;
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -252,6 +253,25 @@ impl SyscallKpis {
 }
 
 #[derive(Debug, Clone, Default)]
+struct SyscallThreadKpis {
+    tgid: Option<i64>,
+    thread_name: String,
+    count: i64,
+    total_ns: i64,
+    max_ns: i64,
+}
+
+impl SyscallThreadKpis {
+    fn avg_us(&self) -> Option<f64> {
+        (self.count > 0).then(|| self.total_ns as f64 / self.count as f64 / 1_000.0)
+    }
+
+    fn max_us(&self) -> f64 {
+        self.max_ns as f64 / 1_000.0
+    }
+}
+
+#[derive(Debug, Clone, Default)]
 struct C2cMappingKpis {
     rows: i64,
     local_hitm: i64,
@@ -312,6 +332,7 @@ struct SessionKpis {
     custom_events: BTreeMap<String, u64>,
     custom_pairs: BTreeMap<String, CustomPairKpis>,
     syscalls: BTreeMap<String, SyscallKpis>,
+    syscall_threads: BTreeMap<(String, u32), SyscallThreadKpis>,
     pmu_available: Option<bool>,
     pmu_threads: BTreeMap<u32, PmuCounters>,
     cpu_accounting: CpuAccountingKpis,
@@ -330,6 +351,7 @@ impl SessionKpis {
         let (custom_events, custom_pairs) = custom_kpis(&config);
         let (handoffs, cross_process_handoffs) = handoff_kpis(conn, session_id)?;
         let syscalls = syscall_kpis(conn, session_id)?;
+        let syscall_threads = syscall_thread_kpis(conn, session_id)?;
         let (pmu_available, pmu_threads) = pmu_kpis(&config);
         let cpu_accounting = cpu_accounting_kpis(conn, session_id, &config)?;
         let c2c = c2c_kpis(conn, session_id, &config)?;
@@ -351,6 +373,7 @@ impl SessionKpis {
             custom_events,
             custom_pairs,
             syscalls,
+            syscall_threads,
             pmu_available,
             pmu_threads,
             cpu_accounting,
@@ -651,12 +674,76 @@ fn syscalls_block(baseline: &SessionKpis, candidate: &SessionKpis) -> Value {
             }),
         );
     }
+    let mut thread_keys: Vec<(String, u32)> = baseline
+        .syscall_threads
+        .keys()
+        .chain(candidate.syscall_threads.keys())
+        .cloned()
+        .collect();
+    thread_keys.sort();
+    thread_keys.dedup();
+    let thread_rows_total = thread_keys.len();
+    thread_keys.sort_by(|a, b| {
+        let total = |key: &(String, u32)| {
+            baseline
+                .syscall_threads
+                .get(key)
+                .map(|thread| thread.total_ns)
+                .unwrap_or(0)
+                .max(
+                    candidate
+                        .syscall_threads
+                        .get(key)
+                        .map(|thread| thread.total_ns)
+                        .unwrap_or(0),
+                )
+        };
+        total(b).cmp(&total(a)).then_with(|| a.cmp(b))
+    });
+    thread_keys.truncate(MAX_DIFF_SYSCALL_THREADS);
+    thread_keys.sort();
+    let mut thread_rows = Vec::with_capacity(thread_keys.len());
+    for key in &thread_keys {
+        let baseline_thread = baseline.syscall_threads.get(key);
+        let candidate_thread = candidate.syscall_threads.get(key);
+        thread_rows.push(json!({
+            "syscall": key.0,
+            "tid": key.1,
+            "tgid": baseline_thread
+                .or(candidate_thread)
+                .and_then(|thread| thread.tgid),
+            "thread_name": baseline_thread
+                .or(candidate_thread)
+                .map(|thread| thread.thread_name.clone())
+                .unwrap_or_default(),
+            "count": Kpi::optional(
+                baseline_thread.map(|thread| thread.count as f64),
+                candidate_thread.map(|thread| thread.count as f64),
+            ).to_json(),
+            "total_ms": Kpi::optional(
+                baseline_thread.map(|thread| thread.total_ns as f64 / 1_000_000.0),
+                candidate_thread.map(|thread| thread.total_ns as f64 / 1_000_000.0),
+            ).to_json(),
+            "avg_us": Kpi::optional(
+                baseline_thread.and_then(SyscallThreadKpis::avg_us),
+                candidate_thread.and_then(SyscallThreadKpis::avg_us),
+            ).to_json(),
+            "max_us": Kpi::optional(
+                baseline_thread.map(SyscallThreadKpis::max_us),
+                candidate_thread.map(SyscallThreadKpis::max_us),
+            ).to_json(),
+        }));
+    }
     json!({
         "baseline_configured": baseline.syscalls.keys().collect::<Vec<_>>(),
         "candidate_configured": candidate.syscalls.keys().collect::<Vec<_>>(),
         "syscalls": rows,
+        "thread_rows": thread_rows,
+        "thread_rows_truncated": thread_rows_total > MAX_DIFF_SYSCALL_THREADS,
         "note": "one row per configured syscall_ preset; null means the syscall was not configured in that session, \
-                 0 means configured but no completed call. Latency is enter->exit syscall residence, not queue time.",
+                 0 means configured but no completed call. Latency is enter->exit syscall residence, not queue time. \
+                 thread_rows are per (syscall, tid) slices (top 12 per preset per session, top 32 across both); a \
+                 null side means the slice was not in that session's top list, not necessarily zero calls.",
     })
 }
 
@@ -1037,6 +1124,33 @@ fn syscall_kpis(conn: &Connection, session_id: &str) -> Result<BTreeMap<String, 
 }
 
 /// Per-thread PMU counters persisted under `sessions.config_json.pmu.threads`.
+/// Per-thread syscall slices (top 12 threads of each preset).
+fn syscall_thread_kpis(
+    conn: &Connection,
+    session_id: &str,
+) -> Result<BTreeMap<(String, u32), SyscallThreadKpis>> {
+    let rows = load_syscall_pair_threads(conn, session_id, 12)?;
+    let mut threads = BTreeMap::new();
+    for row in rows {
+        let name = row
+            .pair_name
+            .strip_prefix("syscall_")
+            .unwrap_or(&row.pair_name)
+            .to_string();
+        threads.insert(
+            (name, row.tid.max(0) as u32),
+            SyscallThreadKpis {
+                tgid: row.tgid,
+                thread_name: row.thread_name,
+                count: row.count,
+                total_ns: row.total_ns,
+                max_ns: row.max_ns,
+            },
+        );
+    }
+    Ok(threads)
+}
+
 fn pmu_kpis(config: &Value) -> (Option<bool>, BTreeMap<u32, PmuCounters>) {
     let Some(pmu) = config.get("pmu") else {
         return (None, BTreeMap::new());
@@ -1466,6 +1580,38 @@ mod tests {
         assert_eq!(report["c2c"]["remote_hitm"]["delta"], -2.0);
     }
 
+    fn seed_syscall_thread(
+        conn: &mut Connection,
+        session_id: &str,
+        pair_id: i64,
+        name: &str,
+        tid: i64,
+        tgid: i64,
+        thread_name: &str,
+        count: i64,
+        total_ns: i64,
+        max_ns: i64,
+    ) {
+        conn.execute(
+            "INSERT INTO custom_probe_pair_threads
+                 (session_id, pair_id, pair_name, tid, tgid, thread_name,
+                  count, total_ns, max_ns)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                session_id,
+                pair_id,
+                format!("syscall_{name}"),
+                tid,
+                tgid,
+                thread_name,
+                count,
+                total_ns,
+                max_ns,
+            ],
+        )
+        .unwrap();
+    }
+
     #[test]
     fn diff_includes_syscalls_pmu_threads_and_c2c_mappings() {
         let (mut conn, baseline, candidate) = db();
@@ -1536,8 +1682,30 @@ mod tests {
             &[cpu_row(101, 3_000_000, 1_000_000, Some(5), Some(2))],
         )
         .unwrap();
+        seed_syscall_thread(
+            &mut conn, &baseline, 1, "futex", 10, 100, "producer", 100, 2_000_000, 40_000,
+        );
+        seed_syscall_thread(
+            &mut conn, &baseline, 1, "futex", 20, 200, "consumer", 50, 1_000_000, 30_000,
+        );
+        seed_syscall_thread(
+            &mut conn, &candidate, 1, "futex", 10, 100, "producer", 50, 500_000, 20_000,
+        );
 
         let report = diff_sessions(&conn, &baseline, &candidate, None, None).unwrap();
+
+        let thread_rows = report["syscalls"]["thread_rows"].as_array().unwrap();
+        assert_eq!(thread_rows.len(), 2);
+        let producer = thread_rows.iter().find(|row| row["tid"] == 10).unwrap();
+        assert_eq!(producer["syscall"], "futex");
+        assert_eq!(producer["thread_name"], "producer");
+        assert_eq!(producer["count"]["baseline"], 100.0);
+        assert_eq!(producer["count"]["delta"], -50.0);
+        assert_eq!(producer["total_ms"]["delta"], -1.5);
+        assert_eq!(producer["avg_us"]["baseline"], 20.0);
+        let consumer = thread_rows.iter().find(|row| row["tid"] == 20).unwrap();
+        assert_eq!(consumer["count"]["candidate"], Value::Null);
+        assert_eq!(report["syscalls"]["thread_rows_truncated"], false);
 
         assert_eq!(report["cpu_accounting"]["baseline_available"], true);
         assert_eq!(report["cpu_accounting"]["candidate_available"], true);

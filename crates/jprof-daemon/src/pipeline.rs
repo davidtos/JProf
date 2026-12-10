@@ -14,8 +14,8 @@ use anyhow::{Context, Result};
 
 use jprof_bpf::collector::CaptureWindow;
 use jprof_common::custom_probe::{
-    CustomProbeHistogramRow, CustomProbeLatencyRow, CustomProbeOutlierRow, CustomProbeRow,
-    CustomProbeRows, CustomProbeStackRow,
+    CustomProbeHistogramRow, CustomProbeLatencyRow, CustomProbeOutlierRow,
+    CustomProbePairThreadRow, CustomProbeRow, CustomProbeRows, CustomProbeStackRow,
 };
 use jprof_common::{FoldedStackRow, HandoffLatencyRow, MethodRow, HANDOFF_BUCKETS};
 use jprof_symbolizer::{JitLog, Symbolizer};
@@ -200,6 +200,33 @@ fn thread_name(tid: u32) -> String {
     std::fs::read_to_string(format!("/proc/{tid}/comm"))
         .map(|name| name.trim().to_string())
         .unwrap_or_else(|_| format!("tid-{tid}"))
+}
+
+/// Resolve the owning process and a display name for a tid that may have
+/// already exited by the time the session is persisted.
+fn thread_identity(tid: u32) -> (Option<u32>, String) {
+    let status = std::fs::read_to_string(format!("/proc/{tid}/status")).ok();
+    if let Some(status) = status {
+        let mut tgid = None;
+        let mut name = None;
+        for line in status.lines() {
+            if let Some(value) = line.strip_prefix("Tgid:") {
+                tgid = value.trim().parse::<u32>().ok();
+            } else if let Some(value) = line.strip_prefix("Name:") {
+                let value = value.trim();
+                if !value.is_empty() {
+                    name = Some(value.to_string());
+                }
+            }
+        }
+        if let Some(name) = name {
+            return (tgid, name);
+        }
+        if tgid.is_some() {
+            return (tgid, thread_name(tid));
+        }
+    }
+    (None, thread_name(tid))
 }
 
 /// Convert the BPF histogram aggregate into `uring_histograms` rows.
@@ -453,6 +480,27 @@ pub fn build_custom_probe_rows(
             orphan_ends: i64::try_from(pair.orphan_ends).unwrap_or(i64::MAX),
             overwrites: i64::try_from(pair.overwrites).unwrap_or(i64::MAX),
             dropped_events: i64::try_from(pair.dropped).unwrap_or(i64::MAX),
+        });
+    }
+
+    // Per-(pair, thread) slices.  tgid/name are resolved now, while the target
+    // threads are usually still alive; an exited thread keeps its tid and a
+    // NULL tgid rather than being dropped or misattributed.
+    for slice in &capture.pair_threads {
+        let pair_name = pair_names
+            .get(&slice.pair_id)
+            .cloned()
+            .unwrap_or_else(|| format!("pair-{}", slice.pair_id));
+        let (tgid, name) = thread_identity(slice.tid);
+        rows.pair_threads.push(CustomProbePairThreadRow {
+            pair_id: i64::from(slice.pair_id),
+            pair_name,
+            tid: i64::from(slice.tid),
+            tgid: tgid.map(i64::from),
+            thread_name: name,
+            count: i64::try_from(slice.matched).unwrap_or(i64::MAX),
+            total_ns: i64::try_from(slice.total_ns).unwrap_or(i64::MAX),
+            max_ns: i64::try_from(slice.max_ns).unwrap_or(i64::MAX),
         });
     }
 

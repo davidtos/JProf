@@ -39,16 +39,17 @@ pub use cpu_accounting::{
     DEFAULT_CPU_ACCOUNTING_LIMIT, MAX_CPU_ACCOUNTING_LIMIT, MAX_CPU_ACCOUNTING_THREADS,
 };
 pub use custom_probe::{
-    build_syscall_probe_specs, custom_bucket_index, insert_custom_probe_rows,
-    load_custom_probe_histograms, load_custom_probe_latency, load_custom_probe_outliers,
-    load_custom_probe_stacks, load_custom_probes, CustomArgKind, CustomArgSource, CustomFilterOp,
+    build_syscall_probe_specs, count_custom_probe_pair_threads, custom_bucket_index,
+    insert_custom_probe_rows, load_custom_probe_histograms, load_custom_probe_latency,
+    load_custom_probe_outliers, load_custom_probe_pair_threads, load_custom_probe_stacks,
+    load_custom_probes, load_syscall_pair_threads, CustomArgKind, CustomArgSource, CustomFilterOp,
     CustomProbeArg, CustomProbeFilter, CustomProbeHistogramRow, CustomProbeKind,
-    CustomProbeLatencyRow, CustomProbeOutlierRow, CustomProbePair, CustomProbePlan, CustomProbeRow,
-    CustomProbeRows, CustomProbeSpec, CustomProbeStackRow, PairRole, PairScope, PlannedCustomPair,
-    PlannedCustomProbe, ResolvedFilter, ResolvedTraceField, CUSTOM_HIST_BUCKETS,
-    DEFAULT_PAIR_THRESHOLD_NS, DEFAULT_SYSCALL_THRESHOLD_NS, MAX_CUSTOM_OUTLIERS, MAX_CUSTOM_PAIRS,
-    MAX_CUSTOM_PROBES, MAX_CUSTOM_PROBE_ARGS, MAX_CUSTOM_PROBE_FILTERS, MAX_PAIR_THRESHOLD_NS,
-    MAX_SYSCALLS,
+    CustomProbeLatencyRow, CustomProbeOutlierRow, CustomProbePair, CustomProbePairThreadRow,
+    CustomProbePlan, CustomProbeRow, CustomProbeRows, CustomProbeSpec, CustomProbeStackRow,
+    PairRole, PairScope, PlannedCustomPair, PlannedCustomProbe, ResolvedFilter, ResolvedTraceField,
+    CUSTOM_HIST_BUCKETS, DEFAULT_PAIR_THRESHOLD_NS, DEFAULT_SYSCALL_THRESHOLD_NS,
+    MAX_CUSTOM_OUTLIERS, MAX_CUSTOM_PAIRS, MAX_CUSTOM_PAIR_THREADS, MAX_CUSTOM_PROBES,
+    MAX_CUSTOM_PROBE_ARGS, MAX_CUSTOM_PROBE_FILTERS, MAX_PAIR_THRESHOLD_NS, MAX_SYSCALLS,
 };
 pub use db::{init_schema, open_db};
 pub use diff::{diff_sessions, STACK_KINDS};

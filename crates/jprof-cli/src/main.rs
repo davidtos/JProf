@@ -18,12 +18,12 @@ use jprof_common::{
     insert_custom_probe_rows, insert_folded_stacks, insert_handoff_latency, insert_methods,
     insert_thread_cpu, insert_uring_histograms, insert_uring_outliers, load_c2c_hotspots,
     load_custom_probe_histograms, load_custom_probe_latency, load_custom_probe_outliers,
-    load_custom_probes, load_env_snapshot, load_folded_stacks, load_handoff_latency,
-    load_pmu_window, load_session, load_thread_cpu, mono_now_ns, normalize_jfr_event_names,
-    normalize_jfr_pair_specs, normalize_target_pids, open_db, persist_pmu_window,
-    replace_c2c_hotspots, require_alive, session_target_pids, thread_cpu_totals,
-    update_session_c2c_config, wall_iso8601_now, CpuAccountingSession, CustomProbeSpec,
-    EnvSnapshot, JfrCapture, JfrPairSpec, JfrSession, PmuSession, SessionRecord,
+    load_custom_probe_pair_threads, load_custom_probes, load_env_snapshot, load_folded_stacks,
+    load_handoff_latency, load_pmu_window, load_session, load_thread_cpu, mono_now_ns,
+    normalize_jfr_event_names, normalize_jfr_pair_specs, normalize_target_pids, open_db,
+    persist_pmu_window, replace_c2c_hotspots, require_alive, session_target_pids,
+    thread_cpu_totals, update_session_c2c_config, wall_iso8601_now, CpuAccountingSession,
+    CustomProbeSpec, EnvSnapshot, JfrCapture, JfrPairSpec, JfrSession, PmuSession, SessionRecord,
     DEFAULT_C2C_CAPTURE_SECS, MAX_C2C_CAPTURE_SECS, MAX_CUSTOM_PROBES, MAX_JFR_METHODS,
     MAX_JFR_PAIR_SPECS,
 };
@@ -558,6 +558,8 @@ fn run_record(args: RecordArgs) -> Result<()> {
                 "dropped_events": pair.dropped_events,
             })).collect::<Vec<_>>(),
             "outlier_rows": custom.outliers.len(),
+            "pair_thread_rows": custom.pair_threads.len(),
+            "pair_thread_dropped": window.custom.as_ref().map(|c| c.pair_thread_dropped).unwrap_or(0),
         },
     });
     let session = create_session_at(
@@ -1205,6 +1207,8 @@ fn run_summarize(args: SummarizeArgs) -> Result<()> {
     let custom_latency = load_custom_probe_latency(&conn, &args.session, None)?;
     let custom_hist = load_custom_probe_histograms(&conn, &args.session, None)?;
     let custom_outliers = load_custom_probe_outliers(&conn, &args.session, None, 5, 0)?;
+    let pair_threads =
+        load_custom_probe_pair_threads(&conn, &args.session, None, 200).unwrap_or_default();
     let syscall_pairs: Vec<_> = custom_latency
         .iter()
         .filter(|pair| pair.pair_name.starts_with("syscall_"))
@@ -1225,6 +1229,27 @@ fn run_summarize(args: SummarizeArgs) -> Result<()> {
                 pair.overwrites,
                 pair.dropped_events,
             );
+            let mut slices: Vec<_> = pair_threads
+                .iter()
+                .filter(|slice| slice.pair_id == pair.pair_id)
+                .collect();
+            slices.sort_by(|a, b| b.total_ns.cmp(&a.total_ns).then_with(|| a.tid.cmp(&b.tid)));
+            for slice in slices.iter().take(3) {
+                println!(
+                    "  tid={} tgid={:?} {:<16} count={} total={:.3} ms avg={:.3} us max={:.1} us",
+                    slice.tid,
+                    slice.tgid,
+                    slice.thread_name,
+                    slice.count,
+                    slice.total_ns as f64 / 1_000_000.0,
+                    if slice.count > 0 {
+                        slice.total_ns as f64 / slice.count as f64 / 1_000.0
+                    } else {
+                        0.0
+                    },
+                    slice.max_ns as f64 / 1_000.0
+                );
+            }
         }
     }
 

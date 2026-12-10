@@ -126,6 +126,24 @@ struct {
     __type(value, struct jprof_custom_pair_stats);
 } custom_pair_stats SEC(".maps");
 
+/* Bounded per-(pair, thread) slice used for producer/consumer attribution.
+ * 8192 entries cover 16 syscall presets across ~500 threads; a full map drops
+ * new (pair, tid) combinations and bumps custom_pair_thread_dropped instead of
+ * silently reusing another thread's counters. */
+struct {
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __uint(max_entries, 8192);
+    __type(key, struct jprof_custom_pair_thread_key);
+    __type(value, struct jprof_custom_pair_thread_stats);
+} custom_pair_thread_stats SEC(".maps");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_ARRAY);
+    __uint(max_entries, 1);
+    __type(key, __u32);
+    __type(value, __u64);
+} custom_pair_thread_dropped SEC(".maps");
+
 struct {
     __uint(type, BPF_MAP_TYPE_ARRAY);
     __uint(max_entries, 1);
@@ -533,6 +551,45 @@ static __always_inline void custom_record_pair_start(
     }
 }
 
+static __always_inline void custom_record_pair_thread(__u32 pair_id, __u32 tid,
+                                                      __u64 latency)
+{
+    struct jprof_custom_pair_thread_key key = {};
+    key.pair_id = pair_id;
+    key.tid = tid;
+    struct jprof_custom_pair_thread_stats *stats =
+        bpf_map_lookup_elem(&custom_pair_thread_stats, &key);
+    if (stats) {
+        __sync_fetch_and_add(&stats->matched, 1);
+        __sync_fetch_and_add(&stats->total_ns, latency);
+        if (latency > stats->max_ns)
+            stats->max_ns = latency;
+        return;
+    }
+    struct jprof_custom_pair_thread_stats init = {};
+    init.matched = 1;
+    init.total_ns = latency;
+    init.max_ns = latency;
+    if (bpf_map_update_elem(&custom_pair_thread_stats, &key, &init,
+                            BPF_NOEXIST) < 0) {
+        /* Another CPU may have inserted the first sample between the lookup
+         * and the update; retry the accumulation before calling it dropped. */
+        stats = bpf_map_lookup_elem(&custom_pair_thread_stats, &key);
+        if (stats) {
+            __sync_fetch_and_add(&stats->matched, 1);
+            __sync_fetch_and_add(&stats->total_ns, latency);
+            if (latency > stats->max_ns)
+                stats->max_ns = latency;
+            return;
+        }
+        __u32 zero = 0;
+        __u64 *dropped =
+            bpf_map_lookup_elem(&custom_pair_thread_dropped, &zero);
+        if (dropped)
+            __sync_fetch_and_add(dropped, 1);
+    }
+}
+
 static __always_inline void custom_record_pair_end(
     void *ctx, struct jprof_custom_probe_cfg *cfg,
     struct jprof_custom_pair_key *key, __u32 tid, __u32 tgid,
@@ -573,6 +630,7 @@ static __always_inline void custom_record_pair_end(
         if (latency > pstats->max_ns)
             pstats->max_ns = latency;
     }
+    custom_record_pair_thread(cfg->pair_id, tid, latency);
 
     struct jprof_custom_pair_hist_key hkey = {
         .pair_id = cfg->pair_id,

@@ -239,6 +239,7 @@ echo "== real capture (${DURATION}s, CPU/off-CPU/futex/JFR/PMU) =="
 if [ "$DAEMON_RC" -eq 0 ] && [ -n "$BPID" ] && kill -0 "$BPID" 2>/dev/null; then
     "$CLI" record --pid "$BPID" --duration "$DURATION" --db "$DB" \
         --label baremetal-smoke --sample-hz 999 --jfr \
+        --syscall futex --syscall clock_gettime \
         >"$REPORT_DIR/capture.log" 2>"$REPORT_DIR/capture.err"
     CAPTURE_RC=$?
     SID=$(sed -n 's/^session: //p' "$REPORT_DIR/capture.log" | head -1)
@@ -462,6 +463,12 @@ if session:
         warnings.append("get_cpu_accounting returned no parseable count")
     elif cpu_accounting_rows == 0:
         failures.append("get_cpu_accounting returned zero thread rows for a successful capture")
+    if syscall_thread_rows is None:
+        warnings.append("get_syscalls returned no parseable per-thread data")
+    elif syscall_thread_rows == 0:
+        warnings.append(
+            "get_syscalls returned zero per-thread slices although futex/clock_gettime were configured"
+        )
     if doctor and doctor.get("overall") == "FAIL" and capture_rc == 0:
         warnings.append("doctor reported FAIL but the capture succeeded; re-check capabilities")
 
@@ -514,6 +521,8 @@ tool_call_names = {
 }
 mcp_tool_calls = {}
 cpu_accounting_rows = None
+syscall_presets = None
+syscall_thread_rows = None
 try:
     for line in (report_dir / "mcp-tools.out").read_text(errors="replace").splitlines():
         msg = json.loads(line)
@@ -536,8 +545,15 @@ try:
             except Exception:
                 error = msg.get("error") or "tool call failed"
         mcp_tool_calls[name] = {"ok": ok, "error": error}
-        if name == "get_cpu_accounting" and ok and isinstance(payload, dict):
+        if not ok or not isinstance(payload, dict):
+            continue
+        if name == "get_cpu_accounting":
             cpu_accounting_rows = payload.get("count")
+        elif name == "get_syscalls":
+            syscall_presets = payload.get("count")
+            syscall_thread_rows = sum(
+                len(row.get("threads") or []) for row in (payload.get("syscalls") or [])
+            )
 except FileNotFoundError:
     pass
 except Exception as exc:
@@ -693,8 +709,12 @@ report = {
         {"id": "cpu_accounting",
          "status": "pass" if (cpu_accounting_rows or 0) > 0 else "fail",
          "detail": f"thread_rows={cpu_accounting_rows}"},
+        {"id": "syscall_threads",
+         "status": "pass" if (syscall_thread_rows or 0) > 0 else "warn",
+         "detail": f"presets={syscall_presets} thread_rows={syscall_thread_rows}"},
     ],
     "mcp_tool_calls": mcp_tool_calls,
+    "syscall_threads": {"presets": syscall_presets, "thread_rows": syscall_thread_rows},
     "warnings": warnings,
     "failures": failures,
 }
@@ -716,6 +736,7 @@ lines.append("mcp tool calls: " + (", ".join(
     f"{name}={'ok' if call.get('ok') else 'FAIL'}" for name, call in mcp_tool_calls.items()
 ) or "<none>"))
 lines.append(f"cpu accounting: thread_rows={cpu_accounting_rows}")
+lines.append(f"syscalls: presets={syscall_presets} thread_rows={syscall_thread_rows}")
 lines.append(f"workload: java={os.environ.get('JAVA')} jitbin_bytes={jitbin_size}")
 lines.append(f"capture: ok={report['capture']['ok']} rc={capture_rc} session={sid or '<none>'} duration={duration}s")
 if overview:
