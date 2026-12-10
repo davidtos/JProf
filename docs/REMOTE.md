@@ -11,11 +11,11 @@ Prebuilt bundles are published on the
 
 ```sh
 # Public repository:
-curl -fLO https://github.com/davidtos/JProf/releases/latest/download/jprof-0.7.0-x86_64-linux.tar.gz
-curl -fLO https://github.com/davidtos/JProf/releases/latest/download/jprof-0.7.0-x86_64-linux.tar.gz.sha256
+curl -fLO https://github.com/davidtos/JProf/releases/latest/download/jprof-0.8.0-x86_64-linux.tar.gz
+curl -fLO https://github.com/davidtos/JProf/releases/latest/download/jprof-0.8.0-x86_64-linux.tar.gz.sha256
 
 # Private repository (after `gh auth login`):
-gh release download v0.7.0 -R davidtos/JProf --pattern 'jprof-0.7.0-*'
+gh release download v0.8.0 -R davidtos/JProf --pattern 'jprof-0.8.0-*'
 ```
 
 To build one from source, use the portable build (Debian bookworm, glibc 2.34
@@ -25,19 +25,22 @@ Fedora 36+ and RHEL 9:
 ```sh
 bash scripts/build-portable.sh
 bash scripts/package-release.sh
-# dist/jprof-0.7.0-x86_64-linux.tar.gz
-# dist/jprof-0.7.0-x86_64-linux.tar.gz.sha256
+# dist/jprof-0.8.0-x86_64-linux.tar.gz
+# dist/jprof-0.8.0-x86_64-linux.tar.gz.sha256
 ```
 
 `package-release.sh` prefers `target-bookworm/release/jprof` when it exists and
 falls back to `target/release/jprof` (glibc 2.38+).  Use
-`JPROF_CLI_SRC=...` to choose explicitly.
+`JPROF_CLI_SRC=...` to choose explicitly.  Every bundle records its floor in
+`BUILD-INFO`; treat `portable_build=no` as "not for an unknown host", and
+rebuild on bookworm before publishing.
 
 The bundle contains:
 
 | Path | Contents |
 |---|---|
 | `bin/jprof` | stripped release CLI/daemon/MCP server |
+| `BUILD-INFO` | build host, `glibc_floor` and `portable_build=yes/no` |
 | `lib/jprof/libjprof_agent.so` | JVMTI agent |
 | `scripts/install-systemd.sh` | installer |
 | `packaging/` | systemd unit, sysusers, tmpfiles |
@@ -60,11 +63,11 @@ sudo apt-get install libelf1 zlib1g libzstd1 linux-perf
 ## 2. Install on the benchmark host
 
 ```sh
-scp dist/jprof-0.7.0-x86_64-linux.tar.gz bench-host:
+scp dist/jprof-0.8.0-x86_64-linux.tar.gz bench-host:
 ssh bench-host
-sha256sum -c jprof-0.7.0-x86_64-linux.tar.gz.sha256
-tar xzf jprof-0.7.0-x86_64-linux.tar.gz
-cd jprof-0.7.0-x86_64-linux
+sha256sum -c jprof-0.8.0-x86_64-linux.tar.gz.sha256
+tar xzf jprof-0.8.0-x86_64-linux.tar.gz
+cd jprof-0.8.0-x86_64-linux
 bash scripts/host-preflight.sh
 sudo ./install.sh --service-user "$USER"
 ```

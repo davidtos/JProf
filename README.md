@@ -1,7 +1,5 @@
 # jprof
 
-[![CI](https://github.com/davidtos/JProf/actions/workflows/ci.yml/badge.svg)](https://github.com/davidtos/JProf/actions/workflows/ci.yml)
-
 `jprof` is a Linux profiler for JVM, mixed Java/native, and native poll-mode
 workloads such as DPDK and AF_XDP. It combines JVMTI Java stacks (including
 `[inlined]` frames), eBPF CPU/off-CPU sampling, futex waits, `io_uring` and
@@ -132,11 +130,11 @@ Download the prebuilt bundle from
 
 ```sh
 # Public repository:
-curl -fLO https://github.com/davidtos/JProf/releases/download/v0.7.0/jprof-0.7.0-x86_64-linux.tar.gz
-curl -fLO https://github.com/davidtos/JProf/releases/download/v0.7.0/jprof-0.7.0-x86_64-linux.tar.gz.sha256
+curl -fLO https://github.com/davidtos/JProf/releases/download/v0.8.0/jprof-0.8.0-x86_64-linux.tar.gz
+curl -fLO https://github.com/davidtos/JProf/releases/download/v0.8.0/jprof-0.8.0-x86_64-linux.tar.gz.sha256
 
 # Private repository (after `gh auth login`):
-gh release download v0.7.0 -R davidtos/JProf --pattern 'jprof-0.7.0-*'
+gh release download v0.8.0 -R davidtos/JProf --pattern 'jprof-0.8.0-*'
 ```
 
 Or build one on the development machine:
@@ -149,12 +147,12 @@ bash scripts/package-release.sh    # dist/jprof-<version>-<arch>-linux.tar.gz
 Copy it to the benchmark host:
 
 ```sh
-scp dist/jprof-0.7.0-x86_64-linux.tar.gz bench-host:
+scp dist/jprof-0.8.0-x86_64-linux.tar.gz bench-host:
 ssh bench-host
 
-sha256sum -c jprof-0.7.0-x86_64-linux.tar.gz.sha256
-tar xzf jprof-0.7.0-x86_64-linux.tar.gz
-cd jprof-0.7.0-x86_64-linux
+sha256sum -c jprof-0.8.0-x86_64-linux.tar.gz.sha256
+tar xzf jprof-0.8.0-x86_64-linux.tar.gz
+cd jprof-0.8.0-x86_64-linux
 bash scripts/host-preflight.sh
 sudo ./install.sh --service-user "$USER"
 ```

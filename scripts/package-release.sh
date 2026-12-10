@@ -108,8 +108,33 @@ EOF
 chmod 0755 "$STAGE/install.sh"
 
 echo "== runtime dependencies =="
+GLIBC_FLOOR=unknown
+if command -v objdump >/dev/null 2>&1; then
+    GLIBC_FLOOR=$(objdump -T "$STAGE/bin/jprof" 2>/dev/null \
+        | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -1 || true)
+    GLIBC_FLOOR=${GLIBC_FLOOR:-unknown}
+fi
 if command -v ldd >/dev/null 2>&1; then
     ldd "$STAGE/bin/jprof" || true
+fi
+
+# Tell the user what the binary actually needs instead of implying that every
+# bundle is equally portable.
+{
+    echo "jprof_version=$VERSION"
+    echo "arch=$ARCH"
+    echo "glibc_floor=$GLIBC_FLOOR"
+    echo "built_at_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    echo "built_on=$(uname -srm)"
+    echo "portable_build=$([ "$GLIBC_FLOOR" = "GLIBC_2.34" ] && echo yes || echo no)"
+} > "$STAGE/BUILD-INFO"
+cat "$STAGE/BUILD-INFO"
+
+if [ "$GLIBC_FLOOR" != "GLIBC_2.34" ] && [ "${JPROF_ALLOW_NEW_GLIBC:-0}" != "1" ]; then
+    echo "WARNING: $NAME requires $GLIBC_FLOOR, not the bookworm floor (GLIBC_2.34)." >&2
+    echo "         This bundle only runs on hosts with that glibc or newer." >&2
+    echo "         Build on Debian bookworm (scripts/build-portable.sh) for a portable" >&2
+    echo "         bundle, or set JPROF_ALLOW_NEW_GLIBC=1 to package anyway." >&2
 fi
 
 echo "== creating archive =="

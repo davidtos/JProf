@@ -15,3 +15,7 @@
 *.db-wal
 /bench-java/*.class
 /bench-java/jfr-*.jfr
+
+# Session notes / external feedback kept out of the shipped tree.
+HANDOFF.md
+FEEDBACK-IpcRing.md
