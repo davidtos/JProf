@@ -17,29 +17,31 @@ pub mod diff;
 pub mod env;
 pub mod handoff;
 pub mod jfr;
+pub mod jfr_custom;
 pub mod pmu;
 pub mod session;
 pub mod targets;
 pub mod uring;
 
 pub use c2c::{
-    c2c_config_json, c2c_config_value, capture_c2c, detect_c2c_availability, detect_c2c_with,
-    insert_c2c_hotspots, load_c2c_hotspots, parse_c2c_report, replace_c2c_hotspots,
-    session_target_pids, update_session_c2c_config, C2cAvailability, C2cCapture, C2cHotspotRow,
-    C2cReport, C2cReportSummary, DEFAULT_C2C_CAPTURE_SECS, DEFAULT_C2C_HOTSPOTS,
-    MAX_C2C_CAPTURE_SECS, MAX_C2C_HOTSPOTS, MAX_C2C_HOTSPOTS_RETURNED,
+    annotate_mappings, c2c_config_json, c2c_config_value, capture_c2c, detect_c2c_availability,
+    detect_c2c_with, insert_c2c_hotspots, load_c2c_hotspots, parse_c2c_report,
+    replace_c2c_hotspots, session_target_pids, update_session_c2c_config, C2cAvailability,
+    C2cCapture, C2cHotspotRow, C2cReport, C2cReportSummary, DEFAULT_C2C_CAPTURE_SECS,
+    DEFAULT_C2C_HOTSPOTS, MAX_C2C_CAPTURE_SECS, MAX_C2C_HOTSPOTS, MAX_C2C_HOTSPOTS_RETURNED,
 };
 pub use clock::{mono_now_ns, wall_iso8601_now};
 pub use custom_probe::{
-    custom_bucket_index, insert_custom_probe_rows, load_custom_probe_histograms,
-    load_custom_probe_latency, load_custom_probe_outliers, load_custom_probe_stacks,
-    load_custom_probes, CustomArgKind, CustomArgSource, CustomFilterOp, CustomProbeArg,
-    CustomProbeFilter, CustomProbeHistogramRow, CustomProbeKind, CustomProbeLatencyRow,
-    CustomProbeOutlierRow, CustomProbePair, CustomProbePlan, CustomProbeRow, CustomProbeRows,
-    CustomProbeSpec, CustomProbeStackRow, PairRole, PairScope, PlannedCustomPair,
+    build_syscall_probe_specs, custom_bucket_index, insert_custom_probe_rows,
+    load_custom_probe_histograms, load_custom_probe_latency, load_custom_probe_outliers,
+    load_custom_probe_stacks, load_custom_probes, CustomArgKind, CustomArgSource, CustomFilterOp,
+    CustomProbeArg, CustomProbeFilter, CustomProbeHistogramRow, CustomProbeKind,
+    CustomProbeLatencyRow, CustomProbeOutlierRow, CustomProbePair, CustomProbePlan, CustomProbeRow,
+    CustomProbeRows, CustomProbeSpec, CustomProbeStackRow, PairRole, PairScope, PlannedCustomPair,
     PlannedCustomProbe, ResolvedFilter, ResolvedTraceField, CUSTOM_HIST_BUCKETS,
-    DEFAULT_PAIR_THRESHOLD_NS, MAX_CUSTOM_OUTLIERS, MAX_CUSTOM_PAIRS, MAX_CUSTOM_PROBES,
-    MAX_CUSTOM_PROBE_ARGS, MAX_CUSTOM_PROBE_FILTERS, MAX_PAIR_THRESHOLD_NS,
+    DEFAULT_PAIR_THRESHOLD_NS, DEFAULT_SYSCALL_THRESHOLD_NS, MAX_CUSTOM_OUTLIERS, MAX_CUSTOM_PAIRS,
+    MAX_CUSTOM_PROBES, MAX_CUSTOM_PROBE_ARGS, MAX_CUSTOM_PROBE_FILTERS, MAX_PAIR_THRESHOLD_NS,
+    MAX_SYSCALLS,
 };
 pub use db::{init_schema, open_db};
 pub use diff::{diff_sessions, STACK_KINDS};
@@ -54,11 +56,22 @@ pub use jfr::{
     parse_jfr_execution_samples, parse_jfr_monitor_enter, parse_jfr_summary,
     parse_jfr_summary_with_execution, parse_jfr_virtual_thread_pinned, JfrAllocationBucket,
     JfrAllocationSummary, JfrCapture, JfrDurationBucket, JfrExecutionMethod, JfrExecutionSummary,
-    JfrMethodTiming, JfrMonitorSummary, JfrPauseNameStats, JfrPauseStats, JfrPidCapture,
-    JfrPinnedSummary, JfrSession, JfrSkipped, JfrSummary, JFR_ALLOCATION_THROTTLE,
-    JFR_EXECUTION_PERIOD, JFR_MONITOR_THRESHOLD, JFR_PINNED_THRESHOLD, MAX_JFR_ALLOCATION_EVENTS,
-    MAX_JFR_ALLOCATION_TOP, MAX_JFR_EXECUTION_EVENTS, MAX_JFR_EXECUTION_TOP, MAX_JFR_METHODS,
-    MAX_JFR_MONITOR_EVENTS, MAX_JFR_MONITOR_TOP, MAX_JFR_PINNED_EVENTS, MAX_JFR_PINNED_TOP,
+    JfrHeapGcPoint, JfrHeapMemoryPoint, JfrHeapSummary, JfrMethodTiming, JfrMonitorSummary,
+    JfrOldObjectSample, JfrPauseNameStats, JfrPauseStats, JfrPidCapture, JfrPinnedSummary,
+    JfrSession, JfrSkipped, JfrSummary, JFR_ALLOCATION_THROTTLE, JFR_EXECUTION_PERIOD,
+    JFR_MONITOR_THRESHOLD, JFR_PINNED_THRESHOLD, MAX_JFR_ALLOCATION_EVENTS, MAX_JFR_ALLOCATION_TOP,
+    MAX_JFR_EXECUTION_EVENTS, MAX_JFR_EXECUTION_TOP, MAX_JFR_HEAP_SERIES, MAX_JFR_METHODS,
+    MAX_JFR_MONITOR_EVENTS, MAX_JFR_MONITOR_TOP, MAX_JFR_OLD_OBJECT_EVENTS, MAX_JFR_OLD_OBJECT_TOP,
+    MAX_JFR_PINNED_EVENTS, MAX_JFR_PINNED_TOP,
+};
+pub use jfr_custom::{
+    normalize_jfr_event_names, normalize_jfr_pair_specs, parse_jfr_custom_events,
+    parse_jfr_custom_pairs, parse_jfr_timestamp_ns, JfrCustomEventSummary, JfrCustomFieldSummary,
+    JfrCustomNumericSummary, JfrPairOutlier, JfrPairSpec, JfrPairSummary,
+    MAX_JFR_CUSTOM_EVENTS_PER_TYPE, MAX_JFR_CUSTOM_EVENT_TYPES, MAX_JFR_CUSTOM_FIELDS,
+    MAX_JFR_CUSTOM_JSON_BYTES, MAX_JFR_CUSTOM_TOP_VALUES, MAX_JFR_CUSTOM_VALUE_CHARS,
+    MAX_JFR_PAIR_EVENTS, MAX_JFR_PAIR_INFLIGHT, MAX_JFR_PAIR_KEY_FIELDS, MAX_JFR_PAIR_OUTLIERS,
+    MAX_JFR_PAIR_SPECS,
 };
 pub use pmu::{
     load_pmu_window, persist_pmu_window, pmu_config_from_json, PerfEventAttr, PmuAvailability,

@@ -20,13 +20,15 @@ use jprof_bpf::collector::{
     capture_with_cancel, ProbeConfig, MAX_CAPTURE_SECS, MAX_SAMPLE_HZ, MAX_TID_FILTER,
 };
 use jprof_common::{
-    c2c_config_value, capture_c2c, create_session_at, detect_c2c_availability, diff_sessions,
-    expand_process_group, finish_session, insert_custom_probe_rows, insert_folded_stacks,
-    insert_handoff_latency, insert_methods, insert_uring_histograms, insert_uring_outliers,
-    load_session, mono_now_ns, normalize_target_pids, open_db, persist_pmu_window,
-    replace_c2c_hotspots, require_alive, session_target_pids, update_session_c2c_config,
-    wall_iso8601_now, C2cAvailability, CustomProbeSpec, EnvSnapshot, JfrCapture, JfrSession,
-    PmuSession, DEFAULT_C2C_CAPTURE_SECS, MAX_C2C_CAPTURE_SECS, MAX_CUSTOM_PROBES, MAX_JFR_METHODS,
+    annotate_mappings, build_syscall_probe_specs, c2c_config_value, capture_c2c, create_session_at,
+    detect_c2c_availability, diff_sessions, expand_process_group, finish_session,
+    insert_custom_probe_rows, insert_folded_stacks, insert_handoff_latency, insert_methods,
+    insert_uring_histograms, insert_uring_outliers, load_session, mono_now_ns,
+    normalize_jfr_event_names, normalize_jfr_pair_specs, normalize_target_pids, open_db,
+    persist_pmu_window, replace_c2c_hotspots, require_alive, session_target_pids,
+    update_session_c2c_config, wall_iso8601_now, C2cAvailability, CustomProbeSpec, EnvSnapshot,
+    JfrCapture, JfrPairSpec, JfrSession, PmuSession, DEFAULT_C2C_CAPTURE_SECS,
+    MAX_C2C_CAPTURE_SECS, MAX_CUSTOM_PROBES, MAX_JFR_METHODS,
 };
 
 use crate::c2c::{
@@ -120,6 +122,15 @@ pub struct ConfigureProbesParams {
     /// Declarative uprobe/kprobe/tracepoint/USDT probes for the next capture.
     #[serde(default)]
     pub custom_probes: Option<Vec<CustomProbeSpec>>,
+    /// Built-in syscall names to profile as thread-scoped start/end pairs.
+    #[serde(default)]
+    pub syscalls: Option<Vec<String>>,
+    /// Capture stacks for syscall enter/exit probes (default false).
+    #[serde(default)]
+    pub syscall_stacks: Option<bool>,
+    /// Syscall outlier threshold in microseconds (default 10; 0 disables).
+    #[serde(default)]
+    pub syscall_threshold_us: Option<u64>,
 }
 
 /// Parameters of MCP tool #2 / daemon method `capture_window`.
@@ -149,6 +160,12 @@ pub struct CaptureWindowParams {
     /// JEP 520 on-demand method timing filters (max 5; `Class::method`).
     #[serde(default)]
     pub jfr_methods: Option<Vec<String>>,
+    /// Arbitrary application JFR event types (max 16) to aggregate generically.
+    #[serde(default)]
+    pub jfr_events: Option<Vec<String>>,
+    /// Generic start/end event pairing specs (max 8).
+    #[serde(default)]
+    pub jfr_pairs: Option<Vec<JfrPairSpec>>,
 }
 
 /// Parameters of the `capture_c2c` extension tool.
@@ -306,7 +323,12 @@ fn pid_alive(pid: u32) -> bool {
 }
 
 /// Validate the optional JFR sidecar parameters shared by the daemon and CLI.
-fn validate_jfr_request(enable_jfr: bool, methods: &[String]) -> Result<()> {
+fn validate_jfr_request(
+    enable_jfr: bool,
+    methods: &[String],
+    events: &[String],
+    pairs: &[JfrPairSpec],
+) -> Result<()> {
     if methods.len() > MAX_JFR_METHODS {
         bail!(
             "jfr_methods has {} entries; JEP 520 method timing is capped at {MAX_JFR_METHODS}              methods per capture",
@@ -324,6 +346,14 @@ fn validate_jfr_request(enable_jfr: bool, methods: &[String]) -> Result<()> {
             );
         }
     }
+    if !events.is_empty() && !enable_jfr {
+        bail!("jfr_events requires enable_jfr=true");
+    }
+    if !pairs.is_empty() && !enable_jfr {
+        bail!("jfr_pairs requires enable_jfr=true");
+    }
+    normalize_jfr_event_names(events)?;
+    normalize_jfr_pair_specs(pairs)?;
     Ok(())
 }
 
@@ -369,10 +399,19 @@ pub fn validate_configure_params(params: &ConfigureProbesParams) -> Result<Probe
     tids.sort_unstable();
     tids.dedup();
 
-    let custom_probes = params.custom_probes.clone().unwrap_or_default();
+    let mut custom_probes = params.custom_probes.clone().unwrap_or_default();
+    if let Some(syscalls) = &params.syscalls {
+        let threshold_us = params.syscall_threshold_us.unwrap_or(10);
+        let syscall_specs = build_syscall_probe_specs(
+            syscalls,
+            params.syscall_stacks.unwrap_or(false),
+            threshold_us.saturating_mul(1_000),
+        )?;
+        custom_probes.extend(syscall_specs);
+    }
     if custom_probes.len() > MAX_CUSTOM_PROBES {
         bail!(
-            "custom_probes has {} entries; at most {MAX_CUSTOM_PROBES} are allowed",
+            "custom_probes + syscall probes have {} entries; at most {MAX_CUSTOM_PROBES} are allowed",
             custom_probes.len()
         );
     }
@@ -746,6 +785,11 @@ fn dispatch(
             )
             .map_err(map_query_error)
         }
+        "get_syscalls" => {
+            let params: SessionParams = parse_params(params)?;
+            let conn = state.lock_db();
+            session_data::syscalls(&conn, &params.session_id).map_err(map_query_error)
+        }
         "get_custom_probes" => {
             let params: SessionParams = parse_params(params)?;
             let conn = state.lock_db();
@@ -956,7 +1000,13 @@ fn capture_window(
     }
     let enable_jfr = params.enable_jfr.unwrap_or(false);
     let jfr_methods = params.jfr_methods.clone().unwrap_or_default();
-    validate_jfr_request(enable_jfr, &jfr_methods)
+    let jfr_events = params.jfr_events.clone().unwrap_or_default();
+    let jfr_pairs = params.jfr_pairs.clone().unwrap_or_default();
+    validate_jfr_request(enable_jfr, &jfr_methods, &jfr_events, &jfr_pairs)
+        .map_err(|err| RpcError::invalid_params(format!("{err:#}")))?;
+    let jfr_events = normalize_jfr_event_names(&jfr_events)
+        .map_err(|err| RpcError::invalid_params(format!("{err:#}")))?;
+    let jfr_pairs = normalize_jfr_pair_specs(&jfr_pairs)
         .map_err(|err| RpcError::invalid_params(format!("{err:#}")))?;
 
     // `pid` keeps the pre-multi-PID behaviour: a single-target capture that
@@ -1052,6 +1102,8 @@ fn capture_window(
             &config.target_pids,
             Duration::from_secs(params.duration_sec),
             &jfr_methods,
+            &jfr_events,
+            &jfr_pairs,
         ))
     } else {
         None
@@ -1200,6 +1252,8 @@ fn capture_window(
             "enable_futex": config.enable_futex,
             "enable_jfr": enable_jfr,
             "jfr_methods": jfr_methods,
+            "jfr_events": jfr_events,
+            "jfr_pairs": jfr_pairs,
             "tids": config.tids,
             "uring_min_latency_us": config.uring_min_latency_us,
             "io_uring_summary": uring_summary,
@@ -1439,6 +1493,7 @@ fn maybe_auto_c2c(
     if let Some(capture) = capture.as_mut() {
         let sample_ts_ns = u64::try_from(mono_now_ns()).unwrap_or(0);
         let mapped = annotate_java_methods(&mut capture.report.hotspots, sample_ts_ns);
+        annotate_mappings(&mut capture.report.hotspots);
         eprintln!(
             "jprof daemon: auto c2c Java mapping resolved {mapped}/{} hotspot(s)",
             capture.report.hotspots.len()
@@ -1574,6 +1629,7 @@ fn capture_c2c_tool(
     if let Some(capture) = capture.as_mut() {
         let sample_ts_ns = u64::try_from(mono_now_ns()).unwrap_or(0);
         let mapped = annotate_java_methods(&mut capture.report.hotspots, sample_ts_ns);
+        annotate_mappings(&mut capture.report.hotspots);
         eprintln!(
             "jprof daemon: c2c Java mapping resolved {mapped}/{} hotspot(s)",
             capture.report.hotspots.len()
@@ -1954,16 +2010,39 @@ mod tests {
 
     #[test]
     fn jfr_request_validation_caps_methods_and_requires_enable() {
-        assert!(validate_jfr_request(false, &[]).is_ok());
-        assert!(validate_jfr_request(true, &[]).is_ok());
-        assert!(validate_jfr_request(true, &["Bench::work".to_string()]).is_ok());
-        assert!(validate_jfr_request(false, &["Bench::work".to_string()]).is_err());
-        assert!(validate_jfr_request(true, &["".to_string()]).is_err());
-        assert!(validate_jfr_request(true, &["A::b;C::d".to_string()]).is_err());
+        assert!(validate_jfr_request(false, &[], &[], &[]).is_ok());
+        assert!(validate_jfr_request(true, &[], &[], &[]).is_ok());
+        assert!(validate_jfr_request(true, &["Bench::work".to_string()], &[], &[]).is_ok());
+        assert!(validate_jfr_request(false, &["Bench::work".to_string()], &[], &[]).is_err());
+        assert!(validate_jfr_request(true, &["".to_string()], &[], &[]).is_err());
+        assert!(validate_jfr_request(true, &["A::b;C::d".to_string()], &[], &[]).is_err());
         let too_many: Vec<String> = (0..=MAX_JFR_METHODS)
             .map(|index| format!("A::m{index}"))
             .collect();
-        assert!(validate_jfr_request(true, &too_many).is_err());
+        assert!(validate_jfr_request(true, &too_many, &[], &[]).is_err());
+
+        assert!(
+            validate_jfr_request(true, &[], &["com.example.QueueEnqueue".to_string()], &[]).is_ok()
+        );
+        assert!(
+            validate_jfr_request(false, &[], &["com.example.QueueEnqueue".to_string()], &[])
+                .is_err()
+        );
+        assert!(validate_jfr_request(true, &[], &["bad,name".to_string()], &[]).is_err());
+        let too_many_events: Vec<String> = (0..=jprof_common::MAX_JFR_CUSTOM_EVENT_TYPES)
+            .map(|index| format!("com.example.Event{index}"))
+            .collect();
+        assert!(validate_jfr_request(true, &[], &too_many_events, &[]).is_err());
+
+        let pair = JfrPairSpec {
+            name: "ring".into(),
+            start_event: "com.example.Start".into(),
+            end_event: "com.example.End".into(),
+            key_fields: vec!["queue".into(), "seq".into()],
+            timestamp_field: None,
+        };
+        assert!(validate_jfr_request(true, &[], &[], &[pair.clone()]).is_ok());
+        assert!(validate_jfr_request(false, &[], &[], &[pair]).is_err());
     }
 
     #[test]

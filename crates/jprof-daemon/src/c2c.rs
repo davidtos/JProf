@@ -217,6 +217,7 @@ pub fn c2c_hotspots(conn: &Connection, session_id: &str, limit: u32) -> Result<V
             "perf_path": availability_field(&config, "perf_path"),
             "events": availability_field(&config, "events"),
             "java_methods_mapped": availability_field(&config, "java_methods_mapped"),
+            "mappings_resolved": availability_field(&config, "mappings_resolved"),
             "duration_sec": availability_field(&config, "duration_sec"),
             "trigger": availability_field(&config, "trigger"),
             "limit": limit,
@@ -263,6 +264,7 @@ pub fn c2c_overview(conn: &Connection, session_id: &str) -> Result<Value> {
             "perf_path": availability_field(&config, "perf_path"),
             "events": availability_field(&config, "events"),
             "java_methods_mapped": availability_field(&config, "java_methods_mapped"),
+            "mappings_resolved": availability_field(&config, "mappings_resolved"),
             "duration_sec": availability_field(&config, "duration_sec"),
             "trigger": availability_field(&config, "trigger"),
             "hotspot_count": total,
@@ -477,6 +479,8 @@ mod tests {
                     loads: Some(10),
                     stores: Some(1),
                     source: "perf_c2c_report".into(),
+                    mapping: None,
+                    mapping_offset: None,
                 },
                 C2cHotspotRow {
                     cacheline: 0x2000,
@@ -491,6 +495,8 @@ mod tests {
                     loads: None,
                     stores: None,
                     source: "perf_c2c_report:offset_pct".into(),
+                    mapping: None,
+                    mapping_offset: None,
                 },
             ],
         )

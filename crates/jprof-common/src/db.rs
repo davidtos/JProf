@@ -132,7 +132,9 @@ CREATE TABLE IF NOT EXISTS c2c_hotspots (
     remote_hitm INTEGER NOT NULL,
     loads INTEGER,
     stores INTEGER,
-    source TEXT NOT NULL
+    source TEXT NOT NULL,
+    mapping TEXT,
+    mapping_offset INTEGER
 );
 
 CREATE INDEX IF NOT EXISTS idx_c2c_hotspots_hitm
@@ -250,6 +252,8 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
     ensure_column(conn, "uring_outliers", "submit_stack_source", "TEXT")?;
     ensure_column(conn, "c2c_hotspots", "code_addr", "INTEGER")?;
     ensure_column(conn, "c2c_hotspots", "java_method", "TEXT")?;
+    ensure_column(conn, "c2c_hotspots", "mapping", "TEXT")?;
+    ensure_column(conn, "c2c_hotspots", "mapping_offset", "INTEGER")?;
     Ok(())
 }
 
@@ -341,7 +345,7 @@ mod tests {
             .unwrap()
             .collect::<Result<_, _>>()
             .unwrap();
-        for expected in ["code_addr", "java_method"] {
+        for expected in ["code_addr", "java_method", "mapping", "mapping_offset"] {
             assert!(
                 columns.iter().any(|column| column == expected),
                 "{expected} missing after upgrade: {columns:?}"

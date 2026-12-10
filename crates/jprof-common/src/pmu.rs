@@ -329,6 +329,8 @@ impl PmuCounters {
 pub struct PmuCapture {
     pub availability: PmuAvailability,
     pub counters: PmuCounters,
+    /// Per-thread counters keyed by native tid.  Empty when no event was read.
+    pub threads: BTreeMap<u32, PmuCounters>,
     pub duration_ms: f64,
 }
 
@@ -339,6 +341,7 @@ impl PmuCapture {
         Self {
             availability: PmuAvailability::unavailable(reason, target_pids),
             counters: PmuCounters::default(),
+            threads: BTreeMap::new(),
             duration_ms: 0.0,
         }
     }
@@ -361,6 +364,29 @@ impl PmuCapture {
                 "llc_misses_per_instruction".into(),
                 json!(self.counters.llc_misses_per_instruction()),
             );
+            map.insert(
+                "threads".into(),
+                Value::Object(
+                    self.threads
+                        .iter()
+                        .map(|(tid, counters)| (tid.to_string(), counters.to_json()))
+                        .collect::<serde_json::Map<String, Value>>(),
+                ),
+            );
+            let mut top_threads: Vec<Value> = self
+                .threads
+                .iter()
+                .map(|(tid, counters)| {
+                    let mut row = counters.to_json();
+                    if let Value::Object(object) = &mut row {
+                        object.insert("tid".into(), json!(tid));
+                    }
+                    row
+                })
+                .collect();
+            top_threads.sort_by(|a, b| b["cycles"].as_u64().cmp(&a["cycles"].as_u64()));
+            top_threads.truncate(16);
+            map.insert("top_threads".into(), Value::Array(top_threads));
         }
         value
     }
@@ -373,12 +399,14 @@ pub struct PmuSession {
     start_ns: i64,
     fds: Vec<PmuFd>,
     counters: Vec<CounterBuild>,
+    threads: BTreeMap<u32, PmuCounters>,
     availability: PmuAvailability,
 }
 
 struct PmuFd {
     fd: i32,
     counter: usize,
+    tid: u32,
 }
 
 impl Drop for PmuFd {
@@ -451,6 +479,7 @@ impl PmuSession {
                 start_ns,
                 fds: Vec::new(),
                 counters,
+                threads: BTreeMap::new(),
                 availability,
             };
         }
@@ -472,7 +501,11 @@ impl PmuSession {
                         } else {
                             counters[index].opened += 1;
                             opened_threads.insert(*tid);
-                            fds.push(PmuFd { fd, counter: index });
+                            fds.push(PmuFd {
+                                fd,
+                                counter: index,
+                                tid: *tid,
+                            });
                         }
                     }
                     Err(err) => {
@@ -539,6 +572,7 @@ impl PmuSession {
             start_ns,
             fds,
             counters,
+            threads: BTreeMap::new(),
             availability,
         }
     }
@@ -578,6 +612,14 @@ impl PmuSession {
                     - 1)
                     / u128::from(value.time_running);
                 build.scaled_value = build.scaled_value.saturating_add(scaled);
+                let thread = self.threads.entry(fd.tid).or_default();
+                let value = Some(scaled.min(u128::from(u64::MAX)) as u64);
+                match PmuCounter::ALL[fd.counter] {
+                    PmuCounter::Cycles => thread.cycles = value,
+                    PmuCounter::Instructions => thread.instructions = value,
+                    PmuCounter::LlcMisses => thread.llc_misses = value,
+                    PmuCounter::BranchMisses => thread.branch_misses = value,
+                }
             }
         }
         // Close the fds now; the derived counters no longer need them.
@@ -652,6 +694,7 @@ impl PmuSession {
                 );
             }
             counters = PmuCounters::default();
+            self.threads.clear();
         }
 
         // Partial PMU support is normal in VMs: e.g. KVM exposes cycles,
@@ -726,6 +769,7 @@ impl PmuSession {
         PmuCapture {
             availability: self.availability,
             counters,
+            threads: self.threads,
             duration_ms,
         }
     }
@@ -1058,6 +1102,7 @@ mod tests {
                 llc_misses: Some(30),
                 branch_misses: Some(5),
             },
+            threads: BTreeMap::new(),
             duration_ms: 5_000.0,
         };
         persist_pmu_window(&mut conn, &session, &capture).unwrap();
@@ -1071,6 +1116,46 @@ mod tests {
         assert_eq!(row.ipc, Some(1.5));
         assert_eq!(row.ipc_or_compute(), Some(1.5));
         assert!(row.has_usable_policy_counters());
+    }
+
+    #[test]
+    fn per_thread_counters_are_exposed_in_json() {
+        let mut threads = BTreeMap::new();
+        threads.insert(
+            42,
+            PmuCounters {
+                cycles: Some(1_000),
+                instructions: Some(2_000),
+                llc_misses: None,
+                branch_misses: Some(7),
+            },
+        );
+        let capture = PmuCapture {
+            availability: PmuAvailability {
+                available: true,
+                reason: "collected".into(),
+                vendor: "amd".into(),
+                virtualization: "none".into(),
+                perf_event_paranoid: Some(-1),
+                target_pids: vec![7],
+                threads_targeted: 1,
+                threads_opened: 1,
+                threads_failed: 0,
+                counters: BTreeMap::new(),
+            },
+            counters: PmuCounters {
+                cycles: Some(1_000),
+                instructions: Some(2_000),
+                llc_misses: None,
+                branch_misses: Some(7),
+            },
+            threads,
+            duration_ms: 1_000.0,
+        };
+        let json = capture.to_json();
+        assert_eq!(json["threads"]["42"]["cycles"], 1_000);
+        assert_eq!(json["threads"]["42"]["ipc"], 2.0);
+        assert_eq!(json["top_threads"][0]["tid"], 42);
     }
 
     #[test]

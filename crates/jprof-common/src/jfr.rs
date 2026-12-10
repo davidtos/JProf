@@ -90,6 +90,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::clock::mono_now_ns;
+use crate::jfr_custom::{
+    merge_custom_event_maps, merge_custom_pair_maps, normalize_jfr_event_names,
+    normalize_jfr_pair_specs, parse_jfr_custom_events, parse_jfr_custom_pairs,
+    JfrCustomEventSummary, JfrPairSpec, JfrPairSummary, MAX_JFR_CUSTOM_EVENT_TYPES,
+    MAX_JFR_CUSTOM_JSON_BYTES,
+};
 
 /// JEP 520 on-demand method timing is capped at five filters per capture.
 pub const MAX_JFR_METHODS: usize = 5;
@@ -129,6 +135,15 @@ pub const MAX_JFR_PINNED_EVENTS: u64 = 5_000;
 
 /// Maximum number of pinning reason/stack/thread/carrier rows emitted.
 pub const MAX_JFR_PINNED_TOP: usize = 20;
+
+/// Hard cap on parsed `jdk.OldObjectSample` events per capture.
+pub const MAX_JFR_OLD_OBJECT_EVENTS: u64 = 2_000;
+
+/// Maximum number of old-object leak suspects emitted.
+pub const MAX_JFR_OLD_OBJECT_TOP: usize = 20;
+
+/// Maximum number of heap memory/GC timeline points retained per series.
+pub const MAX_JFR_HEAP_SERIES: usize = 256;
 
 /// Default `jdk.ObjectAllocationSample` throttle in JDK 21+ `profile.jfc`.
 pub const JFR_ALLOCATION_THROTTLE: &str = "300/s";
@@ -1171,6 +1186,394 @@ impl JfrPinnedSummary {
     }
 }
 
+/// One sampled old object that survived GC, with its allocation stack.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JfrOldObjectSample {
+    pub object_class: String,
+    pub object_size: u64,
+    pub array_elements: Option<u64>,
+    pub age_ns: Option<u64>,
+    pub allocation_time: Option<String>,
+    pub allocation_time_ns: Option<i64>,
+    pub last_known_heap_usage: Option<u64>,
+    pub stack: Option<String>,
+    pub stack_truncated: bool,
+}
+
+impl JfrOldObjectSample {
+    fn record_event(&mut self, values: &Value) {
+        self.object_class = values
+            .pointer("/object/type/name")
+            .and_then(Value::as_str)
+            .map(normalize_class_name)
+            .filter(|class| !class.is_empty())
+            .unwrap_or_else(|| "<unknown>".to_string());
+        self.object_size = values
+            .get("objectSize")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        self.array_elements = values.get("arrayElements").and_then(Value::as_u64);
+        self.age_ns = values
+            .get("objectAge")
+            .and_then(Value::as_str)
+            .and_then(|value| parse_iso_duration_ns(value).ok());
+        self.allocation_time = values
+            .get("allocationTime")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        self.allocation_time_ns = self
+            .allocation_time
+            .as_deref()
+            .and_then(|value| crate::jfr_custom::parse_jfr_timestamp_ns(value).ok());
+        self.last_known_heap_usage = values.get("lastKnownHeapUsage").and_then(Value::as_u64);
+        if let Some((stack, truncated)) = java_stack_string(values) {
+            self.stack = Some(stack);
+            self.stack_truncated = truncated;
+        }
+    }
+
+    fn to_json(&self) -> Value {
+        json!({
+            "class": self.object_class,
+            "object_size": self.object_size,
+            "object_size_mib": self.object_size as f64 / (1024.0 * 1024.0),
+            "array_elements": self.array_elements,
+            "age_ns": self.age_ns,
+            "age_ms": self.age_ns.map(|ns| ns as f64 / 1_000_000.0),
+            "allocation_time": self.allocation_time,
+            "allocation_time_ns": self.allocation_time_ns,
+            "last_known_heap_usage": self.last_known_heap_usage,
+            "stack": self.stack,
+            "stack_truncated": self.stack_truncated,
+        })
+    }
+}
+
+/// One periodic `jdk.GCHeapMemoryUsage` point for the heap timeline.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JfrHeapMemoryPoint {
+    pub ts_ns: Option<i64>,
+    pub start_time: Option<String>,
+    pub used: u64,
+    pub committed: Option<u64>,
+    pub max: Option<u64>,
+}
+
+/// One `jdk.GCHeapSummary` point for the heap timeline.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JfrHeapGcPoint {
+    pub ts_ns: Option<i64>,
+    pub start_time: Option<String>,
+    pub gc_id: Option<u64>,
+    pub when: String,
+    pub heap_used: u64,
+}
+
+/// Heap memory/GC summary and bounded leak suspects (`jdk.OldObjectSample`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JfrHeapSummary {
+    pub memory_samples: u64,
+    pub used_last: Option<u64>,
+    pub committed_last: Option<u64>,
+    pub max_last: Option<u64>,
+    pub used_min: Option<u64>,
+    pub used_max: Option<u64>,
+    pub gc_summary_events: u64,
+    pub before_gc_last: Option<u64>,
+    pub after_gc_last: Option<u64>,
+    pub after_gc_min: Option<u64>,
+    pub after_gc_max: Option<u64>,
+    pub max_heap_bytes: Option<u64>,
+    pub min_heap_bytes: Option<u64>,
+    pub initial_heap_bytes: Option<u64>,
+    pub old_object_events: u64,
+    pub old_objects_truncated: bool,
+    pub old_objects: Vec<JfrOldObjectSample>,
+    pub memory_series: Vec<JfrHeapMemoryPoint>,
+    pub gc_series: Vec<JfrHeapGcPoint>,
+    pub series_truncated: bool,
+}
+
+impl JfrHeapSummary {
+    fn record_memory(&mut self, values: &Value) {
+        self.memory_samples = self.memory_samples.saturating_add(1);
+        let used = values.get("used").and_then(Value::as_u64);
+        let committed = values.get("committed").and_then(Value::as_u64);
+        let max = values.get("max").and_then(Value::as_u64);
+        self.used_last = used.or(self.used_last);
+        self.committed_last = committed.or(self.committed_last);
+        self.max_last = max.or(self.max_last);
+        if let Some(used) = used {
+            self.used_min = Some(self.used_min.map_or(used, |current| current.min(used)));
+            self.used_max = Some(self.used_max.map_or(used, |current| current.max(used)));
+            self.memory_series.push(JfrHeapMemoryPoint {
+                ts_ns: event_timestamp_ns(values),
+                start_time: values
+                    .get("startTime")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned),
+                used,
+                committed,
+                max,
+            });
+            self.trim_series();
+        }
+    }
+
+    fn record_gc_summary(&mut self, values: &Value) {
+        self.gc_summary_events = self.gc_summary_events.saturating_add(1);
+        let used = values.get("heapUsed").and_then(Value::as_u64);
+        let Some(used) = used else {
+            return;
+        };
+        let when = values
+            .get("when")
+            .and_then(Value::as_str)
+            .unwrap_or("<unknown>")
+            .to_string();
+        match when.as_str() {
+            "Before GC" => self.before_gc_last = Some(used),
+            "After GC" => {
+                self.after_gc_last = Some(used);
+                self.after_gc_min =
+                    Some(self.after_gc_min.map_or(used, |current| current.min(used)));
+                self.after_gc_max =
+                    Some(self.after_gc_max.map_or(used, |current| current.max(used)));
+            }
+            _ => {}
+        }
+        self.gc_series.push(JfrHeapGcPoint {
+            ts_ns: event_timestamp_ns(values),
+            start_time: values
+                .get("startTime")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned),
+            gc_id: values.get("gcId").and_then(Value::as_u64),
+            when,
+            heap_used: used,
+        });
+        self.trim_series();
+    }
+
+    fn trim_series(&mut self) {
+        if self.memory_series.len() > MAX_JFR_HEAP_SERIES {
+            let excess = self.memory_series.len() - MAX_JFR_HEAP_SERIES;
+            self.memory_series.drain(0..excess);
+            self.series_truncated = true;
+        }
+        if self.gc_series.len() > MAX_JFR_HEAP_SERIES {
+            let excess = self.gc_series.len() - MAX_JFR_HEAP_SERIES;
+            self.gc_series.drain(0..excess);
+            self.series_truncated = true;
+        }
+    }
+
+    fn record_configuration(&mut self, values: &Value) {
+        self.max_heap_bytes = values
+            .get("maxSize")
+            .and_then(Value::as_u64)
+            .or(self.max_heap_bytes);
+        self.min_heap_bytes = values
+            .get("minSize")
+            .and_then(Value::as_u64)
+            .or(self.min_heap_bytes);
+        self.initial_heap_bytes = values
+            .get("initialSize")
+            .and_then(Value::as_u64)
+            .or(self.initial_heap_bytes);
+    }
+
+    fn record_old_object(&mut self, values: &Value) {
+        if self.old_object_events >= MAX_JFR_OLD_OBJECT_EVENTS {
+            self.old_objects_truncated = true;
+            return;
+        }
+        self.old_object_events = self.old_object_events.saturating_add(1);
+        let mut sample = JfrOldObjectSample::default();
+        sample.record_event(values);
+        self.old_objects.push(sample);
+        if self.old_objects.len() >= MAX_JFR_OLD_OBJECT_TOP * 2 {
+            self.trim_old_objects();
+        }
+    }
+
+    fn trim_old_objects(&mut self) {
+        self.old_objects.sort_by(|a, b| {
+            b.object_size
+                .cmp(&a.object_size)
+                .then_with(|| a.object_class.cmp(&b.object_class))
+        });
+        self.old_objects.truncate(MAX_JFR_OLD_OBJECT_TOP);
+    }
+
+    fn merge(&mut self, other: &Self) {
+        self.memory_samples = self.memory_samples.saturating_add(other.memory_samples);
+        self.gc_summary_events = self
+            .gc_summary_events
+            .saturating_add(other.gc_summary_events);
+        self.old_object_events = self
+            .old_object_events
+            .saturating_add(other.old_object_events);
+        self.old_objects_truncated |= other.old_objects_truncated;
+        self.used_last = other.used_last.or(self.used_last);
+        self.committed_last = other.committed_last.or(self.committed_last);
+        self.max_last = other.max_last.or(self.max_last);
+        self.before_gc_last = other.before_gc_last.or(self.before_gc_last);
+        self.after_gc_last = other.after_gc_last.or(self.after_gc_last);
+        self.max_heap_bytes = match (self.max_heap_bytes, other.max_heap_bytes) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
+        self.min_heap_bytes = match (self.min_heap_bytes, other.min_heap_bytes) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        self.initial_heap_bytes = other.initial_heap_bytes.or(self.initial_heap_bytes);
+        self.used_min = min_option(self.used_min, other.used_min);
+        self.used_max = max_option(self.used_max, other.used_max);
+        self.after_gc_min = min_option(self.after_gc_min, other.after_gc_min);
+        self.after_gc_max = max_option(self.after_gc_max, other.after_gc_max);
+        self.old_objects.extend(other.old_objects.iter().cloned());
+        self.trim_old_objects();
+        self.memory_series
+            .extend(other.memory_series.iter().cloned());
+        self.memory_series
+            .sort_by_key(|point| point.ts_ns.unwrap_or(i64::MIN));
+        self.gc_series.extend(other.gc_series.iter().cloned());
+        self.gc_series
+            .sort_by_key(|point| point.ts_ns.unwrap_or(i64::MIN));
+        self.series_truncated |= other.series_truncated;
+        self.trim_series();
+    }
+
+    fn available(&self) -> bool {
+        self.memory_samples > 0
+            || self.gc_summary_events > 0
+            || self.max_heap_bytes.is_some()
+            || self.old_object_events > 0
+    }
+
+    fn old_object_reason(&self) -> String {
+        if self.old_object_events == 0 {
+            "jfr print returned 0 jdk.OldObjectSample events; only old-generation objects that survive GC are sampled, so a short/young workload can legitimately report none"
+                .to_string()
+        } else {
+            format!(
+                "parsed {} jdk.OldObjectSample event(s); top {} by shallow object size",
+                self.old_object_events,
+                self.old_objects.len()
+            )
+        }
+    }
+
+    fn to_json(&self) -> Value {
+        let mut sorted_old_objects = self.old_objects.clone();
+        sorted_old_objects.sort_by(|a, b| {
+            b.object_size
+                .cmp(&a.object_size)
+                .then_with(|| a.object_class.cmp(&b.object_class))
+        });
+        let old_objects: Vec<Value> = sorted_old_objects
+            .iter()
+            .take(MAX_JFR_OLD_OBJECT_TOP)
+            .map(JfrOldObjectSample::to_json)
+            .collect();
+        let memory_series: Vec<Value> = self
+            .memory_series
+            .iter()
+            .map(|point| {
+                json!({
+                    "ts_ns": point.ts_ns,
+                    "start_time": point.start_time,
+                    "used": point.used,
+                    "used_mib": point.used as f64 / (1024.0 * 1024.0),
+                    "committed": point.committed,
+                    "max": point.max,
+                })
+            })
+            .collect();
+        let gc_series: Vec<Value> = self
+            .gc_series
+            .iter()
+            .map(|point| {
+                json!({
+                    "ts_ns": point.ts_ns,
+                    "start_time": point.start_time,
+                    "gc_id": point.gc_id,
+                    "when": point.when,
+                    "heap_used": point.heap_used,
+                    "heap_used_mib": point.heap_used as f64 / (1024.0 * 1024.0),
+                })
+            })
+            .collect();
+        json!({
+            "available": self.available(),
+            "reason": if self.available() {
+                format!(
+                    "parsed {} GCHeapMemoryUsage, {} GCHeapSummary and {} OldObjectSample event(s)",
+                    self.memory_samples, self.gc_summary_events, self.old_object_events
+                )
+            } else {
+                "jfr print returned no heap events; GCHeapMemoryUsage/GCHeapSummary/OldObjectSample may be disabled or no GC occurred during the window".to_string()
+            },
+            "max_heap_bytes": self.max_heap_bytes,
+            "max_heap_mib": self.max_heap_bytes.map(|v| v as f64 / (1024.0 * 1024.0)),
+            "min_heap_bytes": self.min_heap_bytes,
+            "initial_heap_bytes": self.initial_heap_bytes,
+            "memory_usage": {
+                "samples": self.memory_samples,
+                "used_last": self.used_last,
+                "committed_last": self.committed_last,
+                "max_last": self.max_last,
+                "used_min": self.used_min,
+                "used_max": self.used_max,
+                "note": "last values are from the last parsed GCHeapMemoryUsage in the aggregate; per_jvm is authoritative for multi-JVM captures",
+            },
+            "gc_summary": {
+                "events": self.gc_summary_events,
+                "before_gc_last": self.before_gc_last,
+                "after_gc_last": self.after_gc_last,
+                "after_gc_min": self.after_gc_min,
+                "after_gc_max": self.after_gc_max,
+            },
+            "series_truncated": self.series_truncated,
+            "memory_series": memory_series,
+            "gc_series": gc_series,
+            "old_object_samples": {
+                "available": self.old_object_events > 0,
+                "reason": self.old_object_reason(),
+                "event_count": self.old_object_events,
+                "events_truncated": self.old_objects_truncated,
+                "max_events": MAX_JFR_OLD_OBJECT_EVENTS,
+                "max_rows": MAX_JFR_OLD_OBJECT_TOP,
+                "note": "OldObjectSample is a sampled leak-suspect view; object_size is shallow size, not retained size",
+                "top": old_objects,
+            },
+        })
+    }
+}
+
+fn event_timestamp_ns(values: &Value) -> Option<i64> {
+    values
+        .get("startTime")
+        .and_then(Value::as_str)
+        .and_then(|value| crate::jfr_custom::parse_jfr_timestamp_ns(value).ok())
+}
+
+fn min_option(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
+}
+
+fn max_option(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    }
+}
+
 /// Parsed JFR summary for one target JVM (or the union across JVMs).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JfrSummary {
@@ -1186,6 +1589,15 @@ pub struct JfrSummary {
     pub monitor: JfrMonitorSummary,
     #[serde(default)]
     pub pinned: JfrPinnedSummary,
+    #[serde(default)]
+    pub heap: JfrHeapSummary,
+    /// Arbitrary application JFR events requested by the caller.  The map is
+    /// keyed by the exact event type and contains bounded field aggregates.
+    #[serde(default)]
+    pub custom: BTreeMap<String, JfrCustomEventSummary>,
+    /// Paired start/end application events (queue residence).
+    #[serde(default)]
+    pub custom_pairs: BTreeMap<String, JfrPairSummary>,
 }
 
 impl JfrSummary {
@@ -1197,6 +1609,9 @@ impl JfrSummary {
         self.allocation.merge(&other.allocation);
         self.monitor.merge(&other.monitor);
         self.pinned.merge(&other.pinned);
+        self.heap.merge(&other.heap);
+        merge_custom_event_maps(&mut self.custom, &other.custom);
+        merge_custom_pair_maps(&mut self.custom_pairs, &other.custom_pairs);
         for method in &other.method_timing {
             if let Some(existing) = self
                 .method_timing
@@ -1237,6 +1652,13 @@ impl JfrSummary {
             "allocation_samples": self.allocation.to_json(),
             "monitor_enter": self.monitor.to_json(),
             "virtual_thread_pinned": self.pinned.to_json(),
+            "heap": self.heap.to_json(),
+            "custom_events": self.custom.iter().map(|(event, summary)| {
+                (event.clone(), summary.to_json())
+            }).collect::<serde_json::Map<String, Value>>(),
+            "custom_pairs": self.custom_pairs.iter().map(|(name, summary)| {
+                (name.clone(), summary.to_json())
+            }).collect::<serde_json::Map<String, Value>>(),
         })
     }
 }
@@ -1278,6 +1700,12 @@ pub struct JfrCapture {
     pub execution_reason: Option<String>,
     pub execution_period: String,
     pub execution_settings: Vec<String>,
+    pub custom_events_requested: Vec<String>,
+    pub custom_events_available: bool,
+    pub custom_events_reason: Option<String>,
+    pub custom_pairs_requested: Vec<JfrPairSpec>,
+    pub custom_pairs_available: bool,
+    pub custom_pairs_reason: Option<String>,
     pub jdk_versions: BTreeMap<u32, u32>,
 }
 
@@ -1308,12 +1736,28 @@ impl JfrCapture {
             ),
             execution_period: JFR_EXECUTION_PERIOD.to_string(),
             execution_settings: Vec::new(),
+            custom_events_requested: Vec::new(),
+            custom_events_available: false,
+            custom_events_reason: Some(
+                "no custom JFR events were requested; pass jfr_events / --jfr-event".to_string(),
+            ),
+            custom_pairs_requested: Vec::new(),
+            custom_pairs_available: false,
+            custom_pairs_reason: Some(
+                "no custom JFR pairs were requested; pass jfr_pairs / --jfr-pair-spec".to_string(),
+            ),
             jdk_versions: BTreeMap::new(),
         }
     }
 
     /// JFR could not be captured; the reason is always concrete.
-    pub fn unavailable(reason: impl Into<String>, target_pids: &[u32], methods: &[String]) -> Self {
+    pub fn unavailable(
+        reason: impl Into<String>,
+        target_pids: &[u32],
+        methods: &[String],
+        events: &[String],
+        pairs: &[JfrPairSpec],
+    ) -> Self {
         let reason = reason.into();
         Self {
             enabled: true,
@@ -1344,6 +1788,16 @@ impl JfrCapture {
             )),
             execution_period: JFR_EXECUTION_PERIOD.to_string(),
             execution_settings: Vec::new(),
+            custom_events_requested: events.to_vec(),
+            custom_events_available: false,
+            custom_events_reason: Some(format!(
+                "custom JFR events are unavailable because JFR capture did not succeed: {reason}"
+            )),
+            custom_pairs_requested: pairs.to_vec(),
+            custom_pairs_available: false,
+            custom_pairs_reason: Some(format!(
+                "custom JFR pairs are unavailable because JFR capture did not succeed: {reason}"
+            )),
             jdk_versions: BTreeMap::new(),
         }
     }
@@ -1458,6 +1912,29 @@ impl JfrCapture {
         );
         let pinned = Value::Object(pinned_obj);
 
+        let mut heap = self.summary.heap.to_json();
+        if let Value::Object(heap_obj) = &mut heap {
+            if !self.enabled {
+                heap_obj.insert("available".to_string(), Value::Bool(false));
+                heap_obj.insert(
+                    "reason".to_string(),
+                    Value::String(
+                        "JFR capture was not enabled for this session (pass enable_jfr=true / --jfr)"
+                            .to_string(),
+                    ),
+                );
+            } else if !self.available {
+                heap_obj.insert("available".to_string(), Value::Bool(false));
+                heap_obj.insert(
+                    "reason".to_string(),
+                    Value::String(format!(
+                        "JFR heap events are unavailable because JFR capture did not succeed: {}",
+                        self.reason
+                    )),
+                );
+            }
+        }
+
         let execution = self.summary.execution.to_json();
         let mut execution_obj = execution.as_object().cloned().unwrap_or_default();
         execution_obj.insert(
@@ -1481,6 +1958,36 @@ impl JfrCapture {
         // `jfr.execution_samples.top_methods` and `jfr.top_methods`.
         let top_methods = execution.get("top_methods").cloned().unwrap_or(Value::Null);
         let top_stacks = execution.get("top_stacks").cloned().unwrap_or(Value::Null);
+
+        let custom_pairs = json!({
+            "available": self.custom_pairs_available,
+            "reason": self.custom_pairs_reason,
+            "requested": self.custom_pairs_requested,
+            "max_pairs": crate::jfr_custom::MAX_JFR_PAIR_SPECS,
+            "max_key_fields": crate::jfr_custom::MAX_JFR_PAIR_KEY_FIELDS,
+            "max_inflight_per_pair": crate::jfr_custom::MAX_JFR_PAIR_INFLIGHT,
+            "max_outliers_per_pair": crate::jfr_custom::MAX_JFR_PAIR_OUTLIERS,
+            "note": "pairing matches the supplied start/end event types by the supplied key fields; latency is end timestamp minus start timestamp (default JFR startTime), bounded by the in-flight and outlier caps",
+            "pairs": self.summary.custom_pairs.iter().map(|(name, summary)| {
+                (name.clone(), summary.to_json())
+            }).collect::<serde_json::Map<String, Value>>(),
+        });
+
+        let custom_events = json!({
+            "available": self.custom_events_available,
+            "reason": self.custom_events_reason,
+            "requested": self.custom_events_requested,
+            "max_event_types": crate::jfr_custom::MAX_JFR_CUSTOM_EVENT_TYPES,
+            "max_events_per_type": crate::jfr_custom::MAX_JFR_CUSTOM_EVENTS_PER_TYPE,
+            "max_fields_per_type": crate::jfr_custom::MAX_JFR_CUSTOM_FIELDS,
+            "max_top_values_per_field": crate::jfr_custom::MAX_JFR_CUSTOM_TOP_VALUES,
+            "note": "top_values is a bounded first-seen sample, not a guaranteed global top N; \
+                     object/array fields retain type counts and conventional labels only, and \
+                     stack traces are not persisted",
+            "event_types": self.summary.custom.iter().map(|(event, summary)| {
+                (event.clone(), summary.to_json())
+            }).collect::<serde_json::Map<String, Value>>(),
+        });
 
         json!({
             "location": "sessions.config_json.jfr",
@@ -1513,6 +2020,9 @@ impl JfrCapture {
             "allocation_samples": allocation,
             "monitor_enter": monitor,
             "virtual_thread_pinned": pinned,
+            "heap": heap,
+            "custom_events": custom_events,
+            "custom_pairs": custom_pairs,
             "top_methods": top_methods,
             "top_stacks": top_stacks,
             "per_jvm": self.per_jvm.iter().map(|jvm| json!({
@@ -1526,6 +2036,13 @@ impl JfrCapture {
                 "allocation_samples": jvm.summary.allocation.to_json(),
                 "monitor_enter": jvm.summary.monitor.to_json(),
                 "virtual_thread_pinned": jvm.summary.pinned.to_json(),
+                "heap": jvm.summary.heap.to_json(),
+                "custom_events": jvm.summary.custom.iter().map(|(event, summary)| {
+                    (event.clone(), summary.to_json())
+                }).collect::<serde_json::Map<String, Value>>(),
+                "custom_pairs": jvm.summary.custom_pairs.iter().map(|(name, summary)| {
+                    (name.clone(), summary.to_json())
+                }).collect::<serde_json::Map<String, Value>>(),
             })).collect::<Vec<_>>(),
         })
     }
@@ -1537,6 +2054,10 @@ pub struct JfrSession {
     start_ns: i64,
     window_duration: Duration,
     methods: Vec<String>,
+    events: Vec<String>,
+    pairs: Vec<JfrPairSpec>,
+    custom_events_reason: Option<String>,
+    custom_pairs_reason: Option<String>,
     workdir: Option<PathBuf>,
     jcmd: Option<PathBuf>,
     jfr: Option<PathBuf>,
@@ -1563,13 +2084,23 @@ impl JfrSession {
     /// Start optional JFR recordings for every target JVM.  This never
     /// returns an error: discovery / attach problems are reported through the
     /// [`JfrCapture`] returned by [`finish`].
-    pub fn start(target_pids: &[u32], duration: Duration, methods: &[String]) -> Self {
-        match Self::try_start(target_pids, duration, methods) {
+    pub fn start(
+        target_pids: &[u32],
+        duration: Duration,
+        methods: &[String],
+        events: &[String],
+        pairs: &[JfrPairSpec],
+    ) -> Self {
+        match Self::try_start(target_pids, duration, methods, events, pairs) {
             Ok(session) => session,
             Err(err) => Self {
                 start_ns: mono_now_ns(),
                 window_duration: duration,
                 methods: methods.to_vec(),
+                events: events.to_vec(),
+                pairs: pairs.to_vec(),
+                custom_events_reason: Some(format!("{err:#}")),
+                custom_pairs_reason: Some(format!("{err:#}")),
                 workdir: None,
                 jcmd: None,
                 jfr: None,
@@ -1592,9 +2123,30 @@ impl JfrSession {
         }
     }
 
-    fn try_start(target_pids: &[u32], duration: Duration, methods: &[String]) -> Result<Self> {
+    fn try_start(
+        target_pids: &[u32],
+        duration: Duration,
+        methods: &[String],
+        events: &[String],
+        pairs: &[JfrPairSpec],
+    ) -> Result<Self> {
         if target_pids.is_empty() {
             bail!("no target pids for JFR capture");
+        }
+        let mut events = normalize_jfr_event_names(events)?;
+        let pairs = normalize_jfr_pair_specs(pairs)?;
+        for pair in &pairs {
+            for event in [&pair.start_event, &pair.end_event] {
+                if !events.contains(event) {
+                    events.push(event.clone());
+                }
+            }
+        }
+        if events.len() > MAX_JFR_CUSTOM_EVENT_TYPES {
+            bail!(
+                "jfr pairing events plus jfr_events exceed the {MAX_JFR_CUSTOM_EVENT_TYPES} \
+                 custom event type cap"
+            );
         }
         if methods.len() > MAX_JFR_METHODS {
             bail!(
@@ -1690,9 +2242,20 @@ impl JfrSession {
                 "+jdk.SafepointEnd#enabled=true".to_string(),
                 "+jdk.ExecutionSample#enabled=true".to_string(),
                 format!("+jdk.ExecutionSample#period={JFR_EXECUTION_PERIOD}"),
+                "+jdk.GCHeapConfiguration#enabled=true".to_string(),
+                "+jdk.GCHeapMemoryUsage#enabled=true".to_string(),
+                "+jdk.GCHeapSummary#enabled=true".to_string(),
+                "+jdk.OldObjectSample#enabled=true".to_string(),
+                "+jdk.OldObjectSample#stackTrace=true".to_string(),
                 format!("duration={safety_secs}s"),
                 format!("filename={}", file.display()),
             ];
+            // Enabling an event type that is not registered yet is accepted by
+            // the JDK; it simply produces no events.  The application must load
+            // its event class before this call for events to be recorded.
+            for event in &events {
+                args.push(format!("+{event}#enabled=true"));
+            }
             let mut use_method_timing = false;
             if !methods.is_empty() {
                 if jdk_major >= 25 {
@@ -1784,6 +2347,10 @@ impl JfrSession {
             start_ns,
             window_duration: duration,
             methods: methods.to_vec(),
+            events,
+            pairs,
+            custom_events_reason: None,
+            custom_pairs_reason: None,
             workdir: Some(workdir),
             jcmd: Some(jcmd),
             jfr: Some(jfr),
@@ -1812,6 +2379,8 @@ impl JfrSession {
             let target_pids = std::mem::take(&mut self.target_pids);
             let skipped = std::mem::take(&mut self.skipped);
             let methods = std::mem::take(&mut self.methods);
+            let events = std::mem::take(&mut self.events);
+            let pairs = std::mem::take(&mut self.pairs);
             let method_timing_reason = self.method_timing_reason.take();
             let jdk_versions = std::mem::take(&mut self.jdk_versions);
             self.cleanup();
@@ -1840,29 +2409,59 @@ impl JfrSession {
                     "+jdk.ExecutionSample#enabled=true".to_string(),
                     format!("+jdk.ExecutionSample#period={JFR_EXECUTION_PERIOD}"),
                 ],
+                custom_events_requested: events,
+                custom_events_available: false,
+                custom_events_reason: Some(format!(
+                    "JFR recording could not be started, so no custom events were collected: \
+                     {reason}"
+                )),
+                custom_pairs_requested: pairs,
+                custom_pairs_available: false,
+                custom_pairs_reason: Some(format!(
+                    "JFR recording could not be started, so no custom pairs were collected: \
+                     {reason}"
+                )),
                 jdk_versions,
             };
         }
 
         let Some(jcmd) = self.jcmd.clone() else {
             self.cleanup();
-            return JfrCapture::unavailable("jcmd disappeared", &self.target_pids, &self.methods);
+            return JfrCapture::unavailable(
+                "jcmd disappeared",
+                &self.target_pids,
+                &self.methods,
+                &self.events,
+                &self.pairs,
+            );
         };
         let Some(jfr) = self.jfr.clone() else {
             self.cleanup();
-            return JfrCapture::unavailable("jfr disappeared", &self.target_pids, &self.methods);
+            return JfrCapture::unavailable(
+                "jfr disappeared",
+                &self.target_pids,
+                &self.methods,
+                &self.events,
+                &self.pairs,
+            );
         };
         let Some(workdir) = self.workdir.clone() else {
             return JfrCapture::unavailable(
                 "JFR temporary directory was not created",
                 &self.target_pids,
                 &self.methods,
+                &self.events,
+                &self.pairs,
             );
         };
 
         let mut per_jvm = Vec::new();
         let mut summary = JfrSummary::default();
         let mut method_timing_reason = self.method_timing_reason.clone();
+        let mut custom_failure: Option<String> = self.custom_events_reason.clone();
+        let mut custom_pairs_failure: Option<String> = self.custom_pairs_reason.clone();
+        let requested_events = self.events.clone();
+        let requested_pairs = self.pairs.clone();
         let mut skipped = std::mem::take(&mut self.skipped);
         let recordings = std::mem::take(&mut self.recordings);
         let mut stopped: Vec<(Recording, u64)> = Vec::new();
@@ -1982,7 +2581,8 @@ impl JfrSession {
                     "--json".to_string(),
                     "--events".to_string(),
                     "jdk.GCPhasePause,jdk.SafepointBegin,jdk.SafepointEnd,jdk.ExecutionSample,\
-                     jdk.ObjectAllocationSample,jdk.JavaMonitorEnter,jdk.VirtualThreadPinned"
+                     jdk.ObjectAllocationSample,jdk.JavaMonitorEnter,jdk.VirtualThreadPinned,\
+                     jdk.GCHeapMemoryUsage,jdk.GCHeapSummary,jdk.GCHeapConfiguration,jdk.OldObjectSample"
                         .to_string(),
                     recording.file.display().to_string(),
                 ],
@@ -2011,6 +2611,96 @@ impl JfrSession {
                         reason: format!("jfr print failed: {err:#}"),
                     });
                     continue;
+                }
+            };
+
+            // Custom events and pairs are printed separately from the standard
+            // set.  A failure here must not discard the GC/safepoint/execution
+            // data; the exact reason is reported in custom_events/custom_pairs.
+            let (custom_events, custom_pairs) = if requested_events.is_empty() {
+                (None, None)
+            } else {
+                let result = run_bounded(
+                    &jfr,
+                    &[
+                        "print".to_string(),
+                        "--json".to_string(),
+                        "--stack-depth".to_string(),
+                        "0".to_string(),
+                        "--events".to_string(),
+                        requested_events.join(","),
+                        recording.file.display().to_string(),
+                    ],
+                    Duration::from_secs(60),
+                    &workdir,
+                    "print-custom",
+                );
+                match result {
+                    Ok(result) if result.success => {
+                        if result.stdout.len() > MAX_JFR_CUSTOM_JSON_BYTES {
+                            let reason = format!(
+                                "custom jfr print output for pid {} was {} bytes, above the \
+                                 {} byte limit; lower the event rate or use a sampled event",
+                                recording.pid,
+                                result.stdout.len(),
+                                MAX_JFR_CUSTOM_JSON_BYTES
+                            );
+                            custom_failure = Some(reason.clone());
+                            custom_pairs_failure = Some(reason);
+                            (None, None)
+                        } else {
+                            let parsed_events =
+                                match parse_jfr_custom_events(&result.stdout, &requested_events) {
+                                    Ok(parsed) => Some(parsed),
+                                    Err(err) => {
+                                        custom_failure = Some(format!(
+                                            "parsing custom JFR events for pid {} failed: \
+                                             {err:#}",
+                                            recording.pid
+                                        ));
+                                        None
+                                    }
+                                };
+                            let parsed_pairs = if requested_pairs.is_empty() {
+                                None
+                            } else {
+                                match parse_jfr_custom_pairs(&result.stdout, &requested_pairs) {
+                                    Ok(parsed) => Some(parsed),
+                                    Err(err) => {
+                                        custom_pairs_failure = Some(format!(
+                                            "parsing custom JFR pairs for pid {} failed: \
+                                             {err:#}",
+                                            recording.pid
+                                        ));
+                                        None
+                                    }
+                                }
+                            };
+                            (parsed_events, parsed_pairs)
+                        }
+                    }
+                    Ok(result) => {
+                        let reason = format!(
+                            "jfr print custom events/pairs for pid {} failed ({}): {}",
+                            recording.pid,
+                            result.status,
+                            first_detail(&result.stderr)
+                                .or_else(|| first_detail(&result.stdout))
+                                .unwrap_or_else(|| "<no diagnostic>".to_string())
+                        );
+                        custom_failure = Some(reason.clone());
+                        custom_pairs_failure = Some(reason);
+                        (None, None)
+                    }
+                    Err(err) => {
+                        let reason = format!(
+                            "jfr print custom events/pairs for pid {} failed: {err:#}",
+                            recording.pid
+                        );
+                        custom_failure = Some(reason.clone());
+                        custom_pairs_failure = Some(reason);
+                        (None, None)
+                    }
                 }
             };
 
@@ -2054,7 +2744,13 @@ impl JfrSession {
                 method_json.as_deref(),
                 Some(&events.stdout),
             ) {
-                Ok(parsed) => {
+                Ok(mut parsed) => {
+                    if let Some(custom) = custom_events {
+                        parsed.custom = custom;
+                    }
+                    if let Some(pairs) = custom_pairs {
+                        parsed.custom_pairs = pairs;
+                    }
                     summary.merge(&parsed);
                     per_jvm.push(JfrPidCapture {
                         pid: recording.pid,
@@ -2146,6 +2842,80 @@ impl JfrSession {
             reason.push_str(fallback);
         }
 
+        let custom_event_count: u64 = summary.custom.values().map(|event| event.event_count).sum();
+        let custom_events_available = available && custom_event_count > 0;
+        let mut custom_events_reason = if self.events.is_empty() {
+            "no custom JFR events were requested; pass jfr_events / --jfr-event".to_string()
+        } else if !available {
+            format!(
+                "no target JVM recording was parsed, so custom JFR events are unavailable: \
+                 {reason}"
+            )
+        } else if custom_event_count == 0 {
+            custom_failure.clone().unwrap_or_else(|| {
+                format!(
+                    "custom jfr print returned 0 events for {} requested type(s); ensure the \
+                     event class is loaded before JFR.start and the application calls commit() \
+                     during the window",
+                    self.events.len()
+                )
+            })
+        } else {
+            format!(
+                "parsed {custom_event_count} custom JFR event(s) for {} requested type(s) from \
+                 {} JVM(s)",
+                self.events.len(),
+                per_jvm.len()
+            )
+        };
+        if custom_events_available {
+            if let Some(failure) = &custom_failure {
+                custom_events_reason.push_str("; partial failure: ");
+                custom_events_reason.push_str(failure);
+            }
+        }
+
+        let pair_matches: u64 = summary.custom_pairs.values().map(|pair| pair.matched).sum();
+        let custom_pairs_available = available && pair_matches > 0;
+        let custom_pairs_reason = if requested_pairs.is_empty() {
+            "no custom JFR pairs were requested; pass jfr_pairs / --jfr-pair-spec".to_string()
+        } else if !available {
+            format!(
+                "no target JVM recording was parsed, so custom JFR pairs are unavailable: \
+                 {reason}"
+            )
+        } else if pair_matches == 0 {
+            custom_pairs_failure.clone().unwrap_or_else(|| {
+                format!(
+                    "custom pairing returned 0 matched pairs for {} spec(s); check the event                      types, key fields, timestamps and that the start/end events were emitted                      during the window",
+                    requested_pairs.len()
+                )
+            })
+        } else {
+            let unmatched_starts: u64 = summary
+                .custom_pairs
+                .values()
+                .map(|pair| pair.unmatched_starts)
+                .sum();
+            let unmatched_ends: u64 = summary
+                .custom_pairs
+                .values()
+                .map(|pair| pair.unmatched_ends)
+                .sum();
+            format!(
+                "matched {pair_matches} custom JFR pair(s) across {} spec(s) from {} JVM(s); unmatched_starts={unmatched_starts}, unmatched_ends={unmatched_ends}",
+                requested_pairs.len(),
+                per_jvm.len()
+            )
+        };
+        let mut custom_pairs_reason = custom_pairs_reason;
+        if custom_pairs_available {
+            if let Some(failure) = &custom_pairs_failure {
+                custom_pairs_reason.push_str("; partial failure: ");
+                custom_pairs_reason.push_str(failure);
+            }
+        }
+
         let capture = JfrCapture {
             enabled: true,
             available,
@@ -2168,6 +2938,12 @@ impl JfrSession {
                 "+jdk.ExecutionSample#enabled=true".to_string(),
                 format!("+jdk.ExecutionSample#period={JFR_EXECUTION_PERIOD}"),
             ],
+            custom_events_requested: self.events.clone(),
+            custom_events_available,
+            custom_events_reason: Some(custom_events_reason),
+            custom_pairs_requested: requested_pairs,
+            custom_pairs_available,
+            custom_pairs_reason: Some(custom_pairs_reason),
             jdk_versions: self.jdk_versions.clone(),
         };
 
@@ -2272,6 +3048,10 @@ pub fn parse_jfr_summary_with_execution(
             "jdk.ObjectAllocationSample" => summary.allocation.record_event(&values),
             "jdk.JavaMonitorEnter" => summary.monitor.record_event(&values),
             "jdk.VirtualThreadPinned" => summary.pinned.record_event(&values),
+            "jdk.GCHeapMemoryUsage" => summary.heap.record_memory(&values),
+            "jdk.GCHeapSummary" => summary.heap.record_gc_summary(&values),
+            "jdk.GCHeapConfiguration" => summary.heap.record_configuration(&values),
+            "jdk.OldObjectSample" => summary.heap.record_old_object(&values),
             // `jfr print --events` returns exactly the requested events; an
             // unexpected type here is ignored rather than guessed into a KPI.
             _ => {}
@@ -2713,6 +3493,29 @@ mod tests {
             avg_ns: Some(200),
             max_ns: Some(500),
         });
+        summary.custom = parse_jfr_custom_events(
+            include_str!("../tests/fixtures/jfr-custom-events.json"),
+            &["com.example.QueueEnqueue".to_string()],
+        )
+        .unwrap();
+        summary.heap = parse_jfr_summary(include_str!("../tests/fixtures/jfr-heap.json"), None)
+            .unwrap()
+            .heap;
+        let pair_spec = JfrPairSpec {
+            name: "ring".into(),
+            start_event: "com.example.QueueEnqueue".into(),
+            end_event: "com.example.QueueDequeue".into(),
+            key_fields: vec!["queue".into(), "seq".into()],
+            timestamp_field: None,
+        };
+        summary.custom_pairs = crate::jfr_custom::parse_jfr_custom_pairs(
+            r#"{"recording":{"events":[
+                {"type":"com.example.QueueEnqueue","values":{"startTime":"2026-12-10T13:05:05.000000000+01:00","queue":"ring-0","seq":1}},
+                {"type":"com.example.QueueDequeue","values":{"startTime":"2026-12-10T13:05:05.000010000+01:00","queue":"ring-0","seq":1}}
+            ]}}"#,
+            std::slice::from_ref(&pair_spec),
+        )
+        .unwrap();
         let capture = JfrCapture {
             enabled: true,
             available: true,
@@ -2732,6 +3535,12 @@ mod tests {
             execution_reason: Some("parsed 1 execution sample".into()),
             execution_period: JFR_EXECUTION_PERIOD.to_string(),
             execution_settings: vec!["+jdk.ExecutionSample#enabled=true".into()],
+            custom_events_requested: vec!["com.example.QueueEnqueue".into()],
+            custom_events_available: true,
+            custom_events_reason: Some("parsed 3 custom JFR event(s)".into()),
+            custom_pairs_requested: vec![pair_spec],
+            custom_pairs_available: true,
+            custom_pairs_reason: Some("matched 1 custom JFR pair".into()),
             jdk_versions: BTreeMap::from([(7, 25)]),
         };
         let json = capture.to_json();
@@ -2745,6 +3554,29 @@ mod tests {
         assert_eq!(json["method_timing"]["max_methods"], MAX_JFR_METHODS);
         assert_eq!(json["method_timing"]["methods"][0]["method"], "Bench::work");
         assert_eq!(json["jdk_versions"]["7"], 25);
+        assert_eq!(json["custom_events"]["available"], true);
+        assert_eq!(
+            json["custom_events"]["requested"][0],
+            "com.example.QueueEnqueue"
+        );
+        assert_eq!(
+            json["custom_events"]["event_types"]["com.example.QueueEnqueue"]["event_count"],
+            3
+        );
+        assert_eq!(
+            json["custom_events"]["event_types"]["com.example.QueueEnqueue"]["fields"]["seq"]
+                ["numeric"]["sum"],
+            6
+        );
+        assert_eq!(json["custom_pairs"]["available"], true);
+        assert_eq!(json["custom_pairs"]["pairs"]["ring"]["matched"], 1);
+        assert_eq!(json["custom_pairs"]["pairs"]["ring"]["max_ns"], 10_000);
+        assert_eq!(json["heap"]["available"], true);
+        assert_eq!(json["heap"]["max_heap_bytes"], 268_435_456);
+        assert_eq!(
+            json["heap"]["old_object_samples"]["top"][0]["class"],
+            "com.example.Leak"
+        );
     }
 
     #[test]
@@ -2756,13 +3588,18 @@ mod tests {
         let json = capture.to_json();
         assert!(json["gc_phase_pause"]["count"] == 0);
         assert_eq!(json["execution_samples"]["available"], false);
+        assert_eq!(json["heap"]["available"], false);
+        assert!(json["heap"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("not enabled"));
         assert!(json["execution_samples"]["reason"]
             .as_str()
             .unwrap()
             .contains("enable_jfr"));
         assert!(json["top_methods"].as_array().unwrap().is_empty());
 
-        let capture = JfrCapture::unavailable("jcmd not found", &[1], &["A::b".into()]);
+        let capture = JfrCapture::unavailable("jcmd not found", &[1], &["A::b".into()], &[], &[]);
         assert!(capture.enabled);
         assert!(!capture.available);
         assert_eq!(capture.reason, "jcmd not found");
@@ -2779,10 +3616,59 @@ mod tests {
     #[test]
     fn method_filter_validation_rejects_more_than_five() {
         let methods: Vec<String> = (0..6).map(|index| format!("A::m{index}")).collect();
-        let session = JfrSession::start(&[std::process::id()], Duration::from_secs(1), &methods);
+        let session = JfrSession::start(
+            &[std::process::id()],
+            Duration::from_secs(1),
+            &methods,
+            &[],
+            &[],
+        );
         let capture = session.finish();
         assert!(!capture.available);
         assert!(capture.reason.contains("capped at"));
+    }
+
+    #[test]
+    fn heap_fixture_aggregates_memory_gc_and_old_objects() {
+        let summary =
+            parse_jfr_summary(include_str!("../tests/fixtures/jfr-heap.json"), None).unwrap();
+        assert_eq!(summary.heap.memory_samples, 2);
+        assert_eq!(summary.heap.used_min, Some(11_974_768));
+        assert_eq!(summary.heap.used_max, Some(14_751_568));
+        assert_eq!(summary.heap.used_last, Some(11_974_768));
+        assert_eq!(summary.heap.max_heap_bytes, Some(268_435_456));
+        assert_eq!(summary.heap.gc_summary_events, 2);
+        assert_eq!(summary.heap.before_gc_last, Some(14_751_568));
+        assert_eq!(summary.heap.after_gc_last, Some(11_974_768));
+        assert_eq!(summary.heap.memory_series.len(), 2);
+        assert_eq!(summary.heap.gc_series.len(), 2);
+        assert!(summary.heap.memory_series[0].ts_ns.is_some());
+        assert_eq!(summary.heap.memory_series[0].used, 14_751_568);
+        assert_eq!(summary.heap.gc_series[0].when, "Before GC");
+        assert_eq!(summary.heap.gc_series[1].when, "After GC");
+        assert_eq!(summary.heap.old_object_events, 1);
+        assert_eq!(summary.heap.old_objects[0].object_class, "com.example.Leak");
+        assert_eq!(summary.heap.old_objects[0].object_size, 262_160);
+        assert_eq!(summary.heap.old_objects[0].age_ns, Some(4_269_264_742));
+        assert!(summary.heap.old_objects[0]
+            .stack
+            .as_deref()
+            .unwrap()
+            .contains("com.example.Leak.retain:42"));
+
+        let json = summary.to_json();
+        assert_eq!(json["heap"]["available"], true);
+        assert_eq!(
+            json["heap"]["old_object_samples"]["top"][0]["class"],
+            "com.example.Leak"
+        );
+        assert_eq!(
+            json["heap"]["old_object_samples"]["top"][0]["object_size"],
+            262_160
+        );
+        assert_eq!(json["heap"]["memory_series"].as_array().unwrap().len(), 2);
+        assert_eq!(json["heap"]["gc_series"].as_array().unwrap().len(), 2);
+        assert_eq!(json["heap"]["memory_series"][0]["used"], 14_751_568);
     }
 
     #[test]
@@ -3070,6 +3956,12 @@ mod tests {
                 "+jdk.ExecutionSample#enabled=true".into(),
                 "+jdk.ExecutionSample#period=10ms".into(),
             ],
+            custom_events_requested: Vec::new(),
+            custom_events_available: false,
+            custom_events_reason: Some("no custom JFR events requested".into()),
+            custom_pairs_requested: Vec::new(),
+            custom_pairs_available: false,
+            custom_pairs_reason: Some("no custom JFR pairs requested".into()),
             jdk_versions: BTreeMap::from([(7, 25)]),
         };
         let json = capture.to_json();

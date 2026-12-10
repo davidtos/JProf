@@ -13,16 +13,18 @@ use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
 use jprof_bpf::collector::{capture, ProbeConfig, MAX_CAPTURE_SECS};
 use jprof_common::{
-    c2c_config_value, capture_c2c, create_session_at, detect_c2c_availability, diff_sessions,
-    expand_process_group, finish_session, insert_custom_probe_rows, insert_folded_stacks,
-    insert_handoff_latency, insert_methods, insert_uring_histograms, insert_uring_outliers,
-    load_c2c_hotspots, load_custom_probe_histograms, load_custom_probe_latency,
-    load_custom_probe_outliers, load_custom_probes, load_env_snapshot, load_folded_stacks,
-    load_handoff_latency, load_pmu_window, load_session, mono_now_ns, normalize_target_pids,
-    open_db, persist_pmu_window, replace_c2c_hotspots, require_alive, session_target_pids,
-    update_session_c2c_config, wall_iso8601_now, CustomProbeSpec, EnvSnapshot, JfrCapture,
-    JfrSession, PmuSession, SessionRecord, DEFAULT_C2C_CAPTURE_SECS, MAX_C2C_CAPTURE_SECS,
-    MAX_CUSTOM_PROBES, MAX_JFR_METHODS,
+    annotate_mappings, build_syscall_probe_specs, c2c_config_value, capture_c2c, create_session_at,
+    detect_c2c_availability, diff_sessions, expand_process_group, finish_session,
+    insert_custom_probe_rows, insert_folded_stacks, insert_handoff_latency, insert_methods,
+    insert_uring_histograms, insert_uring_outliers, load_c2c_hotspots,
+    load_custom_probe_histograms, load_custom_probe_latency, load_custom_probe_outliers,
+    load_custom_probes, load_env_snapshot, load_folded_stacks, load_handoff_latency,
+    load_pmu_window, load_session, mono_now_ns, normalize_jfr_event_names,
+    normalize_jfr_pair_specs, normalize_target_pids, open_db, persist_pmu_window,
+    replace_c2c_hotspots, require_alive, session_target_pids, update_session_c2c_config,
+    wall_iso8601_now, CustomProbeSpec, EnvSnapshot, JfrCapture, JfrPairSpec, JfrSession,
+    PmuSession, SessionRecord, DEFAULT_C2C_CAPTURE_SECS, MAX_C2C_CAPTURE_SECS, MAX_CUSTOM_PROBES,
+    MAX_JFR_METHODS, MAX_JFR_PAIR_SPECS,
 };
 use jprof_daemon::pipeline::{
     build_custom_probe_rows, build_folded_rows, build_handoff_rows, build_uring_histogram_rows,
@@ -167,6 +169,18 @@ struct RecordArgs {
     #[arg(long = "jfr-method", action = clap::ArgAction::Append, value_name = "CLASS::METHOD")]
     jfr_methods: Vec<String>,
 
+    /// Arbitrary JFR event type to capture and aggregate, e.g.
+    /// --jfr-event com.example.QueueEnqueue (repeatable, at most 16).
+    /// Requires --jfr. No event-specific fields are assumed.
+    #[arg(long = "jfr-event", action = clap::ArgAction::Append, value_name = "EVENT")]
+    jfr_events: Vec<String>,
+
+    /// JSON file with start/end JFR pairing specs (array, or an object with a
+    /// `pairs` array). Requires --jfr. Pairing events are added to the
+    /// custom-event capture automatically.
+    #[arg(long = "jfr-pair-spec", action = clap::ArgAction::Append, value_name = "PATH")]
+    jfr_pair_spec: Vec<PathBuf>,
+
     /// Attach io_uring tracepoints and aggregate completion latency.
     #[arg(long)]
     uring: bool,
@@ -183,6 +197,19 @@ struct RecordArgs {
     /// `probes` array). Repeatable; all files are concatenated.
     #[arg(long = "probe-spec", action = clap::ArgAction::Append, value_name = "PATH")]
     probe_spec: Vec<PathBuf>,
+
+    /// Built-in syscall latency profile, e.g. --syscall futex --syscall
+    /// clock_gettime (repeatable, at most 16).
+    #[arg(long = "syscall", action = clap::ArgAction::Append, value_name = "NAME")]
+    syscalls: Vec<String>,
+
+    /// Capture stacks for syscall enter/exit probes (default off).
+    #[arg(long)]
+    syscall_stacks: bool,
+
+    /// Syscall outlier threshold in microseconds (default 10; 0 disables).
+    #[arg(long, default_value_t = 10)]
+    syscall_threshold_us: u64,
 }
 
 #[derive(Debug, Args)]
@@ -396,8 +423,28 @@ fn run_record(args: RecordArgs) -> Result<()> {
             bail!("invalid --jfr-method {method:?}: must be non-empty and must not contain ';'");
         }
     }
+    if !args.jfr_events.is_empty() && !args.jfr {
+        bail!("--jfr-event requires --jfr");
+    }
+    let jfr_events = normalize_jfr_event_names(&args.jfr_events)?;
+    let jfr_pairs = load_jfr_pair_specs(&args.jfr_pair_spec)?;
+    if !jfr_pairs.is_empty() && !args.jfr {
+        bail!("--jfr-pair-spec requires --jfr");
+    }
+    let jfr_pairs = normalize_jfr_pair_specs(&jfr_pairs)?;
 
-    let custom_probes = load_custom_probe_specs(&args.probe_spec)?;
+    let mut custom_probes = load_custom_probe_specs(&args.probe_spec)?;
+    custom_probes.extend(build_syscall_probe_specs(
+        &args.syscalls,
+        args.syscall_stacks,
+        args.syscall_threshold_us.saturating_mul(1_000),
+    )?);
+    if custom_probes.len() > MAX_CUSTOM_PROBES {
+        bail!(
+            "custom probes + syscall probes have {} entries; at most {MAX_CUSTOM_PROBES} are allowed",
+            custom_probes.len()
+        );
+    }
     let config = ProbeConfig {
         target_pids: target_pids.clone(),
         sample_hz: args.sample_hz,
@@ -433,6 +480,8 @@ fn run_record(args: RecordArgs) -> Result<()> {
             &target_pids,
             Duration::from_secs(args.duration),
             &args.jfr_methods,
+            &jfr_events,
+            &jfr_pairs,
         ))
     } else {
         None
@@ -474,6 +523,9 @@ fn run_record(args: RecordArgs) -> Result<()> {
         "enable_futex": config.enable_futex,
         "enable_jfr": args.jfr,
         "jfr_methods": args.jfr_methods,
+        "jfr_events": jfr_events,
+        "jfr_pairs": jfr_pairs,
+        "syscalls": args.syscalls,
         "tids": args.tids,
         "uring_min_latency_us": config.uring_min_latency_us,
         "io_uring_summary": uring_summary,
@@ -567,6 +619,28 @@ fn run_record(args: RecordArgs) -> Result<()> {
         jfr_capture.summary.pinned.event_count
     );
     println!("jfr_reason: {}", jfr_capture.reason);
+    println!(
+        "jfr_custom_pairs: requested={} available={} matched={}",
+        jfr_capture.custom_pairs_requested.len(),
+        jfr_capture.custom_pairs_available,
+        jfr_capture
+            .summary
+            .custom_pairs
+            .values()
+            .map(|summary| summary.matched)
+            .sum::<u64>()
+    );
+    println!(
+        "jfr_custom_events: requested={} available={} events={}",
+        jfr_capture.custom_events_requested.len(),
+        jfr_capture.custom_events_available,
+        jfr_capture
+            .summary
+            .custom
+            .values()
+            .map(|summary| summary.event_count)
+            .sum::<u64>()
+    );
     println!(
         "futex: waits={} total={:.3} ms rows={} entries={} completions={} skipped={} dropped={}",
         window
@@ -676,6 +750,45 @@ fn run_record(args: RecordArgs) -> Result<()> {
 
 /// Load one or more declarative probe-spec files.  A file may be a JSON array
 /// of probes or an object with a `probes` array.
+fn load_jfr_pair_specs(paths: &[PathBuf]) -> Result<Vec<JfrPairSpec>> {
+    let mut pairs = Vec::new();
+    for path in paths {
+        let text = std::fs::read_to_string(path)
+            .with_context(|| format!("reading JFR pair spec {}", path.display()))?;
+        let value: Value = serde_json::from_str(&text)
+            .with_context(|| format!("parsing JFR pair spec {}", path.display()))?;
+        let array = match value {
+            Value::Array(array) => array,
+            Value::Object(mut object) => object
+                .remove("pairs")
+                .and_then(|value| value.as_array().cloned())
+                .with_context(|| {
+                    format!(
+                        "JFR pair spec {} must be a JSON array or an object with a `pairs` array",
+                        path.display()
+                    )
+                })?,
+            _ => bail!(
+                "JFR pair spec {} must be a JSON array or an object with a `pairs` array",
+                path.display()
+            ),
+        };
+        for spec in array {
+            pairs.push(
+                serde_json::from_value::<JfrPairSpec>(spec)
+                    .with_context(|| format!("parsing a pair in {}", path.display()))?,
+            );
+        }
+    }
+    if pairs.len() > MAX_JFR_PAIR_SPECS {
+        bail!(
+            "{} JFR pairing specs were provided; at most {MAX_JFR_PAIR_SPECS} are allowed",
+            pairs.len()
+        );
+    }
+    Ok(pairs)
+}
+
 fn load_custom_probe_specs(paths: &[PathBuf]) -> Result<Vec<CustomProbeSpec>> {
     let mut probes = Vec::new();
     for path in paths {
@@ -798,6 +911,7 @@ fn run_c2c(args: C2cArgs) -> Result<()> {
         };
         if let Some(capture) = capture.as_mut() {
             annotate_c2c_java_methods(&mut capture.report.hotspots);
+            annotate_mappings(&mut capture.report.hotspots);
         }
         let effective = capture
             .as_ref()
@@ -856,6 +970,7 @@ fn run_c2c(args: C2cArgs) -> Result<()> {
     };
     if let Some(capture) = capture.as_mut() {
         annotate_c2c_java_methods(&mut capture.report.hotspots);
+        annotate_mappings(&mut capture.report.hotspots);
     }
     let effective = capture
         .as_ref()
@@ -1079,6 +1194,29 @@ fn run_summarize(args: SummarizeArgs) -> Result<()> {
     let custom_latency = load_custom_probe_latency(&conn, &args.session, None)?;
     let custom_hist = load_custom_probe_histograms(&conn, &args.session, None)?;
     let custom_outliers = load_custom_probe_outliers(&conn, &args.session, None, 5, 0)?;
+    let syscall_pairs: Vec<_> = custom_latency
+        .iter()
+        .filter(|pair| pair.pair_name.starts_with("syscall_"))
+        .collect();
+    if !syscall_pairs.is_empty() {
+        println!("\n[syscalls] pairs={}", syscall_pairs.len());
+        for pair in syscall_pairs {
+            println!(
+                "syscall={} count={} total={:.3} ms avg={:.3} us p50={:?} ns p99={:?} ns max={:.1} us orphans={} overwrites={} dropped={}",
+                pair.pair_name.strip_prefix("syscall_").unwrap_or(&pair.pair_name),
+                pair.count,
+                pair.total_ns as f64 / 1_000_000.0,
+                if pair.count > 0 { pair.total_ns as f64 / pair.count as f64 / 1_000.0 } else { 0.0 },
+                jprof_common::handoff_percentile_ns(&pair.histogram, 50.0),
+                jprof_common::handoff_percentile_ns(&pair.histogram, 99.0),
+                pair.max_ns as f64 / 1_000.0,
+                pair.orphan_ends,
+                pair.overwrites,
+                pair.dropped_events,
+            );
+        }
+    }
+
     println!(
         "\n[custom_probes] probes={} events={} pairs={} hist_rows={} outliers={}",
         custom_probes.len(),
@@ -1293,6 +1431,154 @@ fn run_summarize(args: SummarizeArgs) -> Result<()> {
             );
             if let Some(reason) = pinned.get("reason").and_then(Value::as_str) {
                 println!("[jfr] virtual_thread_pinned_reason: {reason}");
+            }
+        }
+        if let Some(heap) = jfr.get("heap") {
+            println!(
+                "[jfr] heap: available={} max_bytes={:?} used_last={:?} used_min={:?} used_max={:?} after_gc_last={:?}",
+                heap.get("available").and_then(Value::as_bool).unwrap_or(false),
+                heap.get("max_heap_bytes").and_then(Value::as_u64),
+                heap.pointer("/memory_usage/used_last").and_then(Value::as_u64),
+                heap.pointer("/memory_usage/used_min").and_then(Value::as_u64),
+                heap.pointer("/memory_usage/used_max").and_then(Value::as_u64),
+                heap.pointer("/gc_summary/after_gc_last").and_then(Value::as_u64),
+            );
+            if let Some(old) = heap.get("old_object_samples") {
+                println!(
+                    "[jfr] old_object_samples: available={} events={} top_class={} top_size_bytes={}",
+                    old.get("available").and_then(Value::as_bool).unwrap_or(false),
+                    old.get("event_count").and_then(Value::as_u64).unwrap_or(0),
+                    old.pointer("/top/0/class").and_then(Value::as_str).unwrap_or("<none>"),
+                    old.pointer("/top/0/object_size").and_then(Value::as_u64).unwrap_or(0),
+                );
+            }
+            if let Some(series) = heap.get("memory_series").and_then(Value::as_array) {
+                for point in series.iter().rev().take(5).rev() {
+                    println!(
+                        "[jfr] heap_point: time={} used_mib={:.3} committed={:?} max={:?}",
+                        point
+                            .get("start_time")
+                            .and_then(Value::as_str)
+                            .unwrap_or("<unknown>"),
+                        point.get("used_mib").and_then(Value::as_f64).unwrap_or(0.0),
+                        point.get("committed").and_then(Value::as_u64),
+                        point.get("max").and_then(Value::as_u64),
+                    );
+                }
+            }
+            if let Some(series) = heap.get("gc_series").and_then(Value::as_array) {
+                for point in series.iter().rev().take(5).rev() {
+                    println!(
+                        "[jfr] gc_point: time={} when={} used_mib={:.3}",
+                        point
+                            .get("start_time")
+                            .and_then(Value::as_str)
+                            .unwrap_or("<unknown>"),
+                        point
+                            .get("when")
+                            .and_then(Value::as_str)
+                            .unwrap_or("<unknown>"),
+                        point
+                            .get("heap_used_mib")
+                            .and_then(Value::as_f64)
+                            .unwrap_or(0.0),
+                    );
+                }
+            }
+            if let Some(reason) = heap.get("reason").and_then(Value::as_str) {
+                println!("[jfr] heap_reason: {reason}");
+            }
+        }
+        if let Some(pairs) = jfr.get("custom_pairs") {
+            let pair_map = pairs
+                .get("pairs")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            println!(
+                "[jfr] custom_pairs: available={} requested={} specs={}",
+                pairs
+                    .get("available")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                pairs
+                    .get("requested")
+                    .and_then(Value::as_array)
+                    .map(|values| values.len())
+                    .unwrap_or(0),
+                pair_map.len()
+            );
+            for (name, summary) in pair_map.iter().take(8) {
+                println!(
+                    "[jfr] custom_pair: {name} matched={} unmatched_starts={} unmatched_ends={} p50_us={:?} p99_us={:?} max_us={:?}",
+                    summary.get("matched").and_then(Value::as_u64).unwrap_or(0),
+                    summary
+                        .get("unmatched_starts")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0),
+                    summary
+                        .get("unmatched_ends")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0),
+                    summary.get("p50_us").and_then(Value::as_f64),
+                    summary.get("p99_us").and_then(Value::as_f64),
+                    summary.get("max_us").and_then(Value::as_f64),
+                );
+            }
+            if let Some(reason) = pairs.get("reason").and_then(Value::as_str) {
+                println!("[jfr] custom_pairs_reason: {reason}");
+            }
+        }
+        if let Some(custom) = jfr.get("custom_events") {
+            let event_types = custom
+                .get("event_types")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            let total_events: u64 = event_types
+                .values()
+                .map(|summary| {
+                    summary
+                        .get("event_count")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0)
+                })
+                .sum();
+            println!(
+                "[jfr] custom_events: available={} requested={} event_types={} events={}",
+                custom
+                    .get("available")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                custom
+                    .get("requested")
+                    .and_then(Value::as_array)
+                    .map(|values| values.len())
+                    .unwrap_or(0),
+                event_types.len(),
+                total_events
+            );
+            for (event, summary) in event_types.iter().take(8) {
+                let fields = summary
+                    .get("fields")
+                    .and_then(Value::as_object)
+                    .map(|fields| fields.len())
+                    .unwrap_or(0);
+                println!(
+                    "[jfr] custom_event: {event} events={} fields={} truncated={}",
+                    summary
+                        .get("event_count")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0),
+                    fields,
+                    summary
+                        .get("events_truncated")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                );
+            }
+            if let Some(reason) = custom.get("reason").and_then(Value::as_str) {
+                println!("[jfr] custom_events_reason: {reason}");
             }
         }
         if let Some(reason) = jfr.pointer("/method_timing/reason").and_then(Value::as_str) {

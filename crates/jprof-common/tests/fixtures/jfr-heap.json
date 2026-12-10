@@ -1,0 +1,76 @@
+{
+  "recording": {
+    "events": [
+      {
+        "type": "jdk.GCHeapConfiguration",
+        "values": {
+          "startTime": "2026-12-10T13:37:09.984614198+01:00",
+          "duration": "PT0S",
+          "minSize": 8388608,
+          "maxSize": 268435456,
+          "initialSize": 245366784
+        }
+      },
+      {
+        "type": "jdk.GCHeapMemoryUsage",
+        "values": {
+          "startTime": "2026-12-10T13:37:09.981840520+01:00",
+          "duration": "PT0S",
+          "used": 14751568,
+          "committed": 38797312,
+          "max": 268435456
+        }
+      },
+      {
+        "type": "jdk.GCHeapMemoryUsage",
+        "values": {
+          "startTime": "2026-12-10T13:37:14.256732169+01:00",
+          "duration": "PT0S",
+          "used": 11974768,
+          "committed": 38797312,
+          "max": 268435456
+        }
+      },
+      {
+        "type": "jdk.GCHeapSummary",
+        "values": {
+          "startTime": "2026-12-10T13:37:12.114638672+01:00",
+          "duration": "PT0S",
+          "gcId": 2,
+          "when": "Before GC",
+          "heapUsed": 14751568
+        }
+      },
+      {
+        "type": "jdk.GCHeapSummary",
+        "values": {
+          "startTime": "2026-12-10T13:37:12.124491365+01:00",
+          "duration": "PT0S",
+          "gcId": 2,
+          "when": "After GC",
+          "heapUsed": 11974768
+        }
+      },
+      {
+        "type": "jdk.OldObjectSample",
+        "values": {
+          "startTime": "2026-12-10T13:37:14.256684117+01:00",
+          "duration": "PT0S",
+          "allocationTime": "2026-12-10T13:37:09.987419375+01:00",
+          "objectSize": 262160,
+          "objectAge": "PT4.269264742S",
+          "lastKnownHeapUsage": 11605840,
+          "arrayElements": 65536,
+          "object": {"type": {"name": "com/example/Leak"}},
+          "stackTrace": {
+            "truncated": false,
+            "frames": [
+              {"method": {"type": {"name": "com/example/Leak"}, "name": "retain"}, "lineNumber": 42, "type": "JIT compiled"},
+              {"method": {"type": {"name": "com/example/Leak"}, "name": "main"}, "lineNumber": 17, "type": "Interpreted"}
+            ]
+          }
+        }
+      }
+    ]
+  }
+}

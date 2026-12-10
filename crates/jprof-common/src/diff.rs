@@ -13,10 +13,13 @@
 //! * differential folded stacks compare each stack's *percentage share* of
 //!   its kind's population, not raw sample counts.
 
+use std::collections::BTreeMap;
+
 use anyhow::{bail, Context, Result};
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
 
+use crate::handoff::{load_handoff_latency, percentile_ns, HandoffLatencyRow, HANDOFF_BUCKETS};
 use crate::session::load_session;
 use crate::uring::{
     async_wq_fallback_count, histogram_total, load_uring_histograms, percentile_us,
@@ -48,7 +51,7 @@ impl Kpi {
             _ => None,
         };
         let delta_pct = match (self.baseline, self.candidate) {
-            (Some(b), Some(c)) if b == 0.0 => {
+            (Some(0.0), Some(c)) => {
                 if c == 0.0 {
                     Some(0.0)
                 } else {
@@ -103,6 +106,11 @@ pub fn diff_sessions(
     let candidate = SessionKpis::load(conn, candidate_id)?;
 
     let stacks = differential_stacks(conn, baseline_id, candidate_id, kind, min_delta_pct)?;
+    let futex = futex_block(&baseline, &candidate);
+    let handoffs = handoff_block(&baseline, &candidate);
+    let custom_events = custom_events_block(&baseline, &candidate);
+    let custom_pairs = custom_pairs_block(&baseline, &candidate);
+    let c2c = c2c_block(&baseline, &candidate);
 
     Ok(json!({
         "baseline_id": baseline_id,
@@ -130,6 +138,13 @@ pub fn diff_sessions(
             "baseline_completions": baseline.uring_completions,
             "candidate_completions": candidate.uring_completions,
         },
+        "futex": futex,
+        "handoffs": handoffs,
+        "jfr": {
+            "custom_events": custom_events,
+            "custom_pairs": custom_pairs,
+        },
+        "c2c": c2c,
         "stacks": stacks,
     }))
 }
@@ -144,6 +159,53 @@ impl Kpi {
 }
 
 #[derive(Debug, Clone, Default)]
+struct HandoffAggregate {
+    task_pairs: u64,
+    hops: u64,
+    histogram: Vec<i64>,
+    max_ns: u64,
+}
+
+impl HandoffAggregate {
+    fn add(&mut self, row: &HandoffLatencyRow) {
+        self.task_pairs = self.task_pairs.saturating_add(1);
+        self.hops = self.hops.saturating_add(row.count.max(0) as u64);
+        self.max_ns = self.max_ns.max(row.max_ns.max(0) as u64);
+        if self.histogram.len() != HANDOFF_BUCKETS {
+            self.histogram = vec![0; HANDOFF_BUCKETS];
+        }
+        for (index, count) in row.histogram.iter().enumerate() {
+            if let Some(target) = self.histogram.get_mut(index) {
+                *target = target.saturating_add(*count);
+            }
+        }
+    }
+
+    fn p50_us(&self) -> Option<f64> {
+        percentile_ns(&self.histogram, 50.0).map(|ns| ns.min(self.max_ns as f64) / 1_000.0)
+    }
+
+    fn p99_us(&self) -> Option<f64> {
+        percentile_ns(&self.histogram, 99.0).map(|ns| ns.min(self.max_ns as f64) / 1_000.0)
+    }
+
+    fn max_us(&self) -> Option<f64> {
+        (self.hops > 0).then_some(self.max_ns as f64 / 1_000.0)
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct CustomPairKpis {
+    matched: f64,
+    p50_us: Option<f64>,
+    p99_us: Option<f64>,
+    max_us: Option<f64>,
+    unmatched_starts: f64,
+    unmatched_ends: f64,
+    inflight_overflow: f64,
+}
+
+#[derive(Debug, Clone, Default)]
 struct SessionKpis {
     cpu_samples: f64,
     cpu_total_ms: f64,
@@ -155,6 +217,16 @@ struct SessionKpis {
     io_wq_fallbacks: i64,
     ipc: Option<f64>,
     dropped_events: i64,
+    futex_waits: Option<f64>,
+    futex_total_ms: Option<f64>,
+    handoffs: HandoffAggregate,
+    cross_process_handoffs: HandoffAggregate,
+    custom_events: BTreeMap<String, u64>,
+    custom_pairs: BTreeMap<String, CustomPairKpis>,
+    c2c_available: bool,
+    c2c_rows: i64,
+    c2c_local_hitm: i64,
+    c2c_remote_hitm: i64,
 }
 
 impl SessionKpis {
@@ -164,6 +236,12 @@ impl SessionKpis {
         let (off_cpu_waits, off_cpu_total_ns) = folded_totals(conn, session_id, "off_cpu")?;
         let histogram = load_uring_histograms(conn, session_id)?;
         let ipc = ipc_for_session(conn, session_id)?;
+        let config: Value = serde_json::from_str(&session.config_json).unwrap_or(Value::Null);
+        let (futex_waits, futex_total_ms) = futex_kpis(&config);
+        let (custom_events, custom_pairs) = custom_kpis(&config);
+        let (handoffs, cross_process_handoffs) = handoff_kpis(conn, session_id)?;
+        let (c2c_available, c2c_rows, c2c_local_hitm, c2c_remote_hitm) =
+            c2c_kpis(conn, session_id, &config)?;
         Ok(Self {
             cpu_samples: cpu_samples as f64,
             cpu_total_ms: cpu_total_ns as f64 / 1_000_000.0,
@@ -175,6 +253,16 @@ impl SessionKpis {
             io_wq_fallbacks: async_wq_fallback_count(&histogram),
             ipc,
             dropped_events: session.dropped_events,
+            futex_waits,
+            futex_total_ms,
+            handoffs,
+            cross_process_handoffs,
+            custom_events,
+            custom_pairs,
+            c2c_available,
+            c2c_rows,
+            c2c_local_hitm,
+            c2c_remote_hitm,
         })
     }
 }
@@ -209,6 +297,287 @@ fn ipc_for_session(conn: &Connection, session_id: &str) -> Result<Option<f64>> {
     }
 }
 
+fn handoff_aggregate_json(aggregate: &HandoffAggregate) -> Value {
+    json!({
+        "task_pairs": aggregate.task_pairs,
+        "hops": aggregate.hops,
+        "p50_us": aggregate.p50_us(),
+        "p99_us": aggregate.p99_us(),
+        "max_us": aggregate.max_us(),
+    })
+}
+
+fn handoff_block(baseline: &SessionKpis, candidate: &SessionKpis) -> Value {
+    json!({
+        "all": {
+            "task_pairs": Kpi::both(
+                baseline.handoffs.task_pairs as f64,
+                candidate.handoffs.task_pairs as f64,
+            ).to_json(),
+            "hops": Kpi::both(
+                baseline.handoffs.hops as f64,
+                candidate.handoffs.hops as f64,
+            ).to_json(),
+            "p50_us": Kpi::optional(
+                baseline.handoffs.p50_us(),
+                candidate.handoffs.p50_us(),
+            ).to_json(),
+            "p99_us": Kpi::optional(
+                baseline.handoffs.p99_us(),
+                candidate.handoffs.p99_us(),
+            ).to_json(),
+            "max_us": Kpi::optional(
+                baseline.handoffs.max_us(),
+                candidate.handoffs.max_us(),
+            ).to_json(),
+        },
+        "cross_process": {
+            "task_pairs": Kpi::both(
+                baseline.cross_process_handoffs.task_pairs as f64,
+                candidate.cross_process_handoffs.task_pairs as f64,
+            ).to_json(),
+            "hops": Kpi::both(
+                baseline.cross_process_handoffs.hops as f64,
+                candidate.cross_process_handoffs.hops as f64,
+            ).to_json(),
+            "p50_us": Kpi::optional(
+                baseline.cross_process_handoffs.p50_us(),
+                candidate.cross_process_handoffs.p50_us(),
+            ).to_json(),
+            "p99_us": Kpi::optional(
+                baseline.cross_process_handoffs.p99_us(),
+                candidate.cross_process_handoffs.p99_us(),
+            ).to_json(),
+            "max_us": Kpi::optional(
+                baseline.cross_process_handoffs.max_us(),
+                candidate.cross_process_handoffs.max_us(),
+            ).to_json(),
+        },
+        "baseline_aggregate": handoff_aggregate_json(&baseline.handoffs),
+        "candidate_aggregate": handoff_aggregate_json(&candidate.handoffs),
+        "note": "wakeup->switch scheduler handoff; cross_process excludes JVM-internal pairs. This is not queue residence.",
+    })
+}
+
+fn custom_events_block(baseline: &SessionKpis, candidate: &SessionKpis) -> Value {
+    let mut names: Vec<&String> = baseline
+        .custom_events
+        .keys()
+        .chain(candidate.custom_events.keys())
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    let mut event_types = serde_json::Map::new();
+    for name in names {
+        let baseline_count = baseline.custom_events.get(name).copied().unwrap_or(0) as f64;
+        let candidate_count = candidate.custom_events.get(name).copied().unwrap_or(0) as f64;
+        event_types.insert(
+            name.clone(),
+            json!({
+                "events": Kpi::both(baseline_count, candidate_count).to_json(),
+            }),
+        );
+    }
+    let baseline_total: u64 = baseline.custom_events.values().copied().sum();
+    let candidate_total: u64 = candidate.custom_events.values().copied().sum();
+    json!({
+        "baseline_total_events": baseline_total,
+        "candidate_total_events": candidate_total,
+        "total_events": Kpi::both(
+            baseline_total as f64,
+            candidate_total as f64,
+        ).to_json(),
+        "event_types": event_types,
+        "note": "custom_events counts come from sessions.config_json.jfr.custom_events; a type absent from one session is compared as zero.",
+    })
+}
+
+fn custom_pairs_block(baseline: &SessionKpis, candidate: &SessionKpis) -> Value {
+    let mut names: Vec<&String> = baseline
+        .custom_pairs
+        .keys()
+        .chain(candidate.custom_pairs.keys())
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    let mut pairs = serde_json::Map::new();
+    for name in names {
+        let baseline_pair = baseline.custom_pairs.get(name);
+        let candidate_pair = candidate.custom_pairs.get(name);
+        pairs.insert(
+            name.clone(),
+            json!({
+                "matched": Kpi::both(
+                    baseline_pair.map_or(0.0, |pair| pair.matched),
+                    candidate_pair.map_or(0.0, |pair| pair.matched),
+                ).to_json(),
+                "p50_us": Kpi::optional(
+                    baseline_pair.and_then(|pair| pair.p50_us),
+                    candidate_pair.and_then(|pair| pair.p50_us),
+                ).to_json(),
+                "p99_us": Kpi::optional(
+                    baseline_pair.and_then(|pair| pair.p99_us),
+                    candidate_pair.and_then(|pair| pair.p99_us),
+                ).to_json(),
+                "max_us": Kpi::optional(
+                    baseline_pair.and_then(|pair| pair.max_us),
+                    candidate_pair.and_then(|pair| pair.max_us),
+                ).to_json(),
+                "unmatched_starts": Kpi::both(
+                    baseline_pair.map_or(0.0, |pair| pair.unmatched_starts),
+                    candidate_pair.map_or(0.0, |pair| pair.unmatched_starts),
+                ).to_json(),
+                "unmatched_ends": Kpi::both(
+                    baseline_pair.map_or(0.0, |pair| pair.unmatched_ends),
+                    candidate_pair.map_or(0.0, |pair| pair.unmatched_ends),
+                ).to_json(),
+                "inflight_overflow": Kpi::both(
+                    baseline_pair.map_or(0.0, |pair| pair.inflight_overflow),
+                    candidate_pair.map_or(0.0, |pair| pair.inflight_overflow),
+                ).to_json(),
+            }),
+        );
+    }
+    json!({
+        "baseline_pairs": baseline.custom_pairs.keys().collect::<Vec<_>>(),
+        "candidate_pairs": candidate.custom_pairs.keys().collect::<Vec<_>>(),
+        "pairs": pairs,
+        "note": "custom_pairs residence comes from sessions.config_json.jfr.custom_pairs; latency is the application's start/end interval, not scheduler handoff.",
+    })
+}
+
+fn c2c_block(baseline: &SessionKpis, candidate: &SessionKpis) -> Value {
+    let kpi = |b: i64, c: i64, b_available: bool, c_available: bool| {
+        Kpi::optional(
+            b_available.then_some(b as f64),
+            c_available.then_some(c as f64),
+        )
+        .to_json()
+    };
+    json!({
+        "baseline_available": baseline.c2c_available,
+        "candidate_available": candidate.c2c_available,
+        "rows": kpi(
+            baseline.c2c_rows,
+            candidate.c2c_rows,
+            baseline.c2c_available,
+            candidate.c2c_available,
+        ),
+        "local_hitm": kpi(
+            baseline.c2c_local_hitm,
+            candidate.c2c_local_hitm,
+            baseline.c2c_available,
+            candidate.c2c_available,
+        ),
+        "remote_hitm": kpi(
+            baseline.c2c_remote_hitm,
+            candidate.c2c_remote_hitm,
+            baseline.c2c_available,
+            candidate.c2c_available,
+        ),
+        "note": "c2c HITM counts are sampled; null means perf c2c was unavailable, not zero.",
+    })
+}
+
+fn futex_block(baseline: &SessionKpis, candidate: &SessionKpis) -> Value {
+    json!({
+        "waits": Kpi::optional(baseline.futex_waits, candidate.futex_waits).to_json(),
+        "total_ms": Kpi::optional(baseline.futex_total_ms, candidate.futex_total_ms).to_json(),
+        "note": "futex waits/time from sessions.config_json.futex; null means futex tracking was disabled or unavailable.",
+    })
+}
+
+fn futex_kpis(config: &Value) -> (Option<f64>, Option<f64>) {
+    let Some(futex) = config.get("futex") else {
+        return (None, None);
+    };
+    let waits = futex.get("count").and_then(Value::as_u64).map(|v| v as f64);
+    let total_ms = futex
+        .get("total_ns")
+        .and_then(Value::as_u64)
+        .map(|ns| ns as f64 / 1_000_000.0);
+    (waits, total_ms)
+}
+
+fn custom_kpis(config: &Value) -> (BTreeMap<String, u64>, BTreeMap<String, CustomPairKpis>) {
+    let mut events = BTreeMap::new();
+    if let Some(event_types) = config
+        .pointer("/jfr/custom_events/event_types")
+        .and_then(Value::as_object)
+    {
+        for (name, summary) in event_types {
+            let count = summary
+                .get("event_count")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            events.insert(name.clone(), count);
+        }
+    }
+
+    let mut pairs = BTreeMap::new();
+    if let Some(pair_map) = config
+        .pointer("/jfr/custom_pairs/pairs")
+        .and_then(Value::as_object)
+    {
+        for (name, summary) in pair_map {
+            pairs.insert(
+                name.clone(),
+                CustomPairKpis {
+                    matched: summary.get("matched").and_then(Value::as_u64).unwrap_or(0) as f64,
+                    p50_us: summary.get("p50_us").and_then(Value::as_f64),
+                    p99_us: summary.get("p99_us").and_then(Value::as_f64),
+                    max_us: summary.get("max_us").and_then(Value::as_f64),
+                    unmatched_starts: summary
+                        .get("unmatched_starts")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0) as f64,
+                    unmatched_ends: summary
+                        .get("unmatched_ends")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0) as f64,
+                    inflight_overflow: summary
+                        .get("inflight_overflow")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0) as f64,
+                },
+            );
+        }
+    }
+    (events, pairs)
+}
+
+fn handoff_kpis(
+    conn: &Connection,
+    session_id: &str,
+) -> Result<(HandoffAggregate, HandoffAggregate)> {
+    let rows = load_handoff_latency(conn, session_id, 100_000)?;
+    let mut all = HandoffAggregate::default();
+    let mut cross_process = HandoffAggregate::default();
+    for row in &rows {
+        all.add(row);
+        if row.producer_tgid != row.consumer_tgid {
+            cross_process.add(row);
+        }
+    }
+    Ok((all, cross_process))
+}
+
+fn c2c_kpis(conn: &Connection, session_id: &str, config: &Value) -> Result<(bool, i64, i64, i64)> {
+    let (rows, local_hitm, remote_hitm): (i64, i64, i64) = conn
+        .query_row(
+            "SELECT COUNT(*), COALESCE(SUM(local_hitm), 0), COALESCE(SUM(remote_hitm), 0)
+             FROM c2c_hotspots WHERE session_id = ?1",
+            params![session_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .with_context(|| format!("summing c2c hotspots for {session_id}"))?;
+    let available = config
+        .pointer("/c2c/available")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    Ok((available, rows, local_hitm, remote_hitm))
+}
+
 fn differential_stacks(
     conn: &Connection,
     baseline_id: &str,
@@ -218,8 +587,8 @@ fn differential_stacks(
 ) -> Result<Value> {
     let baseline = stack_counts(conn, baseline_id, kind)?;
     let candidate = stack_counts(conn, candidate_id, kind)?;
-    let baseline_total: i64 = baseline.iter().map(|(_, count)| count).sum();
-    let candidate_total: i64 = candidate.iter().map(|(_, count)| count).sum();
+    let baseline_total: i64 = baseline.values().sum();
+    let candidate_total: i64 = candidate.values().sum();
 
     let mut stack_names: Vec<&String> = baseline.keys().chain(candidate.keys()).collect();
     stack_names.sort_unstable();
@@ -298,8 +667,10 @@ fn stack_counts(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::c2c::{insert_c2c_hotspots, C2cHotspotRow};
     use crate::db::init_schema;
     use crate::env::EnvSnapshot;
+    use crate::handoff::{bucket_index, insert_handoff_latency};
     use crate::session::{create_session, finish_session, insert_folded_stacks, FoldedStackRow};
     use crate::uring::{insert_uring_histograms, UringHistogramRow};
 
@@ -392,6 +763,160 @@ mod tests {
         (conn, baseline, candidate)
     }
 
+    fn seed_extras(
+        conn: &mut Connection,
+        session_id: &str,
+        config: Value,
+        handoffs: &[HandoffLatencyRow],
+        c2c: &[C2cHotspotRow],
+    ) {
+        conn.execute(
+            "UPDATE sessions SET config_json = ?1 WHERE id = ?2",
+            params![config.to_string(), session_id],
+        )
+        .unwrap();
+        insert_handoff_latency(conn, session_id, handoffs).unwrap();
+        insert_c2c_hotspots(conn, session_id, c2c).unwrap();
+    }
+
+    fn handoff_row(
+        producer_tgid: i64,
+        consumer_tgid: i64,
+        count: i64,
+        bucket: usize,
+    ) -> HandoffLatencyRow {
+        let mut histogram = vec![0i64; HANDOFF_BUCKETS];
+        histogram[bucket] = count;
+        HandoffLatencyRow {
+            producer_tgid,
+            consumer_tgid,
+            producer_tid: producer_tgid + 1,
+            consumer_tid: consumer_tgid + 1,
+            count,
+            total_ns: count * 10_000,
+            max_ns: 20_000,
+            histogram,
+        }
+    }
+
+    fn hotspot(local: i64, remote: i64) -> C2cHotspotRow {
+        C2cHotspotRow {
+            cacheline: 0x1000,
+            pid: Some(1),
+            tid: Some(2),
+            symbol: Some("test".into()),
+            module: Some("test".into()),
+            code_addr: None,
+            java_method: None,
+            local_hitm: local,
+            remote_hitm: remote,
+            loads: None,
+            stores: None,
+            source: "test".into(),
+            mapping: None,
+            mapping_offset: None,
+        }
+    }
+
+    #[test]
+    fn diff_includes_futex_handoffs_custom_jfr_and_c2c() {
+        let (mut conn, baseline, candidate) = db();
+        let baseline_config = json!({
+            "command": "test",
+            "futex": {"count": 100, "total_ns": 1_000_000_000u64},
+            "c2c": {"available": true},
+            "jfr": {
+                "custom_events": {"event_types": {
+                    "com.example.Start": {"event_count": 10},
+                    "com.example.End": {"event_count": 10}
+                }},
+                "custom_pairs": {"pairs": {"ring": {
+                    "matched": 10, "p50_us": 100.0, "p99_us": 200.0, "max_us": 250.0,
+                    "unmatched_starts": 1, "unmatched_ends": 0, "inflight_overflow": 0
+                }}}
+            }
+        });
+        let candidate_config = json!({
+            "command": "test",
+            "futex": {"count": 50, "total_ns": 500_000_000u64},
+            "c2c": {"available": true},
+            "jfr": {
+                "custom_events": {"event_types": {
+                    "com.example.Start": {"event_count": 20},
+                    "com.example.End": {"event_count": 20}
+                }},
+                "custom_pairs": {"pairs": {"ring": {
+                    "matched": 20, "p50_us": 50.0, "p99_us": 75.0, "max_us": 100.0,
+                    "unmatched_starts": 0, "unmatched_ends": 2, "inflight_overflow": 1
+                }}}
+            }
+        });
+        let bucket = bucket_index(10_000);
+        seed_extras(
+            &mut conn,
+            &baseline,
+            baseline_config,
+            &[
+                handoff_row(10, 20, 10, bucket),
+                handoff_row(10, 10, 5, bucket),
+            ],
+            &[hotspot(2, 3)],
+        );
+        seed_extras(
+            &mut conn,
+            &candidate,
+            candidate_config,
+            &[
+                handoff_row(10, 20, 20, bucket),
+                handoff_row(10, 10, 5, bucket),
+            ],
+            &[hotspot(1, 1)],
+        );
+
+        let report = diff_sessions(&conn, &baseline, &candidate, None, None).unwrap();
+        assert_eq!(report["futex"]["waits"]["baseline"], 100.0);
+        assert_eq!(report["futex"]["waits"]["candidate"], 50.0);
+        assert_eq!(report["futex"]["waits"]["delta"], -50.0);
+        assert_eq!(
+            report["handoffs"]["cross_process"]["hops"]["baseline"],
+            10.0
+        );
+        assert_eq!(
+            report["handoffs"]["cross_process"]["hops"]["candidate"],
+            20.0
+        );
+        assert_eq!(report["handoffs"]["all"]["hops"]["baseline"], 15.0);
+        assert!(
+            report["handoffs"]["cross_process"]["p50_us"]["baseline"]
+                .as_f64()
+                .unwrap()
+                > 0.0
+        );
+        assert_eq!(
+            report["jfr"]["custom_events"]["total_events"]["baseline"],
+            20.0
+        );
+        assert_eq!(
+            report["jfr"]["custom_events"]["total_events"]["candidate"],
+            40.0
+        );
+        assert_eq!(
+            report["jfr"]["custom_pairs"]["pairs"]["ring"]["matched"]["delta"],
+            10.0
+        );
+        assert_eq!(
+            report["jfr"]["custom_pairs"]["pairs"]["ring"]["p50_us"]["delta"],
+            -50.0
+        );
+        assert_eq!(
+            report["jfr"]["custom_pairs"]["pairs"]["ring"]["unmatched_ends"]["delta"],
+            2.0
+        );
+        assert_eq!(report["c2c"]["remote_hitm"]["baseline"], 3.0);
+        assert_eq!(report["c2c"]["remote_hitm"]["candidate"], 1.0);
+        assert_eq!(report["c2c"]["remote_hitm"]["delta"], -2.0);
+    }
+
     #[test]
     fn diff_reports_kpis_and_differential_stacks() {
         let (conn, baseline, candidate) = db();
@@ -416,6 +941,14 @@ mod tests {
         );
         assert_eq!(report["kpis"]["ipc"]["baseline"], 1.0);
         assert_eq!(report["kpis"]["ipc"]["candidate"], 2.0);
+        assert_eq!(report["futex"]["waits"]["baseline"], Value::Null);
+        assert_eq!(report["c2c"]["rows"]["baseline"], Value::Null);
+        assert_eq!(report["handoffs"]["all"]["hops"]["baseline"], 0.0);
+        assert_eq!(
+            report["jfr"]["custom_pairs"]["pairs"],
+            json!({}),
+            "no custom pair data must be an empty map, not a fabricated row"
+        );
 
         let positive = report["stacks"]["positive"].as_array().unwrap();
         let negative = report["stacks"]["negative"].as_array().unwrap();

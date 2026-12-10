@@ -5,6 +5,8 @@
 //! messages separated by newlines on stdin/stdout.  All diagnostics go to
 //! stderr so stdout stays a clean protocol stream.
 
+#![recursion_limit = "256"]
+
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -141,7 +143,10 @@ pub fn tool_definitions() -> Value {
                         "maxItems": 32,
                         "description": "Declarative custom probes for the next capture. Supported kinds: uprobe, uretprobe, kprobe, kretprobe, tracepoint, raw_tracepoint, usdt. Each item supplies target fields (binary/symbol/category/event/provider/probe), optional typed args, filters, sample_period, arg_histogram and an optional start/end latency pair. See docs/CUSTOM_PROBES.md.",
                         "items": {"type": "object", "additionalProperties": true}
-                    }
+                    },
+                    "syscalls": {"type": "array", "items": {"type": "string"}, "maxItems": 16, "description": "Built-in syscall latency profile: lowercase syscall names such as futex, clock_gettime, sched_yield, madvise. Each becomes a thread-scoped syscalls:sys_enter/sys_exit custom-probe pair named syscall_<name>; results are available through get_syscalls."},
+                    "syscall_stacks": {"type": "boolean", "default": false, "description": "Capture user/kernel stacks for the syscall probes (default false to keep high-rate syscalls cheap)."},
+                    "syscall_threshold_us": {"type": "integer", "minimum": 0, "default": 10, "description": "Emit a syscall outlier only at or above this latency in microseconds; 0 disables outliers (default 10)."}
                 },
                 "required": [],
                 "additionalProperties": false
@@ -149,7 +154,7 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "capture_window",
-            "description": "Run a bounded profiling capture (1..=60 s) with the configured target set plus 1 Hz PSI, persist the session, and return its id. With pid, capture only that process; without pid, use the most recently configured set.",
+            "description": "Run a bounded profiling capture (1..=60 s) with the configured target set plus 1 Hz PSI, persist the session, and return its id. With pid, capture only that process; without pid, use the most recently configured set. Optional JFR can include standard channels, generic application event aggregates and configurable start/end pairing.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -161,7 +166,9 @@ pub fn tool_definitions() -> Value {
                     "c2c_ipc_max": {"type": "number", "minimum": 0.000001, "default": 1.0, "description": "Auto-trigger requires IPC below this value (default 1.0)."},
                     "c2c_llc_misses_per_instruction_min": {"type": "number", "minimum": 0, "default": 0.02, "description": "Auto-trigger requires LLC misses per retired instruction above this value (default 0.02)."},
                     "enable_jfr": {"type": "boolean", "default": false, "description": "Capture an optional JFR sidecar for every target JVM (bounded by the window): jdk.GCPhasePause, jdk.SafepointBegin/End, and jdk.ExecutionSample at a 10 ms period are aggregated into sessions.config_json.jfr, including execution_samples.top_methods/top_stacks (default false)."},
-                    "jfr_methods": {"type": "array", "items": {"type": "string"}, "maxItems": 5, "description": "JEP 520 on-demand method timing filters such as LockBench::work (at most 5; requires enable_jfr=true and target JDK 25+; otherwise the overview reports the exact unavailability reason)."}
+                    "jfr_methods": {"type": "array", "items": {"type": "string"}, "maxItems": 5, "description": "JEP 520 on-demand method timing filters such as LockBench::work (at most 5; requires enable_jfr=true and target JDK 25+; otherwise the overview reports the exact unavailability reason)."},
+                    "jfr_events": {"type": "array", "items": {"type": "string"}, "maxItems": 16, "description": "Arbitrary application JFR event types to aggregate generically, such as com.example.QueueEnqueue (at most 16; requires enable_jfr=true). Each event's values object is summarized by count, observed types and scalar top values; no application-specific field names are assumed. The event class must be loaded in the target before JFR.start."},
+                    "jfr_pairs": {"type": "array", "maxItems": 8, "description": "Generic start/end pairing specs for application JFR events (requires enable_jfr=true). Each item names start_event, end_event, key_fields and an optional timestamp_field; pair events are added to jfr_events automatically. Results are exposed in get_jfr.custom_pairs with a bounded latency histogram and slow outliers.", "items": {"type": "object", "additionalProperties": false, "required": ["name", "start_event", "end_event", "key_fields"], "properties": {"name": {"type": "string"}, "start_event": {"type": "string"}, "end_event": {"type": "string"}, "key_fields": {"type": "array", "minItems": 1, "maxItems": 4, "items": {"type": "string"}}, "timestamp_field": {"type": "string", "description": "Optional numeric-or-ISO-8601 field; default is the JFR startTime."}}}}
                 },
                 "required": ["duration_sec"],
                 "additionalProperties": false
@@ -169,7 +176,7 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "get_overview",
-            "description": "Return compact session KPIs: target PIDs, CPU samples, off-CPU time, top threads, PSI deltas, io_uring p50/p95/p99/max from the log2 histogram, io-wq fallback count, block-stitch diagnostics (including unmatched_block_completions), the full-DB outlier stack aggregate (resolved/unknown counts plus top 10 resolved JUring/JDK Java frames), top producer-to-consumer handoff pairs, futex lock sites, PMU cycles/instructions/LLC/branch counters and IPC (null with an explicit reason when the hardware PMU is unavailable), JFR GC/safepoint pause totals plus execution_samples.top_methods/top_stacks and method timing availability, c2c availability, and dropped events.",
+            "description": "Return compact session KPIs: target PIDs, CPU samples, off-CPU time, top threads, PSI deltas, io_uring p50/p95/p99/max from the log2 histogram, io-wq fallback count, block-stitch diagnostics (including unmatched_block_completions), the full-DB outlier stack aggregate (resolved/unknown counts plus top 10 resolved JUring/JDK Java frames), top producer-to-consumer handoff pairs, futex lock sites, PMU cycles/instructions/LLC/branch counters and IPC (null with an explicit reason when the hardware PMU is unavailable), JFR GC/safepoint pause totals, heap/leak-suspect summary, execution_samples.top_methods/top_stacks, method-timing availability, generic custom_events and configurable custom_pairs, c2c availability, and dropped events.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -224,7 +231,7 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "diff_sessions",
-            "description": "Compare a baseline and candidate session: CPU/off-CPU, io_uring p50/p99, io-wq fallbacks, IPC deltas, plus top positive/negative differential folded stacks.",
+            "description": "Compare a baseline and candidate session: CPU/off-CPU, io_uring p50/p99, io-wq fallbacks, IPC deltas, plus top positive/negative differential folded stacks. Additive blocks compare futex waits/time, scheduler handoffs (all/cross-process), JFR custom-event counts, custom-pair residence and c2c HITM; unavailable channels are null.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -255,7 +262,7 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "get_c2c_hotspots",
-            "description": "Return persisted cache-line contention hotspots (cacheline, pid, tid, symbol, module, code_addr, java_method when the JIT log maps it, local/remote HITM, loads/stores when attributable, source) plus the structured c2c availability and reason and java_methods_mapped. When c2c was unavailable the result has count=0 and the exact unavailability reason.",
+            "description": "Return persisted cache-line contention hotspots (cacheline, pid, tid, symbol, module, code_addr, java_method when the JIT log maps it, mapping/mapping_offset from /proc/<pid>/maps when resolvable, local/remote HITM, loads/stores when attributable, source) plus the structured c2c availability and reason and java_methods_mapped. When c2c was unavailable the result has count=0 and the exact unavailability reason.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -294,7 +301,7 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "get_pmu",
-            "description": "Return the persisted hardware PMU window (cycles, instructions, LLC misses, branch misses, IPC) plus structured `available` and a concrete `reason`; unavailable counters are explicit nulls, never zero. Read-only and session-scoped.",
+            "description": "Return the persisted hardware PMU window (cycles, instructions, LLC misses, branch misses, IPC), the same counters split per thread (`threads` and `top_threads`), plus structured `available` and a concrete `reason`; unavailable counters are explicit nulls, never zero. Read-only and session-scoped.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -306,7 +313,7 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "get_jfr",
-            "description": "Return the persisted JFR summary: enabled/available/reason, target and captured pids, jdk versions, GC phase pause totals, safepoint totals, JEP 520 method timing, execution_samples (top_methods/top_stacks), allocation_samples (sampled weight by class/stack/thread), monitor_enter (contended-monitor duration by class/stack/thread), and virtual_thread_pinned (pinned duration by reason/blocking operation/carrier/stack). When JFR was not enabled or a channel had no events, that channel carries available=false with the exact reason. Read-only.",
+            "description": "Return the persisted JFR summary: enabled/available/reason, target and captured pids, jdk versions, GC phase pause totals, safepoint totals, heap memory/GC summary and old-object leak suspects, JEP 520 method timing, execution_samples (top_methods/top_stacks), allocation_samples (sampled weight by class/stack/thread), monitor_enter (contended-monitor duration by class/stack/thread), virtual_thread_pinned (pinned duration by reason/blocking operation/carrier/stack), custom_events (generic aggregates for jfr_events: event count, field types, bounded scalar top values and integer min/max/sum), and custom_pairs (start/end pairing by configured key fields with latency histogram, percentiles and slow outliers). When JFR was not enabled or a channel had no events, that channel carries available=false with the exact reason. Read-only.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -324,6 +331,18 @@ pub fn tool_definitions() -> Value {
                 "properties": {
                     "session_id": {"type": "string", "description": "Session id."},
                     "limit": {"type": "integer", "minimum": 1, "maximum": 1000, "default": 50, "description": "Maximum handoff pairs to return, highest count first (default 50, max 1000)."}
+                },
+                "required": ["session_id"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "get_syscalls",
+            "description": "Return the built-in syscall profile for a session: one row per configured syscall with count, total/avg/p50/p99/max latency, orphan ends, overwrites, dropped events and up to three slow outliers. The profile is implemented as thread-scoped custom-probe pairs named syscall_<name>; stack capture is opt-in at configure time. Read-only.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session_id": {"type": "string", "description": "Session id."}
                 },
                 "required": ["session_id"],
                 "additionalProperties": false
@@ -595,6 +614,7 @@ pub fn tool_method(name: &str) -> Option<&'static str> {
         "get_pmu" => Some("get_pmu"),
         "get_jfr" => Some("get_jfr"),
         "get_handoffs" => Some("get_handoffs"),
+        "get_syscalls" => Some("get_syscalls"),
         "get_custom_probes" => Some("get_custom_probes"),
         "get_custom_probe_stacks" => Some("get_custom_probe_stacks"),
         "get_custom_probe_histograms" => Some("get_custom_probe_histograms"),
@@ -655,6 +675,7 @@ mod tests {
                 "get_pmu",
                 "get_jfr",
                 "get_handoffs",
+                "get_syscalls",
                 "get_custom_probes",
                 "get_custom_probe_stacks",
                 "get_custom_probe_histograms",
@@ -701,6 +722,7 @@ mod tests {
         assert_eq!(required("get_pmu"), json!(["session_id"]));
         assert_eq!(required("get_jfr"), json!(["session_id"]));
         assert_eq!(required("get_handoffs"), json!(["session_id"]));
+        assert_eq!(required("get_syscalls"), json!(["session_id"]));
         assert_eq!(required("get_custom_probes"), json!(["session_id"]));
         assert_eq!(required("get_custom_probe_stacks"), json!(["session_id"]));
         assert_eq!(
@@ -882,10 +904,37 @@ mod tests {
             window["inputSchema"]["properties"]["jfr_methods"]["maxItems"],
             5
         );
+        assert_eq!(
+            window["inputSchema"]["properties"]["jfr_events"]["maxItems"],
+            16
+        );
+        assert!(
+            window["inputSchema"]["properties"]["jfr_events"]["description"]
+                .as_str()
+                .unwrap()
+                .contains("no application-specific")
+        );
+        assert_eq!(
+            window["inputSchema"]["properties"]["jfr_pairs"]["maxItems"],
+            8
+        );
+        assert_eq!(
+            window["inputSchema"]["properties"]["jfr_pairs"]["items"]["properties"]["key_fields"]
+                ["maxItems"],
+            4
+        );
         let configure = tool("configure_probes");
         assert_eq!(
             configure["inputSchema"]["properties"]["enable_futex"]["default"],
             true
+        );
+        assert_eq!(
+            configure["inputSchema"]["properties"]["syscalls"]["maxItems"],
+            16
+        );
+        assert_eq!(
+            configure["inputSchema"]["properties"]["syscall_stacks"]["default"],
+            false
         );
 
         let mut jfr_args = Map::new();
@@ -896,6 +945,13 @@ mod tests {
         jfr_args.insert("jfr_methods".into(), json!(["a", "b", "c", "d", "e", "f"]));
         // The MCP layer only checks declared keys; the daemon enforces the
         // 5-method cap.  The schema still advertises maxItems=5.
+        assert!(validate_arguments("capture_window", &jfr_args).is_ok());
+        jfr_args.insert("jfr_events".into(), json!(["com.example.QueueEnqueue"]));
+        assert!(validate_arguments("capture_window", &jfr_args).is_ok());
+        jfr_args.insert(
+            "jfr_pairs".into(),
+            json!([{"name":"ring","start_event":"com.example.Start","end_event":"com.example.End","key_fields":["queue","seq"]}]),
+        );
         assert!(validate_arguments("capture_window", &jfr_args).is_ok());
 
         let mut args = Map::new();

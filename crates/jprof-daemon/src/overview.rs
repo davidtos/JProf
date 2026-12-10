@@ -326,6 +326,8 @@ pub(crate) fn pmu_overview(
             "branch_misses": Value::Null,
             "llc_misses_per_instruction": Value::Null,
             "counter_status": Value::Null,
+            "threads": Value::Null,
+            "top_threads": Value::Null,
             "location": "pmu_windows",
         }));
     };
@@ -371,6 +373,8 @@ pub(crate) fn pmu_overview(
         "virtualization": config.as_ref().and_then(|value| value.get("virtualization")).cloned().unwrap_or(Value::Null),
         "perf_event_paranoid": config.as_ref().and_then(|value| value.get("perf_event_paranoid")).cloned().unwrap_or(Value::Null),
         "counter_status": config.as_ref().and_then(|value| value.get("counter_status")).cloned().unwrap_or(Value::Null),
+        "threads": config.as_ref().and_then(|value| value.get("threads")).cloned().unwrap_or(Value::Null),
+        "top_threads": config.as_ref().and_then(|value| value.get("top_threads")).cloned().unwrap_or(Value::Null),
         "location": "pmu_windows + sessions.config_json.pmu",
     }))
 }
@@ -395,6 +399,9 @@ pub(crate) fn jfr_overview(config_json: &str) -> Value {
             "allocation_samples": jfr.get("allocation_samples").cloned().unwrap_or(Value::Null),
             "monitor_enter": jfr.get("monitor_enter").cloned().unwrap_or(Value::Null),
             "virtual_thread_pinned": jfr.get("virtual_thread_pinned").cloned().unwrap_or(Value::Null),
+            "heap": jfr.get("heap").cloned().unwrap_or(Value::Null),
+            "custom_events": jfr.get("custom_events").cloned().unwrap_or(Value::Null),
+            "custom_pairs": jfr.get("custom_pairs").cloned().unwrap_or(Value::Null),
             "top_methods": jfr.get("top_methods").cloned().unwrap_or(Value::Null),
             "top_stacks": jfr.get("top_stacks").cloned().unwrap_or(Value::Null),
             "per_jvm": jfr.get("per_jvm").cloned().unwrap_or(Value::Null),
@@ -413,6 +420,9 @@ pub(crate) fn jfr_overview(config_json: &str) -> Value {
             "allocation_samples": Value::Null,
             "monitor_enter": Value::Null,
             "virtual_thread_pinned": Value::Null,
+            "heap": Value::Null,
+            "custom_events": Value::Null,
+            "custom_pairs": Value::Null,
             "top_methods": Value::Null,
             "top_stacks": Value::Null,
             "location": "sessions.config_json.jfr",
@@ -1323,6 +1333,7 @@ mod tests {
                 llc_misses: Some(20),
                 branch_misses: Some(3),
             },
+            threads: BTreeMap::new(),
             duration_ms: 5_000.0,
         };
         jprof_common::persist_pmu_window(&mut conn, &sid, &pmu).unwrap();

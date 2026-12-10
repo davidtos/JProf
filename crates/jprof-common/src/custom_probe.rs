@@ -29,6 +29,10 @@ pub const CUSTOM_HIST_BUCKETS: usize = 32;
 /// session.  The BPF ring is larger; this is the persistence/reporting cap.
 pub const MAX_CUSTOM_OUTLIERS: usize = 5_000;
 pub const DEFAULT_PAIR_THRESHOLD_NS: u64 = 100_000;
+/// Maximum number of syscall names in one built-in syscall profile.
+pub const MAX_SYSCALLS: usize = 16;
+/// Default outlier threshold for the built-in syscall profile.
+pub const DEFAULT_SYSCALL_THRESHOLD_NS: u64 = 10_000;
 pub const MAX_PAIR_THRESHOLD_NS: u64 = 60_000_000_000;
 
 /// One declarative probe.
@@ -975,6 +979,72 @@ pub struct CustomProbeOutlierRow {
     pub end_stack_text: Option<String>,
 }
 
+/// Build the fixed custom-probe pair set for a built-in syscall profile.
+///
+/// Each syscall gets a `syscalls:sys_enter_<name>` start probe and a
+/// `syscalls:sys_exit_<name>` end probe.  Pairing is thread-scoped (the
+/// custom-probe layer uses the tid as the key), so no application or kernel
+/// argument is required.  The existing generic custom-probe BPF programs are
+/// reused; this function only materializes their declarative specs.
+pub fn build_syscall_probe_specs(
+    syscalls: &[String],
+    stacks: bool,
+    threshold_ns: u64,
+) -> Result<Vec<CustomProbeSpec>> {
+    if syscalls.len() > MAX_SYSCALLS {
+        bail!(
+            "syscalls has {} entries; at most {MAX_SYSCALLS} are supported",
+            syscalls.len()
+        );
+    }
+    let mut seen = HashSet::new();
+    let mut specs = Vec::with_capacity(syscalls.len() * 2);
+    for raw in syscalls {
+        let syscall = raw.trim();
+        if syscall.is_empty()
+            || syscall.len() > 64
+            || !syscall
+                .chars()
+                .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '_')
+        {
+            bail!("invalid syscall name {raw:?}: use lowercase ASCII letters, digits and '_'");
+        }
+        if !seen.insert(syscall.to_string()) {
+            bail!("duplicate syscall {syscall:?}");
+        }
+        for (role, event, suffix) in [
+            (PairRole::Start, format!("sys_enter_{syscall}"), "enter"),
+            (PairRole::End, format!("sys_exit_{syscall}"), "exit"),
+        ] {
+            specs.push(CustomProbeSpec {
+                name: format!("syscall_{syscall}_{suffix}"),
+                kind: CustomProbeKind::Tracepoint,
+                binary: None,
+                symbol: None,
+                offset: None,
+                category: Some("syscalls".to_string()),
+                event: Some(event),
+                provider: None,
+                probe: None,
+                pid: None,
+                args: Vec::new(),
+                stacks,
+                sample_period: 1,
+                arg_histogram: None,
+                pair: Some(CustomProbePair {
+                    name: format!("syscall_{syscall}"),
+                    role,
+                    key: None,
+                    scope: Some(PairScope::Thread),
+                    threshold_ns,
+                }),
+                filters: Vec::new(),
+            });
+        }
+    }
+    Ok(specs)
+}
+
 pub fn insert_custom_probe_rows(
     conn: &mut Connection,
     session_id: &str,
@@ -1330,6 +1400,31 @@ mod tests {
         });
         let err = CustomProbePlan::resolve(&[a], &[1]).unwrap_err();
         assert!(err.to_string().contains("outside 0..=5"), "{err}");
+    }
+
+    #[test]
+    fn syscall_profile_materializes_thread_scoped_pairs() {
+        let specs =
+            build_syscall_probe_specs(&["futex".into(), "sched_yield".into()], false, 10_000)
+                .unwrap();
+        assert_eq!(specs.len(), 4);
+        assert_eq!(specs[0].name, "syscall_futex_enter");
+        assert_eq!(specs[0].event.as_deref(), Some("sys_enter_futex"));
+        assert_eq!(specs[1].event.as_deref(), Some("sys_exit_futex"));
+        assert_eq!(specs[0].pair.as_ref().unwrap().role, PairRole::Start);
+        assert_eq!(specs[1].pair.as_ref().unwrap().role, PairRole::End);
+        assert_eq!(
+            specs[0].pair.as_ref().unwrap().scope,
+            Some(PairScope::Thread)
+        );
+        assert_eq!(specs[0].pair.as_ref().unwrap().name, "syscall_futex");
+        assert!(!specs[0].stacks);
+        assert!(build_syscall_probe_specs(&["futex".into(), "futex".into()], false, 1).is_err());
+        assert!(build_syscall_probe_specs(&["not-a-syscall".into()], false, 1).is_err());
+        let too_many: Vec<String> = (0..=MAX_SYSCALLS)
+            .map(|index| format!("sys{index}"))
+            .collect();
+        assert!(build_syscall_probe_specs(&too_many, false, 1).is_err());
     }
 
     #[test]

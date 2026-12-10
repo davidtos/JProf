@@ -157,6 +157,12 @@ pub struct C2cHotspotRow {
     pub loads: Option<i64>,
     pub stores: Option<i64>,
     pub source: String,
+    /// Best-effort `/proc/<pid>/maps` path containing `cacheline` at capture
+    /// time.  `None` when the process had already exited or the address was
+    /// outside every mapping.
+    pub mapping: Option<String>,
+    /// File offset within `mapping`, when it is a file-backed mapping.
+    pub mapping_offset: Option<i64>,
 }
 
 impl C2cHotspotRow {
@@ -182,8 +188,90 @@ impl C2cHotspotRow {
             "loads": self.loads,
             "stores": self.stores,
             "source": self.source,
+            "mapping": self.mapping,
+            "mapping_offset": self.mapping_offset,
         })
     }
+}
+
+/// Resolve c2c cacheline addresses against `/proc/<pid>/maps`.
+///
+/// `perf c2c` reports the sampled data address.  For userspace mappings this
+/// can be resolved to the backing file and offset while the target is alive;
+/// the annotation is best-effort and stays `None` when the process is gone,
+/// the address is outside every mapping, or the address is not user-virtual.
+pub fn annotate_mappings(rows: &mut [C2cHotspotRow]) -> usize {
+    let mut maps_by_pid: BTreeMap<i64, Vec<ProcMap>> = BTreeMap::new();
+    let mut mapped = 0;
+    for row in rows {
+        let Some(pid) = row.pid else {
+            continue;
+        };
+        if row.cacheline < 0 {
+            continue;
+        }
+        let maps = maps_by_pid
+            .entry(pid)
+            .or_insert_with(|| read_proc_maps(pid));
+        let address = row.cacheline as u64;
+        let Some(map) = maps
+            .iter()
+            .find(|map| address >= map.start && address < map.end)
+        else {
+            continue;
+        };
+        row.mapping = Some(map.path.clone());
+        row.mapping_offset = Some(if map.path.starts_with('[') {
+            (address - map.start) as i64
+        } else {
+            map.file_offset.saturating_add(address - map.start) as i64
+        });
+        mapped += 1;
+    }
+    mapped
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ProcMap {
+    start: u64,
+    end: u64,
+    file_offset: u64,
+    path: String,
+}
+
+fn read_proc_maps(pid: i64) -> Vec<ProcMap> {
+    fs::read_to_string(format!("/proc/{pid}/maps"))
+        .ok()
+        .map(|text| parse_proc_maps(&text))
+        .unwrap_or_default()
+}
+
+fn parse_proc_maps(text: &str) -> Vec<ProcMap> {
+    text.lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let range = fields.next()?;
+            let _perms = fields.next()?;
+            let offset = fields.next()?;
+            let _dev = fields.next()?;
+            let _inode = fields.next()?;
+            let path = fields.collect::<Vec<_>>().join(" ");
+            let (start, end) = range.split_once('-')?;
+            let start = u64::from_str_radix(start, 16).ok()?;
+            let end = u64::from_str_radix(end, 16).ok()?;
+            let file_offset = u64::from_str_radix(offset, 16).ok()?;
+            Some(ProcMap {
+                start,
+                end,
+                file_offset,
+                path: if path.is_empty() {
+                    "[anon]".to_string()
+                } else {
+                    path
+                },
+            })
+        })
+        .collect()
 }
 
 /// A parsed `perf c2c report` output.
@@ -788,6 +876,8 @@ pub fn parse_c2c_report(report: &str) -> C2cReport {
                 module: None,
                 code_addr: None,
                 java_method: None,
+                mapping: None,
+                mapping_offset: None,
                 local_hitm: totals.local_hitm,
                 remote_hitm: totals.remote_hitm,
                 loads: Some(totals.loads),
@@ -811,6 +901,8 @@ pub fn parse_c2c_report(report: &str) -> C2cReport {
                 module: None,
                 code_addr: None,
                 java_method: None,
+                mapping: None,
+                mapping_offset: None,
                 local_hitm: totals.local_hitm,
                 remote_hitm: totals.remote_hitm,
                 loads: Some(totals.loads),
@@ -848,6 +940,8 @@ pub fn parse_c2c_report(report: &str) -> C2cReport {
                 module: detail.module.clone(),
                 code_addr: detail.code_addr,
                 java_method: None,
+                mapping: None,
+                mapping_offset: None,
                 local_hitm: local[index],
                 remote_hitm: remote[index],
                 loads: if exact { Some(totals.loads) } else { None },
@@ -890,6 +984,8 @@ pub fn parse_c2c_report(report: &str) -> C2cReport {
                 module: detail.module,
                 code_addr: detail.code_addr,
                 java_method: None,
+                mapping: None,
+                mapping_offset: None,
                 local_hitm: local[index],
                 remote_hitm: remote[index],
                 loads: None,
@@ -1436,8 +1532,8 @@ fn insert_rows(conn: &Connection, session_id: &str, rows: &[C2cHotspotRow]) -> R
         .prepare_cached(
             "INSERT INTO c2c_hotspots
                  (session_id, cacheline, pid, tid, symbol, module, code_addr, java_method,
-                  local_hitm, remote_hitm, loads, stores, source)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                  local_hitm, remote_hitm, loads, stores, source, mapping, mapping_offset)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
         )
         .context("preparing c2c_hotspots insert")?;
     for row in rows {
@@ -1455,6 +1551,8 @@ fn insert_rows(conn: &Connection, session_id: &str, rows: &[C2cHotspotRow]) -> R
             row.loads,
             row.stores,
             row.source,
+            row.mapping,
+            row.mapping_offset,
         ])
         .with_context(|| format!("inserting c2c hotspot 0x{:x}", row.cacheline))?;
     }
@@ -1473,7 +1571,7 @@ pub fn load_c2c_hotspots(
     let mut stmt = conn
         .prepare(
             "SELECT cacheline, pid, tid, symbol, module, code_addr, java_method,
-                    local_hitm, remote_hitm, loads, stores, source
+                    local_hitm, remote_hitm, loads, stores, source, mapping, mapping_offset
              FROM c2c_hotspots
              WHERE session_id = ?1
              ORDER BY (local_hitm + remote_hitm) DESC, cacheline ASC, pid ASC, tid ASC
@@ -1497,6 +1595,8 @@ pub fn load_c2c_hotspots(
                 loads: row.get(9)?,
                 stores: row.get(10)?,
                 source: row.get(11)?,
+                mapping: row.get(12)?,
+                mapping_offset: row.get(13)?,
             })
         })
         .with_context(|| format!("querying c2c_hotspots for {session_id}"))?
@@ -1609,6 +1709,16 @@ pub fn c2c_config_value(
                     .count()
             })
             .unwrap_or(0),
+        "mappings_resolved": capture
+            .map(|capture| {
+                capture
+                    .report
+                    .hotspots
+                    .iter()
+                    .filter(|row| row.mapping.is_some())
+                    .count()
+            })
+            .unwrap_or(0),
         "load_operations": capture.map(|capture| capture.report.summary.load_operations),
         "store_operations": capture.map(|capture| capture.report.summary.store_operations),
         "load_local_hitm": capture.map(|capture| capture.report.summary.load_local_hitm),
@@ -1618,6 +1728,21 @@ pub fn c2c_config_value(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn proc_maps_resolve_file_and_anonymous_offsets() {
+        let maps = parse_proc_maps(
+            r#"7f0000000000-7f0000001000 rw-s 00000000 00:01 42 /dev/shm/ring
+7f0000001000-7f0000002000 rw-p 00000000 00:00 0 [heap]
+7f0000003000-7f0000004000 r-xp 00001000 08:01 7 /tmp/libfoo.so (deleted)
+"#,
+        );
+        assert_eq!(maps.len(), 3);
+        assert_eq!(maps[0].path, "/dev/shm/ring");
+        assert_eq!(maps[0].file_offset, 0);
+        assert_eq!(maps[2].path, "/tmp/libfoo.so (deleted)");
+        assert_eq!(maps[2].file_offset, 0x1000);
+    }
+
     use super::*;
     use crate::db::init_schema;
     use crate::env::EnvSnapshot;
@@ -1914,6 +2039,8 @@ exit 1
                 loads: Some(100),
                 stores: Some(2),
                 source: "perf_c2c_report".into(),
+                mapping: Some("/dev/shm/test.ring".into()),
+                mapping_offset: Some(0x180),
             },
             C2cHotspotRow {
                 cacheline: 0x2000,
@@ -1928,11 +2055,27 @@ exit 1
                 loads: None,
                 stores: None,
                 source: "perf_c2c_report:offset_pct".into(),
+                mapping: None,
+                mapping_offset: None,
             },
         ];
         insert_c2c_hotspots(&mut conn, &session.id, &rows).unwrap();
         let loaded = load_c2c_hotspots(&conn, &session.id, 10).unwrap();
         assert_eq!(loaded.len(), 2);
+        assert_eq!(
+            loaded
+                .iter()
+                .find(|row| row.cacheline == 0x1000)
+                .and_then(|row| row.mapping.as_deref()),
+            Some("/dev/shm/test.ring")
+        );
+        assert_eq!(
+            loaded
+                .iter()
+                .find(|row| row.cacheline == 0x1000)
+                .and_then(|row| row.mapping_offset),
+            Some(0x180)
+        );
         assert_eq!(loaded[0].cacheline, 0x2000);
         assert_eq!(loaded[0].local_hitm, 50);
         assert_eq!(loaded[0].remote_hitm, 60);

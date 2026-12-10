@@ -1,0 +1,65 @@
+{
+  "recording": {
+    "events": [
+      {
+        "type": "com.example.QueueEnqueue",
+        "values": {
+          "startTime": "2026-12-10T13:05:05.904882842+01:00",
+          "duration": "PT0S",
+          "eventThread": {"javaName": "main", "osName": "main"},
+          "stackTrace": {"truncated": false, "frames": []},
+          "queue": "ring-0",
+          "seq": 1,
+          "kind": "enqueue",
+          "occupancy": 2
+        }
+      },
+      {
+        "type": "com.example.QueueEnqueue",
+        "values": {
+          "startTime": "2026-12-10T13:05:05.905882842+01:00",
+          "duration": "PT0S",
+          "eventThread": {"javaName": "main", "osName": "main"},
+          "stackTrace": {"truncated": false, "frames": []},
+          "queue": "ring-0",
+          "seq": 2,
+          "kind": "enqueue",
+          "occupancy": null
+        }
+      },
+      {
+        "type": "com.example.QueueEnqueue",
+        "values": {
+          "startTime": "2026-12-10T13:05:05.906882842+01:00",
+          "duration": "PT0S",
+          "eventThread": {"javaName": "main", "osName": "main"},
+          "stackTrace": {"truncated": false, "frames": []},
+          "queue": "ring-0",
+          "seq": 3,
+          "kind": "enqueue",
+          "occupancy": 4
+        }
+      },
+      {
+        "type": "com.example.QueueDequeue",
+        "values": {
+          "startTime": "2026-12-10T13:05:06.004882842+01:00",
+          "duration": "PT0S",
+          "eventThread": {"javaName": "consumer", "osName": "consumer"},
+          "stackTrace": {"truncated": false, "frames": []},
+          "queue": "ring-0",
+          "seq": 10,
+          "kind": "dequeue"
+        }
+      },
+      {
+        "type": "com.example.NotRequested",
+        "values": {
+          "startTime": "2026-12-10T13:05:06.104882842+01:00",
+          "duration": "PT0S",
+          "message": "ignored"
+        }
+      }
+    ]
+  }
+}

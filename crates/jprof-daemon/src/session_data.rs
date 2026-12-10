@@ -695,6 +695,72 @@ pub fn custom_probe_latency(
     }))
 }
 
+/// `get_syscalls`: compact view of the built-in syscall profile pairs.
+///
+/// The profile is materialized as ordinary custom probes whose pair names are
+/// prefixed with `syscall_`; this function only filters those rows, so it also
+/// works for sessions captured before the dedicated tool existed.
+pub fn syscalls(conn: &Connection, session_id: &str) -> Result<Value> {
+    ensure_session(conn, session_id)?;
+    let pairs = load_custom_probe_latency(conn, session_id, None)?;
+    let mut rows = Vec::new();
+    for pair in pairs
+        .iter()
+        .filter(|pair| pair.pair_name.starts_with("syscall_"))
+    {
+        let name = pair
+            .pair_name
+            .strip_prefix("syscall_")
+            .unwrap_or(&pair.pair_name);
+        let outliers = load_custom_probe_outliers(conn, session_id, Some(pair.pair_id), 3, 0)?;
+        let outliers: Vec<Value> = outliers
+            .iter()
+            .map(|outlier| {
+                json!({
+                    "latency_ns": outlier.latency_ns,
+                    "latency_us": outlier.latency_ns as f64 / 1_000.0,
+                    "start_tid": outlier.start_tid,
+                    "start_tgid": outlier.start_tgid,
+                    "end_tid": outlier.end_tid,
+                    "start_stack": outlier.start_stack_text,
+                    "end_stack": outlier.end_stack_text,
+                })
+            })
+            .collect();
+        rows.push(json!({
+            "name": name,
+            "pair_name": pair.pair_name,
+            "count": pair.count,
+            "total_ns": pair.total_ns,
+            "total_ms": pair.total_ns as f64 / 1_000_000.0,
+            "avg_us": if pair.count > 0 { pair.total_ns as f64 / pair.count as f64 / 1_000.0 } else { 0.0 },
+            "p50_us": handoff_percentile_ns(&pair.histogram, 50.0)
+                .map(|ns| ns.min(pair.max_ns as f64) / 1_000.0),
+            "p99_us": handoff_percentile_ns(&pair.histogram, 99.0)
+                .map(|ns| ns.min(pair.max_ns as f64) / 1_000.0),
+            "max_us": pair.max_ns as f64 / 1_000.0,
+            "orphan_ends": pair.orphan_ends,
+            "overwrites": pair.overwrites,
+            "dropped_events": pair.dropped_events,
+            "top_outliers": outliers,
+        }));
+    }
+    rows.sort_by(|a, b| {
+        b["total_ms"]
+            .as_f64()
+            .partial_cmp(&a["total_ms"].as_f64())
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    Ok(json!({
+        "session_id": session_id,
+        "implemented": true,
+        "count": rows.len(),
+        "syscalls": rows,
+        "percentile_estimation": "log2(ns) buckets with linear interpolation, same as custom probe latency",
+        "note": "built-in syscall presets are ordinary thread-scoped custom-probe pairs named syscall_<name>; stack capture is opt-in at configure time",
+    }))
+}
+
 /// `get_custom_probe_outliers`: paged latency-gated pair outliers.
 pub fn custom_probe_outliers(
     conn: &Connection,
@@ -1003,6 +1069,8 @@ mod tests {
                 loads: Some(10),
                 stores: None,
                 source: "test".into(),
+                mapping: None,
+                mapping_offset: None,
             }],
         )
         .unwrap();
@@ -1184,6 +1252,8 @@ mod tests {
                     loads: Some(5),
                     stores: None,
                     source: "test".into(),
+                    mapping: None,
+                    mapping_offset: None,
                 })
                 .collect::<Vec<_>>(),
         )
