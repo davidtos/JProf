@@ -79,6 +79,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -1677,7 +1678,8 @@ impl JfrSession {
             jdk_versions.insert(*pid, jdk_major);
 
             let name = format!("jprof-{pid}-{}", mono_now_ns());
-            let file = workdir.join(format!("pid-{pid}.jfr"));
+            let pid_workdir = prepare_pid_workdir(&workdir, *pid)?;
+            let file = pid_workdir.join("capture.jfr");
             let mut args = vec![
                 pid.to_string(),
                 "JFR.start".to_string(),
@@ -2434,6 +2436,50 @@ pub fn jfr_config_from_json(config_json: &str) -> Option<Value> {
         .and_then(|value| value.get("jfr").cloned())
 }
 
+/// Make a per-target JFR directory writable by the target process.
+///
+/// `jcmd JFR.start filename=...` is executed by the target JVM, not by the
+/// profiler.  When jprof runs as root against a user-owned JVM, a root-owned
+/// 0755 temp directory leaves the target unable to create the recording, and
+/// the stop/dump path reports a zero-byte file.  Chown the per-PID directory to
+/// the target's real uid/gid so the target can write it; root-owned targets are
+/// left alone.  A target that is already the same user keeps the normal 0755
+/// path.
+fn prepare_pid_workdir(workdir: &Path, pid: u32) -> Result<PathBuf> {
+    let dir = workdir.join(format!("pid-{pid}"));
+    fs::create_dir_all(&dir)
+        .with_context(|| format!("creating JFR directory {}", dir.display()))?;
+    if unsafe { libc::geteuid() } == 0 {
+        if let Some((uid, gid)) = target_uid_gid(pid) {
+            if uid != 0 {
+                fs::set_permissions(&dir, fs::Permissions::from_mode(0o775))
+                    .with_context(|| format!("making {} writable by target", dir.display()))?;
+                if let Err(err) = std::os::unix::fs::chown(&dir, Some(uid), Some(gid)) {
+                    eprintln!(
+                        "jprof jfr: could not chown {} to {uid}:{gid} for pid {pid}: {err}; \
+                         JFR may fail to write the recording",
+                        dir.display()
+                    );
+                }
+            }
+        }
+    }
+    Ok(dir)
+}
+
+/// Real uid/gid of a target from `/proc/<pid>/status`.
+fn target_uid_gid(pid: u32) -> Option<(u32, u32)> {
+    let status = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    let value = |key: &str| -> Option<u32> {
+        status
+            .lines()
+            .find_map(|line| line.strip_prefix(key))
+            .and_then(|rest| rest.split_whitespace().next())
+            .and_then(|value| value.parse().ok())
+    };
+    Some((value("Uid:")?, value("Gid:")?))
+}
+
 fn temp_workdir() -> Result<PathBuf> {
     let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let path = std::env::temp_dir().join(format!(
@@ -2626,6 +2672,19 @@ mod tests {
             .method_timing
             .iter()
             .any(|method| method.method.contains("chainJ")));
+    }
+
+    #[test]
+    fn per_pid_workdir_is_created_for_target_owner() {
+        let root = temp_workdir().unwrap();
+        let pid = std::process::id();
+        let dir = prepare_pid_workdir(&root, pid).unwrap();
+        assert!(dir.is_dir(), "missing {}", dir.display());
+        assert!(dir.starts_with(&root));
+        let (uid, gid) = target_uid_gid(pid).expect("current process uid/gid");
+        assert_eq!(uid, unsafe { libc::geteuid() });
+        assert_eq!(gid, unsafe { libc::getegid() });
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
