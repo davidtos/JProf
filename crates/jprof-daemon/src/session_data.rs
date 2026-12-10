@@ -425,6 +425,7 @@ pub fn list_sessions(
             "cpu_accounting_threads": cpu_rows,
             // JMH @Param values and scores attached by the external profiler.
             "benchmark": metadata.get("jmh").cloned().unwrap_or(Value::Null),
+            "instrumentation": jprof_common::instrumentation_status(&config),
             "metadata_keys": metadata.keys().cloned().collect::<Vec<_>>(),
         }));
     }

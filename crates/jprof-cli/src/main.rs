@@ -16,20 +16,21 @@ use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
 use jprof_bpf::collector::{capture, ProbeConfig, MAX_CAPTURE_SECS};
 use jprof_common::{
-    annotate_mappings, build_syscall_probe_specs, c2c_config_value, capture_c2c, create_session_at,
-    detect_c2c_availability, diff_sessions, expand_process_group, finish_session,
-    insert_custom_probe_rows, insert_folded_stacks, insert_handoff_latency, insert_methods,
-    insert_thread_cpu, insert_uring_histograms, insert_uring_outliers, load_c2c_hotspots,
-    load_custom_probe_histograms, load_custom_probe_latency, load_custom_probe_outliers,
-    load_custom_probe_pair_threads, load_custom_probes, load_env_snapshot, load_folded_stacks,
-    load_handoff_latency, load_pmu_window, load_session, load_thread_cpu, mono_now_ns,
-    normalize_jfr_event_names, normalize_jfr_pair_specs, normalize_jfr_series_specs,
-    normalize_target_pids, open_db, persist_pmu_window, replace_c2c_hotspots, require_alive,
-    session_target_pids, thread_cpu_totals, update_session_c2c_config, upsert_session_metadata,
-    wall_iso8601_now, CpuAccountingSession, CustomProbeSpec, EnvSnapshot, HardwareSnapshot,
-    JfrCapture, JfrPairSpec, JfrSeriesSpec, JfrSession, PmuSession, SessionRecord,
-    DEFAULT_C2C_CAPTURE_SECS, MAX_C2C_CAPTURE_SECS, MAX_CUSTOM_PROBES, MAX_JFR_METHODS,
-    MAX_JFR_PAIR_SPECS, MAX_JFR_SERIES_SPECS,
+    annotate_mappings, build_syscall_probe_specs, c2c_config_value, c2c_repeat_summary,
+    capture_c2c, create_session_at, detect_c2c_availability, diff_sessions, expand_process_group,
+    finish_session, insert_custom_probe_rows, insert_folded_stacks, insert_handoff_latency,
+    insert_methods, insert_thread_cpu, insert_uring_histograms, insert_uring_outliers,
+    load_c2c_hotspots, load_custom_probe_histograms, load_custom_probe_latency,
+    load_custom_probe_outliers, load_custom_probe_pair_threads, load_custom_probes,
+    load_env_snapshot, load_folded_stacks, load_handoff_latency, load_pmu_window, load_session,
+    load_thread_cpu, merge_c2c_captures, mono_now_ns, normalize_jfr_event_names,
+    normalize_jfr_pair_specs, normalize_jfr_series_specs, normalize_target_pids, open_db,
+    persist_pmu_window, replace_c2c_hotspots, require_alive, session_target_pids,
+    thread_cpu_totals, update_session_c2c_config, upsert_session_metadata, wall_iso8601_now,
+    C2cCapture, CpuAccountingSession, CustomProbeSpec, EnvSnapshot, HardwareSnapshot, JfrCapture,
+    JfrPairSpec, JfrSeriesSpec, JfrSession, PmuSession, SessionRecord, DEFAULT_C2C_CAPTURE_SECS,
+    MAX_C2C_CAPTURE_SECS, MAX_C2C_REPEATS, MAX_CUSTOM_PROBES, MAX_JFR_METHODS, MAX_JFR_PAIR_SPECS,
+    MAX_JFR_SERIES_SPECS,
 };
 use jprof_daemon::pipeline::{
     build_custom_probe_rows, build_folded_rows, build_handoff_rows, build_uring_histogram_rows,
@@ -90,6 +91,12 @@ struct C2cArgs {
     /// Bounded perf c2c capture duration in seconds (1..=10).
     #[arg(long, default_value_t = DEFAULT_C2C_CAPTURE_SECS)]
     duration: u64,
+
+    /// Repeat the capture N times (1..=5) to measure run-to-run variation.
+    /// Each run lasts --duration seconds; HITM/s and group consistency are
+    /// reported across runs.
+    #[arg(long, default_value_t = 1, value_name = "N")]
+    repeat: u32,
 
     /// SQLite session database to create or append to.
     #[arg(long, value_name = "PATH")]
@@ -693,6 +700,12 @@ fn print_run_summary(session_id: &str, capture: &Value, stacks: Option<&Value>) 
     if capture.get("stopped").and_then(Value::as_bool) == Some(true) {
         println!("stopped: true");
     }
+    if let Some(reason) = capture
+        .pointer("/instrumentation/reason")
+        .and_then(Value::as_str)
+    {
+        println!("instrumentation_warning: {reason}");
+    }
     if let Some(lines) = stacks
         .and_then(|stacks| stacks.get("lines"))
         .and_then(Value::as_array)
@@ -783,6 +796,15 @@ fn run_record(args: RecordArgs) -> Result<()> {
     }
     let jfr_series = normalize_jfr_series_specs(&jfr_series)?;
 
+    if !args.jfr_methods.is_empty() {
+        eprintln!(
+            "jprof record: WARNING: --jfr-method enables JEP 520 method timing, which \
+             instruments method entries (including clock_gettime); PMU counters and \
+             throughput from this run are not representative. Keep a clean PMU-only \
+             run for headline numbers."
+        );
+    }
+
     let mut custom_probes = load_custom_probe_specs(&args.probe_spec)?;
     custom_probes.extend(build_syscall_probe_specs(
         &args.syscalls,
@@ -862,10 +884,16 @@ fn run_record(args: RecordArgs) -> Result<()> {
     let uring_summary = uring_summary_json(&window);
     let futex_summary = futex_summary_json(&window);
 
+    let instrumentation = jprof_common::instrumentation_status(&json!({
+        "enable_jfr": args.jfr,
+        "jfr_methods": args.jfr_methods,
+    }));
+
     let mut conn = open_db(&args.db)?;
     let config_json = json!({
         "command": "record",
-        "spec_version": 4,
+        "spec_version": 5,
+        "instrumentation": instrumentation,
         "duration_sec": args.duration,
         "sample_hz": args.sample_hz,
         "primary_pid": primary_pid,
@@ -956,15 +984,22 @@ fn run_record(args: RecordArgs) -> Result<()> {
     );
     println!("jvmti_methods: {}", methods.len());
     println!(
-        "pmu: available={} ipc={:?} cycles={:?} instructions={:?} llc_misses={:?} branch_misses={:?}",
+        "pmu: available={} ipc={:?} cycles={:?} instructions={:?} llc_misses={:?} branch_misses={:?} \
+         dtlb_loads={:?} dtlb_load_misses={:?} dtlb_store_misses={:?}",
         pmu_capture.availability.available,
         pmu_capture.ipc(),
         pmu_capture.counters.cycles,
         pmu_capture.counters.instructions,
         pmu_capture.counters.llc_misses,
-        pmu_capture.counters.branch_misses
+        pmu_capture.counters.branch_misses,
+        pmu_capture.counters.dtlb_loads,
+        pmu_capture.counters.dtlb_load_misses,
+        pmu_capture.counters.dtlb_store_misses
     );
     println!("pmu_reason: {}", pmu_capture.availability.reason);
+    if let Some(reason) = instrumentation.get("reason").and_then(Value::as_str) {
+        println!("instrumentation_warning: {reason}");
+    }
     println!(
         "jfr: enabled={} available={} gc_pause_events={} safepoint_begin_events={} \
          safepoint_end_events={} allocation_sample_events={} monitor_enter_events={} \
@@ -1265,12 +1300,41 @@ fn annotate_c2c_java_methods(rows: &mut [jprof_common::C2cHotspotRow]) {
     }
 }
 
+/// Run `repeat` bounded c2c captures, annotate each run, and return the merged
+/// capture (used for persistence) plus the per-run/consistency summary.
+///
+/// When c2c is unavailable no `perf` subprocess is spawned; the result keeps
+/// the previous `None` capture so unavailable counters stay `null`, never `0`.
+fn capture_c2c_repeated(
+    availability: &jprof_common::C2cAvailability,
+    target_pids: &[u32],
+    duration: u64,
+    repeat: u32,
+) -> Result<(Option<C2cCapture>, Value)> {
+    if !availability.available {
+        return Ok((None, c2c_repeat_summary(&[], repeat, duration)));
+    }
+    let mut captures = Vec::with_capacity(repeat as usize);
+    for _ in 0..repeat {
+        let mut capture =
+            capture_c2c(availability, target_pids, duration).context("perf c2c capture failed")?;
+        annotate_c2c_java_methods(&mut capture.report.hotspots);
+        annotate_mappings(&mut capture.report.hotspots);
+        captures.push(capture);
+    }
+    let summary = c2c_repeat_summary(&captures, repeat, duration);
+    Ok((merge_c2c_captures(&captures), summary))
+}
+
 fn run_c2c(args: C2cArgs) -> Result<()> {
     if !(1..=MAX_C2C_CAPTURE_SECS).contains(&args.duration) {
         bail!(
             "--duration must be in 1..={MAX_C2C_CAPTURE_SECS} seconds for perf c2c \
              (bounded to keep the high-overhead event sampling short)"
         );
+    }
+    if !(1..=MAX_C2C_REPEATS).contains(&args.repeat) {
+        bail!("--repeat must be in 1..={MAX_C2C_REPEATS}");
     }
 
     let mut requested = args.pid.clone();
@@ -1300,29 +1364,22 @@ fn run_c2c(args: C2cArgs) -> Result<()> {
         require_alive(&target_pids)?;
 
         let availability = detect_c2c_availability();
-        let mut capture = if availability.available {
-            Some(
-                capture_c2c(&availability, &target_pids, args.duration)
-                    .context("perf c2c capture failed")?,
-            )
-        } else {
-            None
-        };
-        if let Some(capture) = capture.as_mut() {
-            annotate_c2c_java_methods(&mut capture.report.hotspots);
-            annotate_mappings(&mut capture.report.hotspots);
-        }
+        let (capture, repeat) =
+            capture_c2c_repeated(&availability, &target_pids, args.duration, args.repeat)?;
         let effective = capture
             .as_ref()
             .map(|capture| &capture.availability)
             .unwrap_or(&availability);
-        let c2c_json = c2c_config_value(
+        let mut c2c_json = c2c_config_value(
             effective,
             capture.as_ref(),
             args.duration,
             &target_pids,
             "manual",
         );
+        if args.repeat > 1 {
+            c2c_json["repeat"] = repeat.clone();
+        }
         {
             let mut conn = open_db(&args.db)?;
             update_session_c2c_config(&conn, session_id, &c2c_json)?;
@@ -1345,6 +1402,7 @@ fn run_c2c(args: C2cArgs) -> Result<()> {
                 .map(|capture| capture.duration_ms)
                 .unwrap_or(0.0),
             &hotspots,
+            (args.repeat > 1).then_some(&repeat),
         )?;
         return Ok(());
     }
@@ -1359,29 +1417,22 @@ fn run_c2c(args: C2cArgs) -> Result<()> {
     let start_wall_iso = wall_iso8601_now();
 
     let availability = detect_c2c_availability();
-    let mut capture = if availability.available {
-        Some(
-            capture_c2c(&availability, &target_pids, args.duration)
-                .context("perf c2c capture failed")?,
-        )
-    } else {
-        None
-    };
-    if let Some(capture) = capture.as_mut() {
-        annotate_c2c_java_methods(&mut capture.report.hotspots);
-        annotate_mappings(&mut capture.report.hotspots);
-    }
+    let (capture, repeat) =
+        capture_c2c_repeated(&availability, &target_pids, args.duration, args.repeat)?;
     let effective = capture
         .as_ref()
         .map(|capture| &capture.availability)
         .unwrap_or(&availability);
-    let c2c_json = c2c_config_value(
+    let mut c2c_json = c2c_config_value(
         effective,
         capture.as_ref(),
         args.duration,
         &target_pids,
         "manual",
     );
+    if args.repeat > 1 {
+        c2c_json["repeat"] = repeat.clone();
+    }
     let config_json = json!({
         "command": "c2c",
         "spec_version": 1,
@@ -1418,6 +1469,7 @@ fn run_c2c(args: C2cArgs) -> Result<()> {
             .map(|capture| capture.duration_ms)
             .unwrap_or(0.0),
         &hotspots,
+        (args.repeat > 1).then_some(&repeat),
     )?;
     Ok(())
 }
@@ -1433,8 +1485,10 @@ fn print_c2c_result(
     availability: &jprof_common::C2cAvailability,
     duration_ms: f64,
     hotspots: &[jprof_common::C2cHotspotRow],
+    repeat: Option<&Value>,
 ) -> Result<()> {
     let hotspot_json: Vec<Value> = hotspots.iter().map(|row| row.to_json()).collect();
+    let mapping_groups = jprof_common::c2c_mapping_groups(hotspots, 20);
     if json_output {
         let value = json!({
             "session_id": session_id,
@@ -1452,6 +1506,8 @@ fn print_c2c_result(
             "trigger": "manual",
             "hotspot_count": hotspots.len(),
             "java_methods_mapped": hotspots.iter().filter(|row| row.java_method.is_some()).count(),
+            "mapping_groups": mapping_groups,
+            "repeat": repeat,
             "hotspots": hotspot_json,
         });
         println!("{}", serde_json::to_string(&value)?);
@@ -1473,6 +1529,78 @@ fn print_c2c_result(
         duration_ms,
         target_pids
     );
+    if let Some(repeat) = repeat {
+        let completed = repeat.get("completed").and_then(Value::as_u64).unwrap_or(0);
+        let requested = repeat.get("requested").and_then(Value::as_u64).unwrap_or(0);
+        if requested > 1 {
+            let rate = |value: Option<&Value>| value.and_then(Value::as_f64).unwrap_or(0.0);
+            let stats = repeat.get("run_rate_stats").cloned().unwrap_or(Value::Null);
+            println!(
+                "c2c: repeat {completed}/{requested} runs: hitm_per_sec total={:.3} \
+                 median={:.3} range={:.3}..{:.3} ({} run(s) with HITM)",
+                rate(
+                    repeat
+                        .get("totals")
+                        .and_then(|totals| totals.get("hitm_per_sec"))
+                ),
+                rate(stats.get("median_per_sec")),
+                rate(stats.get("min_per_sec")),
+                rate(stats.get("max_per_sec")),
+                repeat
+                    .get("runs_with_hitm")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
+            );
+            if let Some(groups) = repeat.get("groups").and_then(Value::as_array) {
+                let consistent: Vec<&Value> = groups
+                    .iter()
+                    .filter(|group| {
+                        group
+                            .get("consistent")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false)
+                    })
+                    .collect();
+                if consistent.is_empty() {
+                    println!("c2c: no mapping group recurred in at least half of the runs");
+                } else {
+                    println!("c2c: consistent groups (recurred in >= half of runs):");
+                    for group in consistent.iter().take(8) {
+                        println!(
+                            "  mapping={:?} kind={:?} hitm_per_sec={:.3} presence={}/{}",
+                            group.get("mapping"),
+                            group.get("mapping_kind"),
+                            rate(group.get("hitm_per_sec")),
+                            group
+                                .get("runs_present")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(0),
+                            group.get("runs_total").and_then(Value::as_u64).unwrap_or(0),
+                        );
+                    }
+                }
+            }
+        }
+    }
+    if let Some(groups) = mapping_groups.get("groups").and_then(Value::as_array) {
+        if !groups.is_empty() {
+            println!("c2c: mapping groups (data-address attribution):");
+            for group in groups.iter().take(8) {
+                println!(
+                    "  mapping={:?} kind={:?} offsets={:?} lcl_hitm={} rmt_hitm={} rows={}",
+                    group.get("mapping"),
+                    group.get("mapping_kind"),
+                    group.get("offsets"),
+                    group.get("local_hitm").and_then(Value::as_i64).unwrap_or(0),
+                    group
+                        .get("remote_hitm")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0),
+                    group.get("rows").and_then(Value::as_u64).unwrap_or(0),
+                );
+            }
+        }
+    }
     for row in hotspots {
         println!(
             "  cacheline={} pid={:?} tid={:?} symbol={:?} module={:?} code_addr={:?} java_method={:?} lcl_hitm={} rmt_hitm={} loads={:?} stores={:?}",
@@ -1696,10 +1824,15 @@ fn run_summarize(args: SummarizeArgs) -> Result<()> {
     }
 
     let config: Value = serde_json::from_str(&session.config_json).unwrap_or(Value::Null);
+    let instrumentation = jprof_common::instrumentation_status(&config);
+    if let Some(reason) = instrumentation.get("reason").and_then(Value::as_str) {
+        println!("\n[instrumentation] WARNING: {reason}");
+    }
     if let Some(pmu) = load_pmu_window(&conn, &args.session)? {
         let pmu_config = config.get("pmu").cloned().unwrap_or(Value::Null);
         println!(
-            "\n[pmu] available={} ipc={:?} cycles={:?} instructions={:?} llc_misses={:?} branch_misses={:?}",
+            "\n[pmu] available={} ipc={:?} cycles={:?} instructions={:?} llc_misses={:?} branch_misses={:?} \
+             dtlb_loads={:?} dtlb_load_misses={:?} dtlb_store_misses={:?}",
             pmu_config
                 .get("available")
                 .and_then(Value::as_bool)
@@ -1708,7 +1841,10 @@ fn run_summarize(args: SummarizeArgs) -> Result<()> {
             pmu.cycles,
             pmu.instructions,
             pmu.llc_misses,
-            pmu.branch_misses
+            pmu.branch_misses,
+            pmu.dtlb_loads,
+            pmu.dtlb_load_misses,
+            pmu.dtlb_store_misses
         );
         println!(
             "[pmu] reason: {}",
@@ -1717,6 +1853,9 @@ fn run_summarize(args: SummarizeArgs) -> Result<()> {
                 .and_then(Value::as_str)
                 .unwrap_or("<no reason recorded>")
         );
+        if let Some(unavailable) = pmu_config.get("unavailable_counters") {
+            println!("[pmu] unavailable_counters: {unavailable}");
+        }
     } else {
         println!("\n[pmu] no pmu_windows row for this session (not an eBPF capture window)");
     }

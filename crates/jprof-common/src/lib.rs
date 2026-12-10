@@ -20,6 +20,7 @@ pub mod db;
 pub mod diff;
 pub mod env;
 pub mod handoff;
+pub mod instrumentation;
 pub mod jfr;
 pub mod jfr_custom;
 pub mod jfr_series;
@@ -34,11 +35,12 @@ pub use asm::{
     MAX_METHOD_ASM_ROWS,
 };
 pub use c2c::{
-    annotate_mappings, c2c_config_json, c2c_config_value, capture_c2c, detect_c2c_availability,
-    detect_c2c_with, insert_c2c_hotspots, load_c2c_hotspots, parse_c2c_report,
-    replace_c2c_hotspots, session_target_pids, update_session_c2c_config, C2cAvailability,
-    C2cCapture, C2cHotspotRow, C2cReport, C2cReportSummary, DEFAULT_C2C_CAPTURE_SECS,
-    DEFAULT_C2C_HOTSPOTS, MAX_C2C_CAPTURE_SECS, MAX_C2C_HOTSPOTS, MAX_C2C_HOTSPOTS_RETURNED,
+    annotate_mappings, c2c_config_json, c2c_config_value, c2c_mapping_groups, c2c_repeat_summary,
+    capture_c2c, detect_c2c_availability, detect_c2c_with, insert_c2c_hotspots, load_c2c_hotspots,
+    mapping_kind, merge_c2c_captures, parse_c2c_report, replace_c2c_hotspots, session_target_pids,
+    update_session_c2c_config, C2cAvailability, C2cCapture, C2cHotspotRow, C2cReport,
+    C2cReportSummary, DEFAULT_C2C_CAPTURE_SECS, DEFAULT_C2C_HOTSPOTS, MAX_C2C_CAPTURE_SECS,
+    MAX_C2C_HOTSPOTS, MAX_C2C_HOTSPOTS_RETURNED, MAX_C2C_REPEATS,
 };
 pub use clock::{mono_now_ns, wall_iso8601_now};
 pub use cpu_accounting::{
@@ -68,6 +70,7 @@ pub use handoff::{
     insert_handoff_latency, load_handoff_latency, percentile_ns as handoff_percentile_ns,
     HandoffLatencyRow, HANDOFF_BUCKETS,
 };
+pub use instrumentation::instrumentation_status;
 pub use jfr::{
     jfr_config_from_json, parse_iso_duration_ns, parse_jfr_allocation_samples,
     parse_jfr_execution_samples, parse_jfr_monitor_enter, parse_jfr_summary,

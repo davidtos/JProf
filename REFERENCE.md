@@ -209,7 +209,7 @@ MCP tools implemented (SPEC.md §4.5 tools 1–7 plus the direct session-data ex
 | `get_folded_stacks` | `kind` (`cpu`/`off_cpu`/`syscall`/`futex`), optional `thread_filter` (tid or name substring), `frame_prefix`, `min_pct` (default 0.5). Lines retain stored `[inlined]` and `file:line` annotations; response includes total samples and `pruned_pct`. |
 | `query_sql` | One read-only `SELECT`/`WITH`/table-valued `PRAGMA`; writes/DDL and multi-statement SQL are rejected before execution; 200-row cap and 2 s progress-handler timeout. |
 | `get_uring_outliers` | Paged slowest latency-gated `io_uring` completions (`limit` 1..=2000 default 200, optional `offset`, `next_offset`) with opcode, latency, io-wq flag, stitched block latency (`null` when unstitched, never zero), `user_data`, `res`, the symbolized submission stack, plus the full-DB `stack_aggregate` and `block_stitch`. |
-| `diff_sessions` | Baseline vs candidate KPI deltas (CPU, off-CPU, uring p50/p99, io-wq fallbacks, IPC) and top positive/negative differential folded stacks (percentage-share based). Additive blocks compare futex waits/time, handoff latency (all/cross-process), syscall count/total/p50/p99/max per configured preset, per-thread PMU cycles/instructions/IPC, JFR custom-event counts, custom-pair residence, and c2c HITM plus resolved mapping summaries; missing channels are `null`. |
+| `diff_sessions` | Baseline vs candidate KPI deltas (CPU, off-CPU, uring p50/p99, io-wq fallbacks, IPC) and top positive/negative differential folded stacks (percentage-share based). Additive blocks compare futex waits/time, handoff latency (all/cross-process), syscall count/total/p50/p99/max per configured preset, per-thread PMU cycles/instructions/IPC, JFR custom-event counts, custom-pair residence, c2c HITM plus resolved mapping summaries, and repeated-c2c rates/consistency transitions; missing channels are `null`. |
 | `list_sessions` | Bounded page of persisted sessions (newest first; `limit` 1..=200 default 50, `offset`, optional case-insensitive `label` substring). Each row has id/pid/label/start/end/wall/duration/`dropped_events`, `config_json` target pids, per-kind folded-stack row+sample totals, and PMU/JFR/c2c/CPU-accounting presence (`pmu_present`, `jfr_present`, `c2c_present`, `cpu_accounting_present`/`cpu_accounting_threads`) with availability when recorded. |
 | `get_session_details` | One comprehensive bounded document: session row, `config_json`, `env_snapshot`, per-kind folded totals, recent PSI samples+summary, PMU row/availability, per-thread CPU-accounting summary (totals + top 10 threads), JFR summary incl. `execution_samples.top_methods`/`top_stacks`, top handoffs, io_uring histogram summary + full-DB outlier stack aggregate + block-stitch diagnostics, c2c availability/top hotspots, and the method count (not the method list). Embedded caps are echoed in `limits`. |
 | `get_pmu` | Persisted PMU aggregate counters/IPC plus real per-thread `threads`/`top_threads`, `available` and a concrete `reason`; unavailable counters stay explicit `null`. |
@@ -398,13 +398,18 @@ jprof c2c --session <session-id> --pid 1234 --duration 3 --db /tmp/jprof.db
 
 # Machine-readable:
 jprof c2c --pid 1234 --duration 3 --db /tmp/jprof.db --json
+
+# Repeat five 2 s windows to measure run-to-run variation (HITM/s + consistency):
+jprof c2c --pid <producer> --pid <consumer> --duration 2 --repeat 5 \
+  --db /tmp/jprof.db --json
 ```
 
 MCP exposes the same two operations:
 
-* `capture_c2c(session_id?, pid?, pids?, pgid?, duration_sec?: 1..=10, default 3)`
-  — bounded `perf c2c record` + `perf c2c report`; attaches to
-  `session_id` when given, otherwise creates a c2c-only session.
+* `capture_c2c(session_id?, pid?, pids?, pgid?, duration_sec?: 1..=10,
+  default 3, repeat?: 1..=5, default 1)` — bounded `perf c2c record` +
+  `perf c2c report`; attaches to `session_id` when given, otherwise creates a
+  c2c-only session.
 * `get_c2c_hotspots(session_id, limit?: 1..=200, default 20)`
   — returns `cacheline`, `pid`, `tid`, `symbol`, `module`, `code_addr`,
   `java_method`, `local_hitm`, `remote_hitm`, `loads`, `stores`, `source`,
@@ -413,6 +418,42 @@ MCP exposes the same two operations:
 
 `get_overview` gains a `c2c` block with the availability/reason and the top five
 hotspots.
+
+### Repeated runs and statistical strength
+
+A single 1–10 s c2c window sees only a few dozen HITMs even on a truly false-
+sharing line, so a raw count is directional, not an attribution. `--repeat N`
+(`repeat` over MCP) runs the bounded capture N times and reports, in `repeat`:
+
+* `per_run[]` — each run's `sampling_sec` (requested window), `wall_sec`
+  (measured, including `perf` startup), `local_hitm`, `remote_hitm`,
+  `total_hitm` and `hitm_per_sec`, so a run that saw nothing cannot hide behind
+  a total;
+* `totals` — summed HITM/loads/stores and the aggregate `hitm_per_sec` over
+  the sampling seconds (`captured_sec`, i.e. `completed x duration_sec`), not
+  over wall time;
+* `run_rate_stats` — `min_per_sec` / `median_per_sec` / `max_per_sec` across
+  runs, the run-to-run spread;
+* `groups[]` — per-mapping HITM and `hitm_per_sec` with `runs_present`,
+  `presence` and `consistent`. A group is `consistent` only when it carried at
+  least one HITM in **at least half** of the completed runs and in **at least
+  two** runs, so a single-window capture never claims consistency.
+
+Persisted hotspot rows are **summed** across runs (same cacheline/pid/tid/
+`code_addr`/mapping identity), so ranking is preserved; per-site `loads`/
+`stores` stay `null` if any contributing run lacked them. A block is written
+only when `--repeat` is greater than 1; `repeat: null` means the capture was a
+single window. It is stored in `config_json.c2c.repeat` and returned by
+`get_c2c_hotspots`/`get_overview`.
+`jprof diff` / `diff_sessions` then compares the two sessions' `repeat` blocks
+(see the `c2c.repeat` diff block below), so an A/B claim is
+`stopped` + `comparable`, not just a lower raw count.
+
+```text
+c2c: repeat 5/5 runs: hitm_per_sec total=4.820 median=4.610 range=3.900..5.700 (4 run(s) with HITM)
+c2c: consistent groups (recurred in >= half of runs):
+  mapping="/dev/shm/ipcring.ring" kind="shared_memory" hitm_per_sec=4.610 presence=4/5
+```
 
 At annotation time jprof resolves each hotspot's data address against
 `/proc/<pid>/maps` and records the containing mapping and file offset.  A ring
@@ -430,6 +471,9 @@ every user mapping.  It does not change the HITM counts.
   group, and the private temp directory is removed on success and failure.
 * `perf c2c report` is capped at 30 s and at most 2000 hotspot rows are
   persisted (largest combined HITM first).
+* `repeat` is capped at **5** runs, so the worst case is `5 x 10 s` of
+  high-overhead sampling plus report parsing; `repeat` and `duration_sec` are
+  validated independently and rejected, never silently clamped.
 * The capture runs only against concrete `-p pid[,pid]` targets; `pgid` is
   expanded once at capture time (max 16 targets).
 
@@ -1413,6 +1457,14 @@ adds seven blocks:
   `/proc/<pid>/maps` paths with row and HITM sums per session; they are listed
   per side rather than compared because an unresolved row (process exited or
   non-user address) is not an idle mapping.
+  `c2c.repeat` compares repeated-capture evidence: per-side `completed`,
+  `runs_with_hitm`, `evidence_sufficient`, `hitm_per_sec` and
+  `run_rate_stats`, a `hitm_per_sec` Kpi delta, and `transitions` — the union of
+  mapping groups with `stopped` (consistent in baseline, not in candidate;
+  listed first), `started`, `still_consistent` or `not_consistent`, plus
+  `delta_per_sec`. `comparable` requires at least two completed runs on both
+  sides; otherwise `warnings` carries `c2c_repeat_insufficient` (too few runs)
+  or `c2c_repeat_one_sided` (only one session was repeated).
 
 Every new block carries a short `note` describing its measurement. The
 differential stack selection and `kind`/`min_delta_pct` behavior are unchanged.
@@ -1787,3 +1839,37 @@ warmup, stops it through the daemon `stop_capture` RPC at the end of the
 measurement iterations, and attaches `@Param` values and primary/secondary JMH
 scores with `annotate_session`. `list_sessions` exposes that block as
 `benchmark`; `diff_sessions.benchmark` compares scores, units and params.
+
+### IpcRing feedback follow-up
+
+The 2026-12-10 IpcRing report asked for TLB visibility, mapping-based c2c
+attribution, an instrumented-run warning and a single global reason for
+unsupported counters. Those are now part of the capture/read path:
+
+- **dTLB PMU counters.** `PmuCounter` adds `dTLB-loads` (cache DTLB, READ,
+  ACCESS), `dTLB-load-misses` (READ, MISS) and `dTLB-store-misses` (WRITE,
+  MISS). They are collected per thread alongside cycles/instructions/LLC/
+  branch misses, persisted in `pmu_windows.dtlb_*`, exposed per-thread, aggregated per
+  target process (`get_pmu.processes`/`top_processes`), and diffed as `dtlb_loads`/`dtlb_load_misses`/
+  `dtlb_store_misses` plus `dtlb_load_miss_rate`. An unsupported event (for
+  example `dTLB-store-misses` on this AMD host) is SQL `NULL` with a reason,
+  never zero.
+- **One global unavailability map.** `get_pmu.unavailable_counters` (and
+  `sessions.config_json.pmu.unavailable_counters`) maps each unsupported
+  counter to its reason once. `reason` names the unavailable counter keys
+  instead of repeating every errno per thread.
+- **Instrumented-run marking.** `get_pmu.instrumentation`,
+  `list_sessions[].instrumentation` and `capture_window.instrumentation`
+  report `jfr_enabled`, `method_timing_enabled`, `pmu_instrumented` and a
+  concrete reason. `diff_sessions.instrumentation.pmu_comparable` is `false`
+  and `warnings` contains `instrumented_pmu` when either side used JFR or
+  JEP 520 method timing. `jprof record` prints a warning when
+  `--jfr-method` is set; `jprof summarize` prints `[instrumentation] WARNING`.
+- **c2c mapping groups.** `get_c2c_hotspots.mapping_groups` groups rows by
+  backing `/proc/<pid>/maps` path and PID, with `mapping_kind`
+  (`shared_memory`, `anonymous`, `native_library`, `file`, ...), offsets,
+  HITM totals, loads/stores and resolved Java methods. This remains useful when
+  `java_method` is unavailable. `java_mapping` reports `available:false` with
+  the reason (usually a missing `/tmp/jprof-<pid>.jitbin`) and the daemon logs
+  one warning; a raw JIT-address row still maps to "ring data + offset" via
+  the group.

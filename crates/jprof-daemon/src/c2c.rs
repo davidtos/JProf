@@ -34,7 +34,10 @@ pub fn annotate_java_methods(rows: &mut [C2cHotspotRow], sample_ts_ns: u64) -> u
         };
         let log = logs.entry(pid).or_insert_with(|| {
             JitLog::from_pid(pid).unwrap_or_else(|err| {
-                eprintln!("jprof daemon: c2c Java mapping skipped for pid {pid}: {err:#}");
+                eprintln!(
+                    "jprof daemon: c2c Java method mapping unavailable for pid {pid}: {err:#}; \
+                     data-address mapping groups remain valid"
+                );
                 JitLog::default()
             })
         });
@@ -192,6 +195,37 @@ fn availability_field(config: &Value, name: &str) -> Value {
     config.get(name).cloned().unwrap_or(Value::Null)
 }
 
+fn java_mapping_status(config: &Value) -> Value {
+    let mapped = config
+        .get("java_methods_mapped")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let total = config
+        .get("hotspot_count")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    if total == 0 {
+        return json!({
+            "available": false,
+            "mapped": 0,
+            "reason": "no c2c hotspots were captured",
+        });
+    }
+    if mapped > 0 {
+        json!({
+            "available": true,
+            "mapped": mapped,
+            "reason": format!("{mapped} of {total} hotspot row(s) resolved to a Java method through the JVMTI .jitbin"),
+        })
+    } else {
+        json!({
+            "available": false,
+            "mapped": 0,
+            "reason": "no c2c row resolved to a Java method; the target's /tmp/jprof-<pid>.jitbin was missing/unreadable or the code addresses were outside live JIT regions. HITM counts remain valid and mapping_groups still attributes the data address to ring shared memory / JVM heap / native libraries.",
+        })
+    }
+}
+
 /// Build the `get_c2c_hotspots` response.
 pub fn c2c_hotspots(conn: &Connection, session_id: &str, limit: u32) -> Result<Value> {
     crate::overview::ensure_session(conn, session_id)?;
@@ -205,6 +239,8 @@ pub fn c2c_hotspots(conn: &Connection, session_id: &str, limit: u32) -> Result<V
         |row| row.get(0),
     )?;
     let rows = load_c2c_hotspots(conn, session_id, limit)?;
+    let all_rows = load_c2c_hotspots(conn, session_id, MAX_C2C_HOTSPOTS_RETURNED)?;
+    let mapping_groups = jprof_common::c2c_mapping_groups(&all_rows, 20);
     let hotspots: Vec<Value> = rows.iter().map(hotspot_json).collect();
     match config {
         Some(config) => Ok(json!({
@@ -218,8 +254,11 @@ pub fn c2c_hotspots(conn: &Connection, session_id: &str, limit: u32) -> Result<V
             "events": availability_field(&config, "events"),
             "java_methods_mapped": availability_field(&config, "java_methods_mapped"),
             "mappings_resolved": availability_field(&config, "mappings_resolved"),
+            "java_mapping": java_mapping_status(&config),
+            "mapping_groups": mapping_groups,
             "duration_sec": availability_field(&config, "duration_sec"),
             "trigger": availability_field(&config, "trigger"),
+            "repeat": availability_field(&config, "repeat"),
             "limit": limit,
             "count": hotspots.len(),
             "total_hotspots": total,
@@ -234,8 +273,14 @@ pub fn c2c_hotspots(conn: &Connection, session_id: &str, limit: u32) -> Result<V
             "virtualization": Value::Null,
             "perf_path": Value::Null,
             "events": Value::Null,
+            "java_mapping": Value::Null,
+            "mapping_groups": jprof_common::c2c_mapping_groups(
+                &load_c2c_hotspots(conn, session_id, MAX_C2C_HOTSPOTS_RETURNED)?,
+                20,
+            ),
             "duration_sec": Value::Null,
             "trigger": Value::Null,
+            "repeat": Value::Null,
             "limit": limit,
             "count": 0,
             "total_hotspots": total,
@@ -253,6 +298,8 @@ pub fn c2c_overview(conn: &Connection, session_id: &str) -> Result<Value> {
         |row| row.get(0),
     )?;
     let rows = load_c2c_hotspots(conn, session_id, 5)?;
+    let all_rows = load_c2c_hotspots(conn, session_id, MAX_C2C_HOTSPOTS_RETURNED)?;
+    let mapping_groups = jprof_common::c2c_mapping_groups(&all_rows, 12);
     let top: Vec<Value> = rows.iter().map(hotspot_json).collect();
     match config {
         Some(config) => Ok(json!({
@@ -265,8 +312,11 @@ pub fn c2c_overview(conn: &Connection, session_id: &str) -> Result<Value> {
             "events": availability_field(&config, "events"),
             "java_methods_mapped": availability_field(&config, "java_methods_mapped"),
             "mappings_resolved": availability_field(&config, "mappings_resolved"),
+            "java_mapping": java_mapping_status(&config),
+            "mapping_groups": mapping_groups,
             "duration_sec": availability_field(&config, "duration_sec"),
             "trigger": availability_field(&config, "trigger"),
+            "repeat": availability_field(&config, "repeat"),
             "hotspot_count": total,
             "top_hotspots": top,
         })),
@@ -278,8 +328,14 @@ pub fn c2c_overview(conn: &Connection, session_id: &str) -> Result<Value> {
             "virtualization": Value::Null,
             "perf_path": Value::Null,
             "events": Value::Null,
+            "java_mapping": Value::Null,
+            "mapping_groups": jprof_common::c2c_mapping_groups(
+                &load_c2c_hotspots(conn, session_id, MAX_C2C_HOTSPOTS_RETURNED)?,
+                12,
+            ),
             "duration_sec": Value::Null,
             "trigger": Value::Null,
+            "repeat": Value::Null,
             "hotspot_count": 0,
             "top_hotspots": [],
         })),
@@ -329,8 +385,39 @@ mod tests {
             instructions: Some(instructions),
             llc_misses: Some(llc_misses),
             branch_misses: Some(1),
+            dtlb_loads: Some(10),
+            dtlb_load_misses: Some(1),
+            dtlb_store_misses: Some(0),
             ipc: None,
         }
+    }
+
+    #[test]
+    fn java_mapping_status_warns_when_no_method_resolved() {
+        let missing = java_mapping_status(&json!({
+            "hotspot_count": 10,
+            "java_methods_mapped": 0,
+        }));
+        assert_eq!(missing["available"], false);
+        assert!(missing["reason"].as_str().unwrap().contains("jitbin"));
+        assert!(missing["reason"]
+            .as_str()
+            .unwrap()
+            .contains("mapping_groups"));
+
+        let partial = java_mapping_status(&json!({
+            "hotspot_count": 10,
+            "java_methods_mapped": 3,
+        }));
+        assert_eq!(partial["available"], true);
+        assert_eq!(partial["mapped"], 3);
+
+        let empty = java_mapping_status(&json!({"hotspot_count": 0}));
+        assert_eq!(empty["available"], false);
+        assert!(empty["reason"]
+            .as_str()
+            .unwrap()
+            .contains("no c2c hotspots"));
     }
 
     #[test]
@@ -384,6 +471,9 @@ mod tests {
             instructions: Some(500),
             llc_misses: None,
             branch_misses: Some(7),
+            dtlb_loads: Some(10),
+            dtlb_load_misses: Some(1),
+            dtlb_store_misses: Some(0),
             ipc: Some(0.5),
         };
         let decision = evaluate_auto_c2c(
@@ -460,7 +550,13 @@ mod tests {
             "vendor": "amd",
             "virtualization": "none",
             "perf_path": "/usr/bin/perf",
-            "hotspot_count": 2
+            "hotspot_count": 2,
+            "repeat": {
+                "requested": 3,
+                "completed": 3,
+                "failed": 0,
+                "groups": [{"mapping": "/dev/shm/ring", "consistent": true}]
+            }
         }));
         insert_c2c_hotspots(
             &mut conn,
@@ -512,9 +608,12 @@ mod tests {
             result["hotspots"][1]["java_method"],
             "pkg.Low.run(Low.java:1)"
         );
+        assert_eq!(result["repeat"]["completed"], 3);
+        assert_eq!(result["repeat"]["groups"][0]["consistent"], true);
         let overview = c2c_overview(&conn, &session_id).unwrap();
         assert_eq!(overview["hotspot_count"], 2);
         assert_eq!(overview["top_hotspots"][0]["cacheline"], "0x2000");
+        assert_eq!(overview["repeat"]["completed"], 3);
         assert!(c2c_hotspots(&conn, &session_id, 0).is_err());
         assert!(c2c_hotspots(&conn, &session_id, 201).is_err());
     }

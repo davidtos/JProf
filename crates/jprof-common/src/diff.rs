@@ -119,9 +119,34 @@ pub fn diff_sessions(
     let baseline = SessionKpis::load(conn, baseline_id)?;
     let candidate = SessionKpis::load(conn, candidate_id)?;
 
-    let (hardware, warnings) = hardware_block(conn, baseline_id, candidate_id)?;
+    let (hardware, mut warnings) = hardware_block(conn, baseline_id, candidate_id)?;
     let method_asm = method_asm_block(conn, baseline_id, candidate_id)?;
     let benchmark = benchmark_block(conn, baseline_id, candidate_id)?;
+    let instrumentation = json!({
+        "baseline": baseline.instrumentation,
+        "candidate": candidate.instrumentation,
+        "pmu_comparable": !baseline.instrumentation.get("pmu_instrumented").and_then(Value::as_bool).unwrap_or(false)
+            && !candidate.instrumentation.get("pmu_instrumented").and_then(Value::as_bool).unwrap_or(false),
+    });
+    let baseline_instrumented = baseline
+        .instrumentation
+        .get("pmu_instrumented")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let candidate_instrumented = candidate
+        .instrumentation
+        .get("pmu_instrumented")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if baseline_instrumented || candidate_instrumented {
+        warnings.push(json!({
+            "code": "instrumented_pmu",
+            "severity": "warning",
+            "baseline_instrumented": baseline_instrumented,
+            "candidate_instrumented": candidate_instrumented,
+            "message": "JFR and/or JEP 520 method timing instrumented at least one side; PMU counters and throughput are not a clean comparison. Keep a no-JFR/no-method-timing run for headline numbers.",
+        }));
+    }
     let stacks = differential_stacks(conn, baseline_id, candidate_id, kind, min_delta_pct)?;
     let futex = futex_block(&baseline, &candidate);
     let handoffs = handoff_block(&baseline, &candidate);
@@ -132,6 +157,9 @@ pub fn diff_sessions(
     let pmu = pmu_block(&baseline, &candidate);
     let cpu_accounting = cpu_accounting_block(&baseline, &candidate);
     let c2c = c2c_block(&baseline, &candidate);
+    if let Some(warning) = c2c_repeat_warning(&baseline.c2c, &candidate.c2c) {
+        warnings.push(warning);
+    }
 
     Ok(json!({
         "baseline_id": baseline_id,
@@ -155,6 +183,18 @@ pub fn diff_sessions(
                 candidate.io_wq_fallbacks as f64,
             ).to_json(),
             "ipc": Kpi::optional(baseline.ipc, candidate.ipc).to_json(),
+            "dtlb_loads": Kpi::optional(
+                baseline.pmu_aggregate.dtlb_loads.map(|v| v as f64),
+                candidate.pmu_aggregate.dtlb_loads.map(|v| v as f64),
+            ).to_json(),
+            "dtlb_load_misses": Kpi::optional(
+                baseline.pmu_aggregate.dtlb_load_misses.map(|v| v as f64),
+                candidate.pmu_aggregate.dtlb_load_misses.map(|v| v as f64),
+            ).to_json(),
+            "dtlb_store_misses": Kpi::optional(
+                baseline.pmu_aggregate.dtlb_store_misses.map(|v| v as f64),
+                candidate.pmu_aggregate.dtlb_store_misses.map(|v| v as f64),
+            ).to_json(),
             "dropped_events": Kpi::both(
                 baseline.dropped_events as f64,
                 candidate.dropped_events as f64,
@@ -177,6 +217,7 @@ pub fn diff_sessions(
         "c2c": c2c,
         "method_asm": method_asm,
         "benchmark": benchmark,
+        "instrumentation": instrumentation,
         "stacks": stacks,
     }))
 }
@@ -799,6 +840,41 @@ struct C2cKpis {
     mappings_resolved: i64,
     mappings: BTreeMap<String, C2cMappingKpis>,
     mappings_truncated: bool,
+    /// Parsed `config_json.c2c.repeat`; `None` for single-run captures (and
+    /// sessions recorded before repeated c2c existed).
+    repeat: Option<C2cRepeatKpis>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct C2cRepeatKpis {
+    requested: u64,
+    completed: u64,
+    failed: u64,
+    captured_sec: Option<f64>,
+    hitm_per_sec: Option<f64>,
+    min_per_sec: Option<f64>,
+    median_per_sec: Option<f64>,
+    max_per_sec: Option<f64>,
+    runs_with_hitm: u64,
+    groups: BTreeMap<String, C2cRepeatGroupKpis>,
+    groups_truncated: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+struct C2cRepeatGroupKpis {
+    mapping: Option<String>,
+    pid: Option<i64>,
+    hitm_per_sec: Option<f64>,
+    runs_present: u64,
+    consistent: bool,
+}
+
+impl C2cRepeatKpis {
+    /// Two completed runs are the minimum for the spread and the consistency
+    /// flag to mean anything; a single run is only a point sample.
+    fn evidence_sufficient(&self) -> bool {
+        self.completed >= 2
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -847,7 +923,9 @@ struct SessionKpis {
     syscalls: BTreeMap<String, SyscallKpis>,
     syscall_threads: BTreeMap<(String, u32), SyscallThreadKpis>,
     pmu_available: Option<bool>,
+    pmu_aggregate: PmuCounters,
     pmu_threads: BTreeMap<u32, PmuCounters>,
+    instrumentation: Value,
     cpu_accounting: CpuAccountingKpis,
     c2c: C2cKpis,
 }
@@ -865,7 +943,8 @@ impl SessionKpis {
         let (handoffs, cross_process_handoffs) = handoff_kpis(conn, session_id)?;
         let syscalls = syscall_kpis(conn, session_id)?;
         let syscall_threads = syscall_thread_kpis(conn, session_id)?;
-        let (pmu_available, pmu_threads) = pmu_kpis(&config);
+        let (pmu_available, pmu_aggregate, pmu_threads) = pmu_kpis(&config);
+        let instrumentation = crate::instrumentation::instrumentation_status(&config);
         let cpu_accounting = cpu_accounting_kpis(conn, session_id, &config)?;
         let c2c = c2c_kpis(conn, session_id, &config)?;
         Ok(Self {
@@ -889,7 +968,9 @@ impl SessionKpis {
             syscalls,
             syscall_threads,
             pmu_available,
+            pmu_aggregate,
             pmu_threads,
+            instrumentation,
             cpu_accounting,
             c2c,
         })
@@ -1193,10 +1274,167 @@ fn c2c_block(baseline: &SessionKpis, candidate: &SessionKpis) -> Value {
             "baseline": baseline.c2c.mappings_truncated,
             "candidate": candidate.c2c.mappings_truncated,
         },
+        "repeat": c2c_repeat_block(&baseline.c2c, &candidate.c2c),
         "note": "c2c HITM counts and mapping resolution are sampled; null means perf c2c was unavailable, not zero. \
                  Per-mapping rows are listed per session rather than compared: a mapping missing from one side may be \
                  unresolved (process exited or non-user address) rather than idle.",
     })
+}
+
+/// Compare the repeated-capture evidence of two sessions.
+///
+/// A single c2c window is a point sample; two or more runs on *both* sides are
+/// what makes `hitm_per_sec` and the `consistent` flag comparable.  The
+/// transitions list is ordered so a contention line that stopped being
+/// consistent (`stopped`) is the first thing a reader sees.
+fn c2c_repeat_block(baseline: &C2cKpis, candidate: &C2cKpis) -> Value {
+    let side = |repeat: Option<&C2cRepeatKpis>| match repeat {
+        Some(repeat) => json!({
+            "present": true,
+            "requested": repeat.requested,
+            "completed": repeat.completed,
+            "failed": repeat.failed,
+            "captured_sec": repeat.captured_sec,
+            "runs_with_hitm": repeat.runs_with_hitm,
+            "evidence_sufficient": repeat.evidence_sufficient(),
+            "hitm_per_sec": repeat.hitm_per_sec,
+            "run_rate_stats": {
+                "min_per_sec": repeat.min_per_sec,
+                "median_per_sec": repeat.median_per_sec,
+                "max_per_sec": repeat.max_per_sec,
+            },
+            "groups_total": repeat.groups.len(),
+            "groups_truncated": repeat.groups_truncated,
+        }),
+        None => json!({
+            "present": false,
+            "evidence_sufficient": false,
+            "reason": "no repeated c2c capture on this session; run `jprof c2c --repeat N` to compare hitm_per_sec and consistency",
+        }),
+    };
+
+    let baseline_repeat = baseline.repeat.as_ref();
+    let candidate_repeat = candidate.repeat.as_ref();
+
+    let mut keys: BTreeSet<&String> = BTreeSet::new();
+    if let Some(repeat) = baseline_repeat {
+        keys.extend(repeat.groups.keys());
+    }
+    if let Some(repeat) = candidate_repeat {
+        keys.extend(repeat.groups.keys());
+    }
+
+    let mut transitions: Vec<(u8, f64, Value)> = Vec::new();
+    for key in keys {
+        let baseline_group = baseline_repeat.and_then(|repeat| repeat.groups.get(key));
+        let candidate_group = candidate_repeat.and_then(|repeat| repeat.groups.get(key));
+        let baseline_consistent = baseline_group
+            .map(|group| group.consistent)
+            .unwrap_or(false);
+        let candidate_consistent = candidate_group
+            .map(|group| group.consistent)
+            .unwrap_or(false);
+        let transition = match (baseline_consistent, candidate_consistent) {
+            (true, true) => "still_consistent",
+            (true, false) => "stopped",
+            (false, true) => "started",
+            (false, false) => "not_consistent",
+        };
+        // A contention line that disappears from one side is a real signal, not
+        // a missing measurement, so the row keeps a null rate rather than zero.
+        let baseline_rate = baseline_group.and_then(|group| group.hitm_per_sec);
+        let candidate_rate = candidate_group.and_then(|group| group.hitm_per_sec);
+        let delta_per_sec = match (baseline_rate, candidate_rate) {
+            (Some(baseline), Some(candidate)) => Some(candidate - baseline),
+            _ => None,
+        };
+        let mapping = baseline_group
+            .and_then(|group| group.mapping.clone())
+            .or_else(|| candidate_group.and_then(|group| group.mapping.clone()));
+        let pid = baseline_group
+            .and_then(|group| group.pid)
+            .or_else(|| candidate_group.and_then(|group| group.pid));
+        let rank = match transition {
+            "stopped" => 0,
+            "started" => 1,
+            "still_consistent" => 2,
+            _ => 3,
+        };
+        let magnitude = delta_per_sec.map(f64::abs).unwrap_or(0.0);
+        transitions.push((
+            rank,
+            magnitude,
+            json!({
+                "mapping": mapping,
+                "pid": pid,
+                "transition": transition,
+                "baseline_consistent": baseline_consistent,
+                "candidate_consistent": candidate_consistent,
+                "baseline_hitm_per_sec": baseline_rate,
+                "candidate_hitm_per_sec": candidate_rate,
+                "delta_per_sec": delta_per_sec,
+                "baseline_runs_present": baseline_group.map(|group| group.runs_present),
+                "candidate_runs_present": candidate_group.map(|group| group.runs_present),
+                "in_baseline": baseline_group.is_some(),
+                "in_candidate": candidate_group.is_some(),
+            }),
+        ));
+    }
+    transitions.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.total_cmp(&a.1)));
+    let transitions: Vec<Value> = transitions
+        .into_iter()
+        .take(MAX_DIFF_C2C_MAPPINGS)
+        .map(|(_, _, value)| value)
+        .collect();
+
+    let comparable = baseline_repeat
+        .map(C2cRepeatKpis::evidence_sufficient)
+        .unwrap_or(false)
+        && candidate_repeat
+            .map(C2cRepeatKpis::evidence_sufficient)
+            .unwrap_or(false);
+
+    json!({
+        "baseline": side(baseline_repeat),
+        "candidate": side(candidate_repeat),
+        "comparable": comparable,
+        "hitm_per_sec": Kpi::optional(
+            baseline_repeat.and_then(|repeat| repeat.hitm_per_sec),
+            candidate_repeat.and_then(|repeat| repeat.hitm_per_sec),
+        )
+        .to_json(),
+        "transitions": transitions,
+        "note": "repeated-c2c comparison: `comparable` requires at least two completed runs on both sides. \
+                 `hitm_per_sec` is the comparable number (hotspot rows are summed across runs), and a \
+                 `stopped` transition means contention on that mapping was consistent in the baseline and \
+                 no longer consistent in the candidate.",
+    })
+}
+
+/// Warn when repeated-c2c evidence cannot support a comparison.
+fn c2c_repeat_warning(baseline: &C2cKpis, candidate: &C2cKpis) -> Option<Value> {
+    let baseline_repeat = baseline.repeat.as_ref();
+    let candidate_repeat = candidate.repeat.as_ref();
+    match (baseline_repeat, candidate_repeat) {
+        (None, None) => None,
+        (Some(baseline), Some(candidate)) => {
+            if baseline.evidence_sufficient() && candidate.evidence_sufficient() {
+                return None;
+            }
+            Some(json!({
+                "code": "c2c_repeat_insufficient",
+                "severity": "warning",
+                "baseline_completed": baseline.completed,
+                "candidate_completed": candidate.completed,
+                "message": "at least one side has fewer than two completed c2c runs; hitm_per_sec and group consistency are a point sample, not a comparison. Re-capture with --repeat 2 or more.",
+            }))
+        }
+        _ => Some(json!({
+            "code": "c2c_repeat_one_sided",
+            "severity": "warning",
+            "message": "only one side has a repeated c2c capture; run `jprof c2c --repeat N` on both sessions before quoting hitm_per_sec or a consistency change.",
+        })),
+    }
 }
 
 fn syscalls_block(baseline: &SessionKpis, candidate: &SessionKpis) -> Value {
@@ -1374,12 +1612,42 @@ fn pmu_block(baseline: &SessionKpis, candidate: &SessionKpis) -> Value {
                     counter(baseline_thread, |counters| counters.llc_misses),
                     counter(candidate_thread, |counters| counters.llc_misses),
                 ).to_json(),
+                "dtlb_loads": Kpi::optional(
+                    counter(baseline_thread, |counters| counters.dtlb_loads),
+                    counter(candidate_thread, |counters| counters.dtlb_loads),
+                ).to_json(),
+                "dtlb_load_misses": Kpi::optional(
+                    counter(baseline_thread, |counters| counters.dtlb_load_misses),
+                    counter(candidate_thread, |counters| counters.dtlb_load_misses),
+                ).to_json(),
+                "dtlb_store_misses": Kpi::optional(
+                    counter(baseline_thread, |counters| counters.dtlb_store_misses),
+                    counter(candidate_thread, |counters| counters.dtlb_store_misses),
+                ).to_json(),
             }),
         );
     }
     json!({
         "baseline_available": baseline.pmu_available,
         "candidate_available": candidate.pmu_available,
+        "aggregate": {
+            "dtlb_loads": Kpi::optional(
+                baseline.pmu_aggregate.dtlb_loads.map(|v| v as f64),
+                candidate.pmu_aggregate.dtlb_loads.map(|v| v as f64),
+            ).to_json(),
+            "dtlb_load_misses": Kpi::optional(
+                baseline.pmu_aggregate.dtlb_load_misses.map(|v| v as f64),
+                candidate.pmu_aggregate.dtlb_load_misses.map(|v| v as f64),
+            ).to_json(),
+            "dtlb_store_misses": Kpi::optional(
+                baseline.pmu_aggregate.dtlb_store_misses.map(|v| v as f64),
+                candidate.pmu_aggregate.dtlb_store_misses.map(|v| v as f64),
+            ).to_json(),
+            "dtlb_load_miss_rate": Kpi::optional(
+                baseline.pmu_aggregate.dtlb_load_miss_rate(),
+                candidate.pmu_aggregate.dtlb_load_miss_rate(),
+            ).to_json(),
+        },
         "baseline_threads": baseline.pmu_threads.len(),
         "candidate_threads": candidate.pmu_threads.len(),
         "threads": threads,
@@ -1655,7 +1923,80 @@ fn c2c_kpis(conn: &Connection, session_id: &str, config: &Value) -> Result<C2cKp
         mappings_resolved,
         mappings_truncated: distinct_mappings > MAX_DIFF_C2C_MAPPINGS as i64,
         mappings,
+        repeat: c2c_repeat_kpis(config),
     })
+}
+
+/// Parse the repeated-capture block written by `jprof c2c --repeat N`.
+///
+/// Returns `None` when the session has no repeated capture, so the diff can say
+/// "one side did not repeat" instead of inventing zeros.
+fn c2c_repeat_kpis(config: &Value) -> Option<C2cRepeatKpis> {
+    let repeat = config.pointer("/c2c/repeat")?;
+    if !repeat.is_object() {
+        return None;
+    }
+    let u64_field = |value: &Value, key: &str| value.get(key).and_then(Value::as_u64).unwrap_or(0);
+    let f64_field = |value: &Value, key: &str| value.get(key).and_then(Value::as_f64);
+    let mut groups: BTreeMap<String, C2cRepeatGroupKpis> = BTreeMap::new();
+    let mut groups_truncated = false;
+    if let Some(list) = repeat.get("groups").and_then(Value::as_array) {
+        for group in list {
+            if groups.len() >= MAX_DIFF_C2C_MAPPINGS {
+                groups_truncated = true;
+                break;
+            }
+            let mapping = group
+                .get("mapping")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let pid = group.get("pid").and_then(Value::as_i64);
+            groups.insert(
+                c2c_repeat_group_key(mapping.as_deref(), pid),
+                C2cRepeatGroupKpis {
+                    mapping,
+                    pid,
+                    hitm_per_sec: f64_field(group, "hitm_per_sec"),
+                    runs_present: u64_field(group, "runs_present"),
+                    consistent: group
+                        .get("consistent")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                },
+            );
+        }
+    }
+    let rate = repeat.get("run_rate_stats");
+    Some(C2cRepeatKpis {
+        requested: u64_field(repeat, "requested"),
+        completed: u64_field(repeat, "completed"),
+        failed: u64_field(repeat, "failed"),
+        captured_sec: f64_field(repeat, "captured_sec"),
+        hitm_per_sec: repeat
+            .pointer("/totals/hitm_per_sec")
+            .and_then(Value::as_f64),
+        min_per_sec: rate
+            .and_then(|stats| stats.get("min_per_sec"))
+            .and_then(Value::as_f64),
+        median_per_sec: rate
+            .and_then(|stats| stats.get("median_per_sec"))
+            .and_then(Value::as_f64),
+        max_per_sec: rate
+            .and_then(|stats| stats.get("max_per_sec"))
+            .and_then(Value::as_f64),
+        runs_with_hitm: u64_field(repeat, "runs_with_hitm"),
+        groups,
+        groups_truncated,
+    })
+}
+
+fn c2c_repeat_group_key(mapping: Option<&str>, pid: Option<i64>) -> String {
+    match (mapping, pid) {
+        (Some(mapping), Some(pid)) => format!("{mapping}#pid={pid}"),
+        (Some(mapping), None) => mapping.to_string(),
+        (None, Some(pid)) => format!("<unmapped>#pid={pid}"),
+        (None, None) => "<unmapped>".to_string(),
+    }
 }
 
 /// Per-thread OS CPU accounting persisted in `thread_cpu`.
@@ -1763,11 +2104,20 @@ fn syscall_thread_kpis(
     Ok(threads)
 }
 
-fn pmu_kpis(config: &Value) -> (Option<bool>, BTreeMap<u32, PmuCounters>) {
+fn pmu_kpis(config: &Value) -> (Option<bool>, PmuCounters, BTreeMap<u32, PmuCounters>) {
     let Some(pmu) = config.get("pmu") else {
-        return (None, BTreeMap::new());
+        return (None, PmuCounters::default(), BTreeMap::new());
     };
     let available = pmu.get("available").and_then(Value::as_bool);
+    let aggregate = PmuCounters {
+        cycles: pmu.get("cycles").and_then(Value::as_u64),
+        instructions: pmu.get("instructions").and_then(Value::as_u64),
+        llc_misses: pmu.get("llc_misses").and_then(Value::as_u64),
+        branch_misses: pmu.get("branch_misses").and_then(Value::as_u64),
+        dtlb_loads: pmu.get("dtlb_loads").and_then(Value::as_u64),
+        dtlb_load_misses: pmu.get("dtlb_load_misses").and_then(Value::as_u64),
+        dtlb_store_misses: pmu.get("dtlb_store_misses").and_then(Value::as_u64),
+    };
     let mut threads = BTreeMap::new();
     if let Some(map) = pmu.get("threads").and_then(Value::as_object) {
         for (tid, counters) in map {
@@ -1781,11 +2131,14 @@ fn pmu_kpis(config: &Value) -> (Option<bool>, BTreeMap<u32, PmuCounters>) {
                     instructions: counters.get("instructions").and_then(Value::as_u64),
                     llc_misses: counters.get("llc_misses").and_then(Value::as_u64),
                     branch_misses: counters.get("branch_misses").and_then(Value::as_u64),
+                    dtlb_loads: counters.get("dtlb_loads").and_then(Value::as_u64),
+                    dtlb_load_misses: counters.get("dtlb_load_misses").and_then(Value::as_u64),
+                    dtlb_store_misses: counters.get("dtlb_store_misses").and_then(Value::as_u64),
                 },
             );
         }
     }
-    (available, threads)
+    (available, aggregate, threads)
 }
 
 fn differential_stacks(
@@ -2701,6 +3054,76 @@ mod tests {
     }
 
     #[test]
+    fn diff_marks_instrumented_runs_and_compares_tlb() {
+        let (conn, baseline, candidate) = db();
+        let baseline_config = json!({
+            "command": "test",
+            "enable_jfr": true,
+            "jfr_methods": ["pkg.Bench::work"],
+            "pmu": {
+                "available": true,
+                "cycles": 1_000,
+                "instructions": 1_000,
+                "llc_misses": 20,
+                "branch_misses": 10,
+                "dtlb_loads": 1_000,
+                "dtlb_load_misses": 10,
+                "dtlb_store_misses": 2
+            }
+        });
+        let candidate_config = json!({
+            "command": "test",
+            "enable_jfr": false,
+            "jfr_methods": [],
+            "pmu": {
+                "available": true,
+                "cycles": 1_000,
+                "instructions": 2_000,
+                "llc_misses": 20,
+                "branch_misses": 10,
+                "dtlb_loads": 2_000,
+                "dtlb_load_misses": 30,
+                "dtlb_store_misses": 4
+            }
+        });
+        conn.execute(
+            "UPDATE sessions SET config_json = ?1 WHERE id = ?2",
+            params![baseline_config.to_string(), baseline],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE sessions SET config_json = ?1 WHERE id = ?2",
+            params![candidate_config.to_string(), candidate],
+        )
+        .unwrap();
+
+        let report = diff_sessions(&conn, &baseline, &candidate, None, None).unwrap();
+        assert_eq!(report["kpis"]["dtlb_loads"]["baseline"], 1_000.0);
+        assert_eq!(report["kpis"]["dtlb_loads"]["candidate"], 2_000.0);
+        assert_eq!(report["kpis"]["dtlb_load_misses"]["delta"], 20.0);
+        assert_eq!(
+            report["pmu"]["aggregate"]["dtlb_store_misses"]["candidate"],
+            4.0
+        );
+        assert_eq!(
+            report["instrumentation"]["baseline"]["pmu_instrumented"],
+            true
+        );
+        assert_eq!(
+            report["instrumentation"]["candidate"]["pmu_instrumented"],
+            false
+        );
+        assert_eq!(report["instrumentation"]["pmu_comparable"], false);
+        let codes: Vec<&str> = report["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|warning| warning["code"].as_str())
+            .collect();
+        assert!(codes.contains(&"instrumented_pmu"), "{codes:?}");
+    }
+
+    #[test]
     fn diff_reports_missing_hardware_metadata_instead_of_clean() {
         let (conn, baseline, candidate) = db();
         let report = diff_sessions(&conn, &baseline, &candidate, None, None).unwrap();
@@ -2726,5 +3149,168 @@ mod tests {
             Kpi::optional(None, Some(1.0)).to_json()["delta"],
             Value::Null
         );
+    }
+}
+
+#[cfg(test)]
+mod repeat_c2c_diff_tests {
+    use super::*;
+    use crate::db::init_schema;
+    use crate::env::EnvSnapshot;
+    use crate::session::{create_session, finish_session};
+
+    fn env() -> EnvSnapshot {
+        EnvSnapshot {
+            kernel_release: "test".into(),
+            cpu_topology_json: "{}".into(),
+            block_devices_json: "[]".into(),
+            cgroup_limits_json: "{}".into(),
+            jvm_flags_text: "-XX:+UseG1GC".into(),
+        }
+    }
+
+    fn seed(conn: &mut Connection, label: &str, repeat: Option<Value>) -> String {
+        let mut config = json!({"command": "test", "c2c": {"available": true}});
+        if let Some(repeat) = repeat {
+            config["c2c"]["repeat"] = repeat;
+        }
+        let session = create_session(conn, 1, Some(label), &config, &env()).unwrap();
+        finish_session(conn, &session.id, 10, 0).unwrap();
+        session.id
+    }
+
+    fn repeat_block(hitm_per_sec: f64, completed: u64, groups: Value) -> Value {
+        json!({
+            "requested": completed,
+            "completed": completed,
+            "failed": 0,
+            "captured_sec": completed as f64 * 2.0,
+            "runs_with_hitm": completed,
+            "totals": {"hitm_per_sec": hitm_per_sec},
+            "run_rate_stats": {
+                "min_per_sec": hitm_per_sec * 0.8,
+                "median_per_sec": hitm_per_sec,
+                "max_per_sec": hitm_per_sec * 1.2,
+            },
+            "groups": groups,
+        })
+    }
+
+    fn ring_group(hitm_per_sec: f64, runs_present: u64, consistent: bool) -> Value {
+        json!({
+            "mapping": "/dev/shm/ring",
+            "mapping_kind": "shared_memory",
+            "pid": 1,
+            "hitm_per_sec": hitm_per_sec,
+            "runs_present": runs_present,
+            "runs_total": 5,
+            "consistent": consistent,
+        })
+    }
+
+    fn db() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        init_schema(&conn).unwrap();
+        conn
+    }
+
+    #[test]
+    fn repeat_c2c_reports_rate_delta_and_consistency_transition() {
+        let mut conn = db();
+        let baseline = seed(
+            &mut conn,
+            "baseline",
+            Some(repeat_block(6.1, 5, json!([ring_group(6.1, 5, true)]))),
+        );
+        let candidate = seed(
+            &mut conn,
+            "candidate",
+            Some(repeat_block(2.3, 5, json!([ring_group(2.3, 2, false)]))),
+        );
+        let report = diff_sessions(&conn, &baseline, &candidate, None, None).unwrap();
+        let repeat = &report["c2c"]["repeat"];
+        assert_eq!(repeat["comparable"], true);
+        assert_eq!(repeat["baseline"]["hitm_per_sec"], 6.1);
+        assert_eq!(repeat["candidate"]["hitm_per_sec"], 2.3);
+        assert_eq!(repeat["baseline"]["evidence_sufficient"], true);
+        let transition = &repeat["transitions"][0];
+        assert_eq!(transition["mapping"], "/dev/shm/ring");
+        assert_eq!(transition["transition"], "stopped");
+        assert_eq!(transition["baseline_consistent"], true);
+        assert_eq!(transition["candidate_consistent"], false);
+        assert!((transition["delta_per_sec"].as_f64().unwrap() + 3.8).abs() < 1e-9);
+        let codes: Vec<&str> = report["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|warning| warning["code"].as_str())
+            .collect();
+        assert!(!codes.contains(&"c2c_repeat_insufficient"), "{codes:?}");
+        assert!(!codes.contains(&"c2c_repeat_one_sided"), "{codes:?}");
+    }
+
+    #[test]
+    fn repeat_c2c_flags_a_single_run_as_insufficient_evidence() {
+        let mut conn = db();
+        let baseline = seed(
+            &mut conn,
+            "baseline",
+            Some(repeat_block(6.1, 1, json!([ring_group(6.1, 1, false)]))),
+        );
+        let candidate = seed(
+            &mut conn,
+            "candidate",
+            Some(repeat_block(2.3, 5, json!([ring_group(2.3, 2, false)]))),
+        );
+        let report = diff_sessions(&conn, &baseline, &candidate, None, None).unwrap();
+        let repeat = &report["c2c"]["repeat"];
+        assert_eq!(repeat["comparable"], false);
+        assert_eq!(repeat["baseline"]["evidence_sufficient"], false);
+        let codes: Vec<&str> = report["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|warning| warning["code"].as_str())
+            .collect();
+        assert!(codes.contains(&"c2c_repeat_insufficient"), "{codes:?}");
+    }
+
+    #[test]
+    fn repeat_c2c_warns_when_only_one_side_repeated() {
+        let mut conn = db();
+        let baseline = seed(&mut conn, "baseline", None);
+        let candidate = seed(
+            &mut conn,
+            "candidate",
+            Some(repeat_block(2.3, 5, json!([ring_group(2.3, 2, false)]))),
+        );
+        let report = diff_sessions(&conn, &baseline, &candidate, None, None).unwrap();
+        assert_eq!(report["c2c"]["repeat"]["comparable"], false);
+        assert_eq!(report["c2c"]["repeat"]["baseline"]["present"], false);
+        let codes: Vec<&str> = report["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|warning| warning["code"].as_str())
+            .collect();
+        assert!(codes.contains(&"c2c_repeat_one_sided"), "{codes:?}");
+    }
+
+    #[test]
+    fn repeat_c2c_absent_on_both_sides_is_not_a_warning() {
+        let mut conn = db();
+        let baseline = seed(&mut conn, "baseline", None);
+        let candidate = seed(&mut conn, "candidate", None);
+        let report = diff_sessions(&conn, &baseline, &candidate, None, None).unwrap();
+        assert_eq!(report["c2c"]["repeat"]["comparable"], false);
+        assert_eq!(report["c2c"]["repeat"]["baseline"]["present"], false);
+        let codes: Vec<&str> = report["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|warning| warning["code"].as_str())
+            .collect();
+        assert!(!codes.contains(&"c2c_repeat_insufficient"), "{codes:?}");
+        assert!(!codes.contains(&"c2c_repeat_one_sided"), "{codes:?}");
     }
 }

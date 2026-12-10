@@ -6,7 +6,9 @@
 //!   * checks tools/list exposes the two c2c tools,
 //!   * calls `capture_c2c`, `get_c2c_hotspots` and `get_overview`,
 //!   * re-attaches a second capture to the existing session,
-//!   * exercises the `jprof c2c` CLI,
+//!   * runs two `capture_c2c repeat=2` sessions and diffs them to exercise the
+//!     repeated-c2c comparison (`c2c.repeat.comparable` + warnings),
+//!   * exercises the `jprof c2c --repeat 2` CLI,
 //!   * optionally verifies the Phase-4 PMU auto-trigger is skipped with an
 //!     explicit reason,
 //!   * with `--require-hitm`, asserts a real local/remote HITM (bare metal;
@@ -29,6 +31,41 @@ use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 
 use jprof_common::{c2c_config_json, load_c2c_hotspots, open_db};
+
+/// Validate the shape of a `repeat` block and return the completed run count.
+fn check_repeat_shape(repeat: &Value, requested: u64, available: bool, label: &str) -> Result<u64> {
+    if repeat["requested"].as_u64() != Some(requested) {
+        bail!("{label}: repeat.requested is not {requested}: {repeat}");
+    }
+    let completed = repeat["completed"]
+        .as_u64()
+        .with_context(|| format!("{label}: repeat.completed missing: {repeat}"))?;
+    let per_run = repeat["per_run"]
+        .as_array()
+        .with_context(|| format!("{label}: repeat.per_run is not an array: {repeat}"))?;
+    if per_run.len() as u64 != completed {
+        bail!(
+            "{label}: repeat.per_run has {} entries but completed={completed}",
+            per_run.len()
+        );
+    }
+    if !repeat["totals"]["hitm_per_sec"].is_number() {
+        bail!("{label}: repeat.totals.hitm_per_sec is not a number: {repeat}");
+    }
+    if !repeat["run_rate_stats"]["median_per_sec"].is_number() {
+        bail!("{label}: repeat.run_rate_stats.median_per_sec is not a number: {repeat}");
+    }
+    if !repeat["groups"].is_array() {
+        bail!("{label}: repeat.groups is not an array: {repeat}");
+    }
+    if available && completed != requested {
+        bail!("{label}: available capture completed {completed}/{requested} runs");
+    }
+    if !available && completed != 0 {
+        bail!("{label}: unavailable capture completed {completed} runs");
+    }
+    Ok(completed)
+}
 
 struct Args {
     db: PathBuf,
@@ -361,6 +398,8 @@ fn run() -> Result<()> {
         .arg(bench_pid.to_string())
         .arg("--duration")
         .arg("1")
+        .arg("--repeat")
+        .arg("2")
         .arg("--db")
         .arg(&args.db)
         .arg("--json")
@@ -388,12 +427,80 @@ fn run() -> Result<()> {
     if cli_json["session_id"].as_str().is_none() {
         bail!("CLI did not return a session id: {cli_json}");
     }
+    let cli_repeat = cli_json
+        .get("repeat")
+        .context("CLI repeat=2 returned no repeat block")?;
+    let cli_completed = check_repeat_shape(cli_repeat, 2, available, "CLI")?;
     println!(
-        "C2C-CLI: PASS session={} available={} hotspot_count={}",
+        "C2C-CLI: PASS session={} available={} hotspot_count={} repeat={cli_completed}/2",
         cli_json["session_id"].as_str().unwrap_or("<missing>"),
         cli_json["available"],
         cli_json["hotspot_count"]
     );
+
+    // ---------------- repeated capture + diff evidence ----------------
+    // The repeat block is the statistical-strength path: two runs per capture,
+    // two captures, then a diff.  TCG keeps the graceful shape (0 completed
+    // runs, explicit reason); bare metal must complete them and the diff must
+    // mark the pair comparable.
+    let mut repeat_sessions = Vec::new();
+    let mut repeat_completed = Vec::new();
+    for index in 0..2 {
+        let repeated = mcp.tool(
+            "capture_c2c",
+            json!({"pid": bench_pid, "duration_sec": 1, "repeat": 2}),
+        )?;
+        let session = repeated["session_id"]
+            .as_str()
+            .with_context(|| format!("repeat capture {index} returned no session id: {repeated}"))?
+            .to_string();
+        let repeat = repeated.get("repeat").with_context(|| {
+            format!("capture_c2c repeat=2 returned no repeat block: {repeated}")
+        })?;
+        let completed =
+            check_repeat_shape(repeat, 2, available, &format!("MCP repeat capture {index}"))?;
+        println!("C2C-REPEAT: PASS session={session} completed={completed}/2");
+        repeat_sessions.push(session);
+        repeat_completed.push(completed);
+    }
+
+    let repeated_hotspots = mcp.tool(
+        "get_c2c_hotspots",
+        json!({"session_id": repeat_sessions[0].clone(), "limit": 5}),
+    )?;
+    if repeated_hotspots["repeat"]["requested"].as_u64() != Some(2) {
+        bail!("get_c2c_hotspots did not surface the repeat summary: {repeated_hotspots}");
+    }
+    println!("C2C-REPEAT-HOTSPOTS: PASS");
+
+    let repeat_diff = mcp.tool(
+        "diff_sessions",
+        json!({
+            "baseline_id": repeat_sessions[0].clone(),
+            "candidate_id": repeat_sessions[1].clone(),
+        }),
+    )?;
+    let diff_repeat = &repeat_diff["c2c"]["repeat"];
+    let expected_comparable = repeat_completed.iter().all(|completed| *completed >= 2);
+    if diff_repeat["comparable"].as_bool() != Some(expected_comparable) {
+        bail!("diff c2c.repeat.comparable should be {expected_comparable}: {repeat_diff}");
+    }
+    if !diff_repeat["transitions"].is_array() {
+        bail!("diff c2c.repeat has no transitions array: {repeat_diff}");
+    }
+    let codes: Vec<&str> = repeat_diff["warnings"]
+        .as_array()
+        .map(|warnings| {
+            warnings
+                .iter()
+                .filter_map(|warning| warning["code"].as_str())
+                .collect()
+        })
+        .unwrap_or_default();
+    if !expected_comparable && !codes.contains(&"c2c_repeat_insufficient") {
+        bail!("diff did not warn about insufficient repeat evidence: {codes:?}");
+    }
+    println!("C2C-REPEAT-DIFF: PASS comparable={expected_comparable} warnings={codes:?}");
 
     // ---------------- PMU auto-trigger skip path ----------------
     if !args.skip_window {

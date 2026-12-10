@@ -215,7 +215,7 @@ aggregates, c2c, and method count.
 | Application JFR event aggregates | `get_jfr` (`custom_events`) |
 | Application start/end residence | `get_jfr` (`custom_pairs`) |
 | Application metric over time | `get_jfr` (`custom_series`) |
-| IPC/hardware counters | `get_pmu` (aggregate + per-thread) |
+| IPC/hardware counters | `get_pmu` (aggregate + per-thread + per-process; cycles/instructions/LLC/branch misses/dTLB) |
 | OS CPU time / context switches | `get_cpu_accounting` (per-thread utime/stime + ctxt switches) |
 | Producer→consumer wakeup latency | `get_handoffs` |
 | Syscall count/latency | `get_syscalls` (per-syscall + per-thread slices) |
@@ -227,8 +227,8 @@ aggregates, c2c, and method count.
 | PSI pressure | `get_psi` |
 | Method metadata | `get_methods` |
 | JIT machine code / inline BCI | `get_method_asm` (persisted hot methods; live `.jitbin` fallback) |
-| Cache-line contention | `get_c2c_hotspots`, `capture_c2c` |
-| Compare two runs | `diff_sessions` (CPU, off-CPU, futex, handoffs, syscalls, per-thread PMU, OS CPU accounting, custom JFR pairs, c2c + mappings, hot-method assembly, JMH scores + hardware/clock warnings) |
+| Cache-line contention | `get_c2c_hotspots` (`mapping_groups`, `java_mapping`), `capture_c2c` |
+| Compare two runs | `diff_sessions` (CPU, off-CPU, futex, handoffs, syscalls, per-thread PMU + dTLB, OS CPU accounting, custom JFR pairs, c2c + mapping groups, hot-method assembly, JMH scores, hardware/clock and instrumentation warnings) |
 | Raw table access | `query_sql` (read-only, 200 rows, 2 s) |
 
 ## 7. Interpret
@@ -240,6 +240,29 @@ aggregates, c2c, and method count.
   not automatically mean histograms are incomplete.
 - `pmu.available:false` and c2c `available:false` are real answers, not zeros.
   They are common in VMs; run on a host with PMU access for IPC/HITM.
+- `get_pmu` now includes `dTLB-loads`/`dTLB-load-misses`/`dTLB-store-misses`
+  where the host exposes them. Unsupported counters are `null`; their reasons
+  are in one top-level `unavailable_counters` map, not repeated per thread.
+- `get_pmu.instrumentation.pmu_instrumented` is `true` when JFR or JEP 520
+  method timing was enabled. Treat those PMU/throughput rows as instrumented;
+  `diff_sessions.warnings` emits `instrumented_pmu` and
+  `diff_sessions.instrumentation.pmu_comparable` is `false`.
+- `get_c2c_hotspots.mapping_groups` aggregates HITM by backing mapping
+  (ring `/dev/shm`, JVM heap, native library, anonymous) with offsets, so a row
+  still says "ring data + 0x180" when `java_method` cannot be resolved.
+  `java_mapping.available:false` carries the reason (usually a missing
+  `/tmp/jprof-<pid>.jitbin`); HITM counts remain valid.
+- A single c2c window is directional. Use `capture_c2c` with `repeat: 5` (CLI
+  `--repeat 5`) for a `repeat` block with `hitm_per_sec`, the run-to-run
+  `run_rate_stats` range, and `groups[].consistent`. Only quote a hotspot as an
+  attribution when `consistent` is `true`; persisted rows are summed across
+  runs, so `hitm_per_sec` (not the row count) is the comparable number.
+- In `diff_sessions`, read `c2c.repeat.comparable` first (needs >= 2 completed
+  runs on both sides). A `stopped` transition — the mapping was consistent
+  before and is not now — is the strongest "the fix worked" signal; a
+  `started` transition is a regression. `c2c_repeat_one_sided` /
+  `c2c_repeat_insufficient` in `warnings` mean the comparison is a point
+  sample, not evidence.
 - `submit_stack_source` says whether an outlier stack came from BPF unwinding or
   a JVMTI method-entry capture (`jvmti-entry`).
 - c2c hotspots carry `code_addr` and, when `/tmp/jprof-<pid>.jitbin` exists,
@@ -320,6 +343,8 @@ aggregates, c2c, and method count.
 |---|---|
 | `BPF_PROG_LOAD: EPERM` | daemon lacks `CAP_BPF`/`CAP_PERFMON` |
 | `perf_event_open: ...` in PMU | hardware PMU unavailable (VM/cloud); run `jprof doctor` |
+| `dTLB-*` counters `NULL` | host/kernel does not expose the cache event; read `get_pmu.unavailable_counters` once |
+| `instrumented_pmu` warning | JFR/method timing was enabled; keep a clean PMU-only run for headline numbers |
 | `no PMU supports the memory events` | `perf c2c`/HITM unsupported |
 | capture fails with missing jitbin | target not started with the agent |
 | `query_sql` rejects SQL | only one read-only SELECT/WITH/table PRAGMA is allowed |

@@ -20,17 +20,18 @@ use jprof_bpf::collector::{
     capture_with_cancel, ProbeConfig, MAX_CAPTURE_SECS, MAX_SAMPLE_HZ, MAX_TID_FILTER,
 };
 use jprof_common::{
-    annotate_mappings, build_syscall_probe_specs, c2c_config_value, capture_c2c, create_session_at,
-    detect_c2c_availability, diff_sessions, expand_process_group, finish_session,
-    insert_custom_probe_rows, insert_folded_stacks, insert_handoff_latency, insert_method_asm,
-    insert_methods, insert_thread_cpu, insert_uring_histograms, insert_uring_outliers,
-    load_method_asm, load_session, mono_now_ns, normalize_jfr_event_names,
-    normalize_jfr_pair_specs, normalize_jfr_series_specs, normalize_target_pids, open_db,
-    persist_pmu_window, replace_c2c_hotspots, require_alive, session_target_pids,
-    update_session_c2c_config, upsert_session_metadata, wall_iso8601_now, C2cAvailability,
-    CpuAccountingSession, CustomProbeSpec, EnvSnapshot, HardwareSnapshot, JfrCapture, JfrPairSpec,
-    JfrSeriesSpec, JfrSession, PmuSession, DEFAULT_C2C_CAPTURE_SECS,
-    MAX_ASM_INSTRUCTIONS_PERSISTED, MAX_C2C_CAPTURE_SECS, MAX_CUSTOM_PROBES, MAX_JFR_METHODS,
+    annotate_mappings, build_syscall_probe_specs, c2c_config_value, c2c_repeat_summary,
+    capture_c2c, create_session_at, detect_c2c_availability, diff_sessions, expand_process_group,
+    finish_session, insert_custom_probe_rows, insert_folded_stacks, insert_handoff_latency,
+    insert_method_asm, insert_methods, insert_thread_cpu, insert_uring_histograms,
+    insert_uring_outliers, load_method_asm, load_session, merge_c2c_captures, mono_now_ns,
+    normalize_jfr_event_names, normalize_jfr_pair_specs, normalize_jfr_series_specs,
+    normalize_target_pids, open_db, persist_pmu_window, replace_c2c_hotspots, require_alive,
+    session_target_pids, update_session_c2c_config, upsert_session_metadata, wall_iso8601_now,
+    C2cAvailability, CpuAccountingSession, CustomProbeSpec, EnvSnapshot, HardwareSnapshot,
+    JfrCapture, JfrPairSpec, JfrSeriesSpec, JfrSession, PmuSession, DEFAULT_C2C_CAPTURE_SECS,
+    MAX_ASM_INSTRUCTIONS_PERSISTED, MAX_C2C_CAPTURE_SECS, MAX_C2C_REPEATS, MAX_CUSTOM_PROBES,
+    MAX_JFR_METHODS,
 };
 use jprof_symbolizer::{AsmInstruction, JitLog};
 
@@ -187,6 +188,9 @@ pub struct CaptureC2cParams {
     pub pgid: Option<u32>,
     #[serde(default)]
     pub duration_sec: Option<u64>,
+    /// Repeat the bounded capture N times (1..=5) for run-to-run variation.
+    #[serde(default)]
+    pub repeat: Option<u32>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1542,9 +1546,14 @@ fn capture_window(
             jvmti_method_enters
         );
 
+        let instrumentation = jprof_common::instrumentation_status(&json!({
+            "enable_jfr": enable_jfr,
+            "jfr_methods": &jfr_methods,
+        }));
         let config_json = json!({
             "command": "capture_window",
-            "spec_version": 5,
+            "spec_version": 6,
+            "instrumentation": instrumentation,
             "hardware": hardware.to_json(),
             "duration_sec": params.duration_sec,
             "sample_hz": config.sample_hz,
@@ -1696,8 +1705,13 @@ fn capture_window(
         })
     };
 
+    let instrumentation = jprof_common::instrumentation_status(&json!({
+        "enable_jfr": enable_jfr,
+        "jfr_methods": &jfr_methods,
+    }));
     Ok(json!({
         "session_id": session_id,
+        "instrumentation": instrumentation,
         "stopped": graceful_stop,
         "cancelled": window.cancelled,
         "duration_ms": duration_ms,
@@ -1869,6 +1883,12 @@ fn capture_c2c_tool(
             "duration_sec {duration_sec} is outside the allowed range 1..={MAX_C2C_CAPTURE_SECS}"
         )));
     }
+    let repeat = params.repeat.unwrap_or(1);
+    if !(1..=MAX_C2C_REPEATS).contains(&repeat) {
+        return Err(RpcError::invalid_params(format!(
+            "repeat {repeat} is outside the allowed range 1..={MAX_C2C_REPEATS}"
+        )));
+    }
 
     let explicit_targets = params.pid.is_some() || params.pids.is_some() || params.pgid.is_some();
     let existing = match &params.session_id {
@@ -1924,41 +1944,53 @@ fn capture_c2c_tool(
     let _guard = CaptureGuard(&state.capturing);
 
     eprintln!(
-        "jprof daemon: capture_c2c started: pids={:?} duration={}s session={:?}",
-        target_pids, duration_sec, params.session_id
+        "jprof daemon: capture_c2c started: pids={:?} duration={}s repeat={} session={:?}",
+        target_pids, duration_sec, repeat, params.session_id
     );
 
     let start_mono_ns = mono_now_ns();
     let start_wall_iso = wall_iso8601_now();
     let availability: C2cAvailability = detect_c2c_availability();
-    let mut capture = if availability.available {
-        Some(
-            capture_c2c(&availability, &target_pids, duration_sec)
-                .map_err(|err| RpcError::server(format!("{err:#}")))?,
-        )
-    } else {
-        None
-    };
-    if let Some(capture) = capture.as_mut() {
-        let sample_ts_ns = u64::try_from(mono_now_ns()).unwrap_or(0);
-        let mapped = annotate_java_methods(&mut capture.report.hotspots, sample_ts_ns);
-        annotate_mappings(&mut capture.report.hotspots);
-        eprintln!(
-            "jprof daemon: c2c Java mapping resolved {mapped}/{} hotspot(s)",
-            capture.report.hotspots.len()
-        );
+    let mut captures = Vec::with_capacity(repeat as usize);
+    if availability.available {
+        for run in 0..repeat {
+            let mut capture = capture_c2c(&availability, &target_pids, duration_sec)
+                .map_err(|err| RpcError::server(format!("{err:#}")))?;
+            let sample_ts_ns = u64::try_from(mono_now_ns()).unwrap_or(0);
+            let mapped = annotate_java_methods(&mut capture.report.hotspots, sample_ts_ns);
+            annotate_mappings(&mut capture.report.hotspots);
+            eprintln!(
+                "jprof daemon: c2c run {}/{} resolved Java mapping for {mapped}/{} hotspot(s)",
+                run + 1,
+                repeat,
+                capture.report.hotspots.len()
+            );
+            captures.push(capture);
+        }
     }
+    let repeat_summary = c2c_repeat_summary(&captures, repeat, duration_sec);
+    // A single-run capture is not a repeat: leave the block out so diff can say
+    // "one side did not repeat" instead of warning on every ordinary c2c diff.
+    let repeat_json = if repeat > 1 {
+        repeat_summary.clone()
+    } else {
+        Value::Null
+    };
+    let capture = merge_c2c_captures(&captures);
     let effective = capture
         .as_ref()
         .map(|capture| &capture.availability)
         .unwrap_or(&availability);
-    let c2c_json = c2c_config_value(
+    let mut c2c_json = c2c_config_value(
         effective,
         capture.as_ref(),
         duration_sec,
         &target_pids,
         "manual",
     );
+    if repeat > 1 {
+        c2c_json["repeat"] = repeat_json.clone();
+    }
 
     let (session_id, created_session) = if let Some(session) = &existing {
         let mut conn = state.lock_db();
@@ -2013,10 +2045,16 @@ fn capture_c2c_tool(
         .map(|capture| capture.duration_ms)
         .unwrap_or(0.0);
     eprintln!(
-        "jprof daemon: capture_c2c finished: session={} available={} hotspots={} reason={}",
+        "jprof daemon: capture_c2c finished: session={} available={} hotspots={} repeat={}/{} \
+         reason={}",
         session_id,
         effective.available,
         hotspot_values.len(),
+        repeat_summary
+            .get("completed")
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
+        repeat,
         effective.reason
     );
 
@@ -2036,6 +2074,7 @@ fn capture_c2c_tool(
         "trigger": "manual",
         "hotspot_count": total_hotspots,
         "returned_hotspots": hotspot_values.len(),
+        "repeat": repeat_json,
         "hotspots": hotspot_values,
     }))
 }

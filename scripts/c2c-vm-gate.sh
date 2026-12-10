@@ -8,7 +8,10 @@
 #   * asserts `capture_c2c` returns available=false with a concrete structured
 #     reason, zero hotspot rows, and that get_c2c_hotspots/get_overview/CLI keep
 #     working.  This is the expected VM/cloud outcome: no PEBS/IBS memory
-#     sampling.
+#     sampling,
+#   * runs `capture_c2c` with `repeat: 2` and diffs two such sessions, asserting
+#     the graceful repeat block (0 completed runs) and the insufficient-evidence
+#     warning on the unavailable path.
 #
 # Bare-metal mode (`JPROF_C2C_REQUIRE_HITM=1`):
 #   * runs the same verifier directly on the host (no QEMU),
@@ -127,12 +130,15 @@ grep -aq "C2C-HOTSPOTS: PASS count=0" "$CONSOLE" || fail "unavailable path fabri
 grep -aq "C2C-OVERVIEW: PASS" "$CONSOLE" || fail "get_overview c2c block mismatch"
 grep -aq "C2C-ATTACH: PASS" "$CONSOLE" || fail "capture_c2c could not attach to an existing session"
 grep -aq "C2C-CLI: PASS" "$CONSOLE" || fail "jprof c2c CLI failed"
+grep -aq "C2C-REPEAT: PASS" "$CONSOLE" || fail "repeated c2c capture did not report a repeat block"
+grep -aq "C2C-REPEAT-HOTSPOTS: PASS" "$CONSOLE" || fail "get_c2c_hotspots did not surface the repeat summary"
+grep -aq "C2C-REPEAT-DIFF: PASS" "$CONSOLE" || fail "diff_sessions did not compare the repeat evidence"
 grep -aq "C2C-AUTO-SKIP: PASS" "$CONSOLE" || fail "auto_c2c skip path did not report the PMU reason"
 grep -aq "C2C-CLIENT: PASS" "$CONSOLE" || fail "verifier did not report PASS"
 grep -aq "GUEST-C2C-GATE: OK" "$CONSOLE" || fail "guest gate did not report OK"
 
 echo "== key guest output =="
-grep -aE "GUEST-KERNEL|GUEST-CAPS|GUEST-PERF|GUEST-CPU-VENDOR|GUEST-HYPERVISOR|GUEST-PARANOID|GUEST-C2C-BENCH-PID|C2C-BENCH-PID|C2C-TOOLS-LIST|C2C-CAPTURE|C2C-UNAVAILABLE|C2C-HOTSPOTS|C2C-OVERVIEW|C2C-ATTACH|C2C-CLI|C2C-AUTO-SKIP|C2C-CLIENT: PASS|GUEST-C2C-CLIENT-EXIT|GUEST-C2C-GATE" "$CONSOLE" | head -60
+grep -aE "GUEST-KERNEL|GUEST-CAPS|GUEST-PERF|GUEST-CPU-VENDOR|GUEST-HYPERVISOR|GUEST-PARANOID|GUEST-C2C-BENCH-PID|C2C-BENCH-PID|C2C-TOOLS-LIST|C2C-CAPTURE|C2C-UNAVAILABLE|C2C-HOTSPOTS|C2C-OVERVIEW|C2C-ATTACH|C2C-CLI|C2C-REPEAT|C2C-AUTO-SKIP|C2C-CLIENT: PASS|GUEST-C2C-CLIENT-EXIT|GUEST-C2C-GATE" "$CONSOLE" | head -60
 echo "== c2c unavailability evidence =="
 grep -aE "perf c2c|vendor=|virtualization=|no usable|not available|Unable to parse" "$CONSOLE" | head -20
 echo "C2C-GATE: PASS (root VM, graceful unavailable)"

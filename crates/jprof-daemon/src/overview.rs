@@ -326,6 +326,38 @@ fn top_lock_sites(
 
 /// Hardware PMU KPIs from `pmu_windows`, with the structured availability
 /// reason (and per-counter status) recorded at capture time.
+/// Per-counter unavailability reasons, surfaced once at the top level rather
+/// than repeated for every thread row.
+fn unavailable_counters(config: Option<&Value>) -> Value {
+    if let Some(value) = config.and_then(|config| config.get("unavailable_counters")) {
+        return value.clone();
+    }
+    let Some(statuses) = config
+        .and_then(|config| config.get("counter_status"))
+        .and_then(Value::as_object)
+    else {
+        return Value::Null;
+    };
+    let map: serde_json::Map<String, Value> = statuses
+        .iter()
+        .filter(|(_, status)| status.get("available").and_then(Value::as_bool) == Some(false))
+        .map(|(key, status)| {
+            (
+                key.clone(),
+                status
+                    .get("reason")
+                    .cloned()
+                    .unwrap_or_else(|| Value::String("unavailable".to_string())),
+            )
+        })
+        .collect();
+    if map.is_empty() {
+        Value::Null
+    } else {
+        Value::Object(map)
+    }
+}
+
 pub(crate) fn pmu_overview(
     conn: &Connection,
     session_id: &str,
@@ -333,6 +365,8 @@ pub(crate) fn pmu_overview(
 ) -> Result<Value> {
     let row = jprof_common::load_pmu_window(conn, session_id)?;
     let config = jprof_common::pmu_config_from_json(config_json);
+    let session_config: Value = serde_json::from_str(config_json).unwrap_or(Value::Null);
+    let instrumentation = jprof_common::instrumentation_status(&session_config);
     let Some(row) = row else {
         return Ok(json!({
             "implemented": true,
@@ -344,10 +378,18 @@ pub(crate) fn pmu_overview(
             "instructions": Value::Null,
             "llc_misses": Value::Null,
             "branch_misses": Value::Null,
+            "dtlb_loads": Value::Null,
+            "dtlb_load_misses": Value::Null,
+            "dtlb_store_misses": Value::Null,
+            "dtlb_load_miss_rate": Value::Null,
             "llc_misses_per_instruction": Value::Null,
             "counter_status": Value::Null,
+            "unavailable_counters": Value::Null,
+            "instrumentation": instrumentation,
             "threads": Value::Null,
             "top_threads": Value::Null,
+            "processes": Value::Null,
+            "top_processes": Value::Null,
             "location": "pmu_windows",
         }));
     };
@@ -374,6 +416,10 @@ pub(crate) fn pmu_overview(
         }
         _ => None,
     };
+    let dtlb_load_miss_rate = match (row.dtlb_load_misses, row.dtlb_loads) {
+        (Some(misses), Some(loads)) if loads > 0 => Some(misses as f64 / loads as f64),
+        _ => None,
+    };
     Ok(json!({
         "implemented": true,
         "phase": 4,
@@ -384,7 +430,13 @@ pub(crate) fn pmu_overview(
         "instructions": row.instructions,
         "llc_misses": row.llc_misses,
         "branch_misses": row.branch_misses,
+        "dtlb_loads": row.dtlb_loads,
+        "dtlb_load_misses": row.dtlb_load_misses,
+        "dtlb_store_misses": row.dtlb_store_misses,
+        "dtlb_load_miss_rate": dtlb_load_miss_rate,
         "llc_misses_per_instruction": ratio,
+        "instrumentation": instrumentation,
+        "unavailable_counters": unavailable_counters(config.as_ref()),
         "duration_ms": config.as_ref().and_then(|value| value.get("duration_ms")).cloned().unwrap_or(Value::Null),
         "threads_targeted": config.as_ref().and_then(|value| value.get("threads_targeted")).cloned().unwrap_or(Value::Null),
         "threads_opened": config.as_ref().and_then(|value| value.get("threads_opened")).cloned().unwrap_or(Value::Null),
@@ -395,6 +447,8 @@ pub(crate) fn pmu_overview(
         "counter_status": config.as_ref().and_then(|value| value.get("counter_status")).cloned().unwrap_or(Value::Null),
         "threads": config.as_ref().and_then(|value| value.get("threads")).cloned().unwrap_or(Value::Null),
         "top_threads": config.as_ref().and_then(|value| value.get("top_threads")).cloned().unwrap_or(Value::Null),
+        "processes": config.as_ref().and_then(|value| value.get("processes")).cloned().unwrap_or(Value::Null),
+        "top_processes": config.as_ref().and_then(|value| value.get("top_processes")).cloned().unwrap_or(Value::Null),
         "location": "pmu_windows + sessions.config_json.pmu",
     }))
 }
@@ -1510,8 +1564,12 @@ mod tests {
                 instructions: Some(500),
                 llc_misses: Some(20),
                 branch_misses: Some(3),
+                dtlb_loads: Some(400),
+                dtlb_load_misses: Some(8),
+                dtlb_store_misses: Some(2),
             },
             threads: BTreeMap::new(),
+            thread_tgids: BTreeMap::new(),
             duration_ms: 5_000.0,
         };
         jprof_common::persist_pmu_window(&mut conn, &sid, &pmu).unwrap();
@@ -1565,6 +1623,11 @@ mod tests {
         assert_eq!(overview["pmu"]["instructions"], 500);
         assert_eq!(overview["pmu"]["llc_misses"], 20);
         assert_eq!(overview["pmu"]["branch_misses"], 3);
+        assert_eq!(overview["pmu"]["dtlb_loads"], 400);
+        assert_eq!(overview["pmu"]["dtlb_load_misses"], 8);
+        assert_eq!(overview["pmu"]["dtlb_store_misses"], 2);
+        assert_eq!(overview["pmu"]["dtlb_load_miss_rate"], 0.02);
+        assert_eq!(overview["pmu"]["instrumentation"]["pmu_instrumented"], true);
         assert_eq!(overview["pmu"]["llc_misses_per_instruction"], 0.04);
         assert_eq!(overview["futex"]["count"], 5);
         assert_eq!(overview["futex"]["total_ns"], 50_000_000);

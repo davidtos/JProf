@@ -48,7 +48,7 @@
 //! fills `C2cHotspotRow::java_method` with a root-first Java frame chain.
 //! Addresses outside a live compiled region keep the native `[JIT]` symbol.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
 use std::io::Read;
@@ -60,7 +60,7 @@ use std::time::{Duration, Instant};
 use anyhow::{bail, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use crate::clock::mono_now_ns;
 
@@ -68,6 +68,11 @@ use crate::clock::mono_now_ns;
 pub const MAX_C2C_CAPTURE_SECS: u64 = 10;
 /// Default capture duration.
 pub const DEFAULT_C2C_CAPTURE_SECS: u64 = 3;
+/// Maximum number of repeated captures in one `c2c` invocation.
+///
+/// One run is already the most expensive sampling mode jprof has, so repeats
+/// stay small; the point is run-to-run variation, not a long soak.
+pub const MAX_C2C_REPEATS: u32 = 5;
 /// Upper bound on persisted hotspot rows per capture (largest HITM first).
 pub const MAX_C2C_HOTSPOTS: usize = 2_000;
 /// Default rows returned by `get_c2c_hotspots`.
@@ -189,9 +194,126 @@ impl C2cHotspotRow {
             "stores": self.stores,
             "source": self.source,
             "mapping": self.mapping,
+            "mapping_kind": self.mapping.as_deref().map(mapping_kind),
             "mapping_offset": self.mapping_offset,
         })
     }
+}
+
+/// Coarse classification of a `/proc/<pid>/maps` path, used to group c2c rows
+/// even when the Java method cannot be resolved (for example a missing
+/// `.jitbin`).
+pub fn mapping_kind(path: &str) -> &'static str {
+    if path.starts_with("/dev/shm/")
+        || path.starts_with("/dev/hugepages/")
+        || path.starts_with("/memfd:")
+        || path.starts_with("/SYSV")
+    {
+        "shared_memory"
+    } else if path == "[heap]" || path == "[stack]" || path.starts_with("[anon") {
+        "anonymous"
+    } else if path.starts_with('/') && (path.contains(".so") || path.contains(".dylib")) {
+        "native_library"
+    } else if path.starts_with('[') {
+        "kernel_or_special"
+    } else if path.is_empty() {
+        "unknown"
+    } else {
+        "file"
+    }
+}
+
+/// Group hotspots by backing mapping (and PID when several targets share a
+/// path), preserving the per-row offsets.  This is the fallback attribution
+/// when `java_method` is `None`: a raw JIT/address row still tells the reader
+/// whether it touched ring shared memory, the JVM heap, a native library or an
+/// anonymous mapping.
+pub fn c2c_mapping_groups(rows: &[C2cHotspotRow], limit: usize) -> Value {
+    use std::collections::BTreeMap as Map;
+    struct Group {
+        mapping: Option<String>,
+        pid: Option<i64>,
+        rows: u64,
+        local_hitm: i64,
+        remote_hitm: i64,
+        loads: i64,
+        stores: i64,
+        offsets: Vec<i64>,
+        java_methods: Vec<String>,
+    }
+    let mut groups: Map<(Option<String>, Option<i64>), Group> = Map::new();
+    for row in rows {
+        let key = (row.mapping.clone(), row.pid);
+        let group = groups.entry(key).or_insert_with(|| Group {
+            mapping: row.mapping.clone(),
+            pid: row.pid,
+            rows: 0,
+            local_hitm: 0,
+            remote_hitm: 0,
+            loads: 0,
+            stores: 0,
+            offsets: Vec::new(),
+            java_methods: Vec::new(),
+        });
+        group.rows += 1;
+        group.local_hitm = group.local_hitm.saturating_add(row.local_hitm);
+        group.remote_hitm = group.remote_hitm.saturating_add(row.remote_hitm);
+        group.loads = group.loads.saturating_add(row.loads.unwrap_or(0));
+        group.stores = group.stores.saturating_add(row.stores.unwrap_or(0));
+        if let Some(offset) = row.mapping_offset {
+            group.offsets.push(offset);
+        }
+        if let Some(method) = &row.java_method {
+            if !group.java_methods.contains(method) {
+                group.java_methods.push(method.clone());
+            }
+        }
+    }
+    let mut groups: Vec<Group> = groups.into_values().collect();
+    groups.sort_by(|a, b| {
+        b.remote_hitm
+            .saturating_add(b.local_hitm)
+            .cmp(&a.remote_hitm.saturating_add(a.local_hitm))
+            .then(a.mapping.cmp(&b.mapping))
+            .then(a.pid.cmp(&b.pid))
+    });
+    let total = groups.len();
+    groups.truncate(limit.max(1));
+    let values: Vec<Value> = groups
+        .into_iter()
+        .map(|mut group| {
+            group.offsets.sort_unstable();
+            group.offsets.dedup();
+            group.java_methods.sort();
+            group.java_methods.truncate(8);
+            let offsets: Vec<String> = group
+                .offsets
+                .iter()
+                .take(8)
+                .map(|offset| format!("0x{offset:x}"))
+                .collect();
+            serde_json::json!({
+                "mapping": group.mapping,
+                "mapping_kind": group.mapping.as_deref().map(mapping_kind),
+                "pid": group.pid,
+                "rows": group.rows,
+                "local_hitm": group.local_hitm,
+                "remote_hitm": group.remote_hitm,
+                "total_hitm": group.local_hitm.saturating_add(group.remote_hitm),
+                "loads": group.loads,
+                "stores": group.stores,
+                "offsets": offsets,
+                "offset_count": group.offsets.len(),
+                "java_methods": group.java_methods,
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "groups": values,
+        "total_groups": total,
+        "truncated": total > limit.max(1),
+        "note": "rows are grouped by backing /proc/<pid>/maps mapping; offsets are file/shared-memory offsets. A null mapping means the data address was outside every user mapping (or the process exited), not that contention is absent.",
+    })
 }
 
 /// Resolve c2c cacheline addresses against `/proc/<pid>/maps`.
@@ -839,6 +961,336 @@ pub fn capture_c2c(
         duration_ms,
         perf_stderr: stderr,
     })
+}
+
+/// Stable identity of one access site across repeated captures.
+///
+/// Thread id is part of the key so a producer and consumer contending on the
+/// same line stay separate rows; it is stable for the same process across the
+/// short run-to-run window a repeat capture spans.
+type HotspotKey = (i64, Option<i64>, Option<i64>, Option<u64>, Option<String>);
+
+fn hotspot_key(row: &C2cHotspotRow) -> HotspotKey {
+    (
+        row.cacheline,
+        row.pid,
+        row.tid,
+        row.code_addr,
+        row.mapping.clone(),
+    )
+}
+
+/// Merge the reports of several `perf c2c` runs into one capture.
+///
+/// Rows are summed per [`HotspotKey`], so repeated runs rank the same access
+/// sites together instead of overwriting each other.  `loads`/`stores` stay
+/// `None` when any contributing row lacked per-site counts, matching the
+/// never-guess contract.  Returns `None` for an empty slice.
+pub fn merge_c2c_captures(captures: &[C2cCapture]) -> Option<C2cCapture> {
+    let first = captures.first()?;
+    let mut merged: BTreeMap<HotspotKey, C2cHotspotRow> = BTreeMap::new();
+    for capture in captures {
+        for row in &capture.report.hotspots {
+            match merged.entry(hotspot_key(row)) {
+                std::collections::btree_map::Entry::Occupied(mut entry) => {
+                    let acc = entry.get_mut();
+                    acc.local_hitm = acc.local_hitm.saturating_add(row.local_hitm);
+                    acc.remote_hitm = acc.remote_hitm.saturating_add(row.remote_hitm);
+                    acc.loads = match (acc.loads, row.loads) {
+                        (Some(a), Some(b)) => Some(a.saturating_add(b)),
+                        _ => None,
+                    };
+                    acc.stores = match (acc.stores, row.stores) {
+                        (Some(a), Some(b)) => Some(a.saturating_add(b)),
+                        _ => None,
+                    };
+                }
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    entry.insert(row.clone());
+                }
+            }
+        }
+    }
+    let mut hotspots: Vec<C2cHotspotRow> = merged.into_values().collect();
+    hotspots.sort_by(|a, b| {
+        b.total_hitm()
+            .cmp(&a.total_hitm())
+            .then(a.cacheline.cmp(&b.cacheline))
+            .then(a.pid.cmp(&b.pid))
+            .then(a.code_addr.cmp(&b.code_addr))
+    });
+    hotspots.truncate(MAX_C2C_HOTSPOTS);
+
+    let summary = C2cReportSummary {
+        total_records: captures
+            .iter()
+            .map(|capture| capture.report.summary.total_records)
+            .sum(),
+        load_operations: captures
+            .iter()
+            .map(|capture| capture.report.summary.load_operations)
+            .sum(),
+        store_operations: captures
+            .iter()
+            .map(|capture| capture.report.summary.store_operations)
+            .sum(),
+        load_local_hitm: captures
+            .iter()
+            .map(|capture| capture.report.summary.load_local_hitm)
+            .sum(),
+        load_remote_hitm: captures
+            .iter()
+            .map(|capture| capture.report.summary.load_remote_hitm)
+            .sum(),
+        load_llc_misses: captures
+            .iter()
+            .map(|capture| capture.report.summary.load_llc_misses)
+            .sum(),
+        unable_to_parse_data_source: captures
+            .iter()
+            .map(|capture| capture.report.summary.unable_to_parse_data_source)
+            .sum(),
+        events: first.report.summary.events.clone(),
+    };
+
+    let mut availability = captures
+        .iter()
+        .map(|capture| &capture.availability)
+        .find(|availability| availability.available)
+        .cloned()
+        .unwrap_or_else(|| first.availability.clone());
+    if captures.len() > 1 {
+        let local_hitm: i64 = hotspots.iter().map(|row| row.local_hitm).sum();
+        let remote_hitm: i64 = hotspots.iter().map(|row| row.remote_hitm).sum();
+        availability.reason = format!(
+            "perf c2c repeated {} run(s): {} merged hotspot row(s), local_hitm={}, \
+             remote_hitm={}",
+            captures.len(),
+            hotspots.len(),
+            local_hitm,
+            remote_hitm
+        );
+    }
+
+    Some(C2cCapture {
+        availability,
+        report: C2cReport { summary, hotspots },
+        duration_ms: captures.iter().map(|capture| capture.duration_ms).sum(),
+        perf_stderr: String::new(),
+    })
+}
+
+/// Per-run and aggregate statistics for a repeated `perf c2c` capture.
+///
+/// HITM counts from a single short window are directional.  This summary adds
+/// the denominator (HITM per second), the run-to-run spread, and how often each
+/// mapping group was actually observed, so a hotspot can be quoted as a stable
+/// attribution only when it recurs.  A group is `consistent` when it was seen
+/// with at least one HITM in at least half of the completed runs (and in at
+/// least two runs, so a single-run capture never claims consistency).
+pub fn c2c_repeat_summary(captures: &[C2cCapture], requested: u32, duration_sec: u64) -> Value {
+    let completed = captures.len() as u64;
+
+    struct GroupAcc {
+        mapping: Option<String>,
+        pid: Option<i64>,
+        local_hitm: i64,
+        remote_hitm: i64,
+        offsets: Vec<i64>,
+        rows: u64,
+        runs_present: u64,
+    }
+
+    let mut per_run: Vec<Value> = Vec::with_capacity(captures.len());
+    let mut run_rates: Vec<f64> = Vec::with_capacity(captures.len());
+    let mut groups: BTreeMap<(Option<String>, Option<i64>), GroupAcc> = BTreeMap::new();
+    let mut captured_sec = 0.0_f64;
+    let mut wall_sec = 0.0_f64;
+    let mut runs_with_hitm = 0_u64;
+    let (mut total_local, mut total_remote) = (0_i64, 0_i64);
+    let (mut total_loads, mut total_stores) = (0_u64, 0_u64);
+
+    for (index, capture) in captures.iter().enumerate() {
+        let local_hitm: i64 = capture
+            .report
+            .hotspots
+            .iter()
+            .map(|row| row.local_hitm)
+            .sum();
+        let remote_hitm: i64 = capture
+            .report
+            .hotspots
+            .iter()
+            .map(|row| row.remote_hitm)
+            .sum();
+        let run_hitm = local_hitm.saturating_add(remote_hitm);
+        // The measured record wall time includes `perf` startup/teardown, which
+        // can be longer than the sampling window itself; HITM/s is quoted over
+        // the requested window, and wall time is kept only for diagnostics.
+        let sampling_sec = duration_sec as f64;
+        let run_wall_sec = capture.duration_ms / 1000.0;
+        let rate = if sampling_sec > 0.0 {
+            run_hitm as f64 / sampling_sec
+        } else {
+            0.0
+        };
+        captured_sec += sampling_sec;
+        wall_sec += run_wall_sec;
+        run_rates.push(rate);
+        if run_hitm > 0 {
+            runs_with_hitm += 1;
+        }
+        total_local += local_hitm;
+        total_remote += remote_hitm;
+        total_loads += capture.report.summary.load_operations;
+        total_stores += capture.report.summary.store_operations;
+
+        per_run.push(json!({
+            "index": index,
+            "available": capture.availability.available,
+            "reason": capture.availability.reason,
+            "sampling_sec": duration_sec,
+            "wall_sec": round3(run_wall_sec),
+            "hotspot_rows": capture.report.hotspots.len(),
+            "local_hitm": local_hitm,
+            "remote_hitm": remote_hitm,
+            "total_hitm": run_hitm,
+            "hitm_per_sec": round3(rate),
+            "loads": capture.report.summary.load_operations,
+            "stores": capture.report.summary.store_operations,
+        }));
+
+        for row in &capture.report.hotspots {
+            let group = groups
+                .entry((row.mapping.clone(), row.pid))
+                .or_insert_with(|| GroupAcc {
+                    mapping: row.mapping.clone(),
+                    pid: row.pid,
+                    local_hitm: 0,
+                    remote_hitm: 0,
+                    offsets: Vec::new(),
+                    rows: 0,
+                    runs_present: 0,
+                });
+            group.local_hitm = group.local_hitm.saturating_add(row.local_hitm);
+            group.remote_hitm = group.remote_hitm.saturating_add(row.remote_hitm);
+            group.rows += 1;
+            if let Some(offset) = row.mapping_offset {
+                if !group.offsets.contains(&offset) {
+                    group.offsets.push(offset);
+                }
+            }
+        }
+
+        let mut seen: BTreeSet<(Option<String>, Option<i64>)> = BTreeSet::new();
+        for row in &capture.report.hotspots {
+            if row.total_hitm() > 0 {
+                seen.insert((row.mapping.clone(), row.pid));
+            }
+        }
+        for key in seen {
+            if let Some(group) = groups.get_mut(&key) {
+                group.runs_present += 1;
+            }
+        }
+    }
+
+    let mut group_values: Vec<(i64, Value)> = groups
+        .into_values()
+        .map(|mut group| {
+            group.offsets.sort_unstable();
+            group.offsets.dedup();
+            let group_hitm = group.local_hitm.saturating_add(group.remote_hitm);
+            let presence = if completed > 0 {
+                group.runs_present as f64 / completed as f64
+            } else {
+                0.0
+            };
+            let value = json!({
+                "mapping": group.mapping,
+                "mapping_kind": group.mapping.as_deref().map(mapping_kind),
+                "pid": group.pid,
+                "offsets": group.offsets,
+                "rows": group.rows,
+                "local_hitm": group.local_hitm,
+                "remote_hitm": group.remote_hitm,
+                "total_hitm": group_hitm,
+                "hitm_per_sec": round3(if captured_sec > 0.0 {
+                    group_hitm as f64 / captured_sec
+                } else {
+                    0.0
+                }),
+                "runs_present": group.runs_present,
+                "runs_total": completed,
+                "presence": round3(presence),
+                "consistent": completed >= 2
+                    && group.runs_present >= 2
+                    && group.runs_present.saturating_mul(2) >= completed,
+            });
+            (group_hitm, value)
+        })
+        .collect();
+    group_values.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| a.1.to_string().cmp(&b.1.to_string()))
+    });
+    let group_values: Vec<Value> = group_values
+        .into_iter()
+        .take(20)
+        .map(|(_, value)| value)
+        .collect();
+
+    let total_hitm = total_local.saturating_add(total_remote);
+    let mut sorted_rates = run_rates.clone();
+    let median_rate = median_f64(&mut sorted_rates).unwrap_or(0.0);
+    let min_rate = sorted_rates.first().copied().unwrap_or(0.0);
+    let max_rate = sorted_rates.last().copied().unwrap_or(0.0);
+
+    json!({
+        "requested": requested,
+        "completed": completed,
+        "failed": u64::from(requested).saturating_sub(completed),
+        "duration_sec_each": duration_sec,
+        "captured_sec": round3(captured_sec),
+        "wall_sec": round3(wall_sec),
+        "runs_with_hitm": runs_with_hitm,
+        "per_run": per_run,
+        "totals": {
+            "local_hitm": total_local,
+            "remote_hitm": total_remote,
+            "total_hitm": total_hitm,
+            "loads": total_loads,
+            "stores": total_stores,
+            "hitm_per_sec": round3(if captured_sec > 0.0 {
+                total_hitm as f64 / captured_sec
+            } else {
+                0.0
+            }),
+        },
+        "run_rate_stats": {
+            "min_per_sec": round3(min_rate),
+            "median_per_sec": round3(median_rate),
+            "max_per_sec": round3(max_rate),
+        },
+        "groups": group_values,
+    })
+}
+
+fn median_f64(values: &mut [f64]) -> Option<f64> {
+    if values.is_empty() {
+        return None;
+    }
+    values.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let middle = values.len() / 2;
+    if values.len() % 2 == 0 {
+        Some((values[middle - 1] + values[middle]) / 2.0)
+    } else {
+        Some(values[middle])
+    }
+}
+
+fn round3(value: f64) -> f64 {
+    (value * 1000.0).round() / 1000.0
 }
 
 fn unavailable_from(base: &C2cAvailability, reason: String) -> C2cAvailability {
@@ -2146,5 +2598,226 @@ exit 1
         assert_eq!(capture.availability.reason, "no PMU on this VM");
         assert!(capture.report.hotspots.is_empty());
         assert!(capture_c2c(&availability, &[42], 0).is_err());
+    }
+}
+
+#[cfg(test)]
+mod mapping_group_tests {
+    use super::*;
+
+    fn row(
+        cacheline: i64,
+        mapping: Option<&str>,
+        offset: Option<i64>,
+        local: i64,
+        remote: i64,
+        method: Option<&str>,
+    ) -> C2cHotspotRow {
+        C2cHotspotRow {
+            cacheline,
+            pid: Some(42),
+            tid: Some(7),
+            symbol: Some("[JIT]".into()),
+            module: None,
+            code_addr: Some(0x401000),
+            java_method: method.map(ToOwned::to_owned),
+            local_hitm: local,
+            remote_hitm: remote,
+            loads: Some(10),
+            stores: Some(2),
+            source: "perf-c2c".into(),
+            mapping: mapping.map(ToOwned::to_owned),
+            mapping_offset: offset,
+        }
+    }
+
+    #[test]
+    fn groups_rows_by_mapping_and_keeps_offsets_without_java() {
+        let rows = vec![
+            row(0x7f00180, Some("/dev/shm/ring"), Some(0x180), 2, 3, None),
+            row(0x7f001c0, Some("/dev/shm/ring"), Some(0x1c0), 1, 4, None),
+            row(0x7f10000, Some("[heap]"), Some(0x100), 0, 1, None),
+            row(0xdead000, None, None, 0, 0, None),
+        ];
+        let groups = c2c_mapping_groups(&rows, 10);
+        let groups = groups["groups"].as_array().unwrap();
+        assert_eq!(groups.len(), 3);
+        assert_eq!(groups[0]["mapping"], "/dev/shm/ring");
+        assert_eq!(groups[0]["mapping_kind"], "shared_memory");
+        assert_eq!(groups[0]["remote_hitm"], 7);
+        assert_eq!(groups[0]["total_hitm"], 10);
+        assert_eq!(groups[0]["offsets"], serde_json::json!(["0x180", "0x1c0"]));
+        assert_eq!(groups[1]["mapping"], "[heap]");
+        assert_eq!(groups[1]["mapping_kind"], "anonymous");
+        assert_eq!(groups[2]["mapping"], serde_json::Value::Null);
+        assert_eq!(groups[2]["mapping_kind"], serde_json::Value::Null);
+        assert_eq!(groups[0]["java_methods"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn group_limit_and_kind_classification_are_explicit() {
+        let rows: Vec<C2cHotspotRow> = (0..25)
+            .map(|index| {
+                row(
+                    index,
+                    Some(if index % 2 == 0 {
+                        "/dev/shm/ring"
+                    } else {
+                        "/lib/libfoo.so"
+                    }),
+                    Some(index),
+                    index,
+                    0,
+                    None,
+                )
+            })
+            .collect();
+        let groups = c2c_mapping_groups(&rows, 1);
+        assert_eq!(groups["groups"].as_array().unwrap().len(), 1);
+        assert_eq!(groups["truncated"], true);
+        assert_eq!(mapping_kind("/dev/shm/ring"), "shared_memory");
+        assert_eq!(mapping_kind("/lib/libfoo.so"), "native_library");
+        assert_eq!(mapping_kind("[heap]"), "anonymous");
+    }
+}
+
+#[cfg(test)]
+mod repeat_c2c_tests {
+    use super::*;
+
+    fn row(cacheline: i64, mapping: &str, offset: i64, local: i64, remote: i64) -> C2cHotspotRow {
+        C2cHotspotRow {
+            cacheline,
+            pid: Some(42),
+            tid: Some(7),
+            symbol: Some("[JIT]".into()),
+            module: None,
+            code_addr: Some(0x401000),
+            java_method: None,
+            local_hitm: local,
+            remote_hitm: remote,
+            loads: Some(10),
+            stores: Some(2),
+            source: "perf-c2c".into(),
+            mapping: Some(mapping.to_string()),
+            mapping_offset: Some(offset),
+        }
+    }
+
+    fn capture(duration_ms: f64, hotspots: Vec<C2cHotspotRow>) -> C2cCapture {
+        C2cCapture {
+            availability: C2cAvailability {
+                available: true,
+                reason: "test capture".into(),
+                ..C2cAvailability::unavailable("test".into())
+            },
+            report: C2cReport {
+                summary: C2cReportSummary {
+                    load_operations: 100,
+                    store_operations: 10,
+                    ..C2cReportSummary::default()
+                },
+                hotspots,
+            },
+            duration_ms,
+            perf_stderr: String::new(),
+        }
+    }
+
+    #[test]
+    fn merge_sums_sites_and_never_guesses_partial_counts() {
+        let mut second_run_row = row(0x100, "/dev/shm/ring", 0x100, 2, 1);
+        second_run_row.loads = None;
+        let captures = vec![
+            capture(
+                1000.0,
+                vec![
+                    row(0x100, "/dev/shm/ring", 0x100, 1, 2),
+                    row(0x200, "/dev/shm/ring", 0x200, 0, 1),
+                ],
+            ),
+            capture(
+                1000.0,
+                vec![second_run_row, row(0x300, "/dev/shm/ring", 0x300, 5, 5)],
+            ),
+        ];
+        let merged = merge_c2c_captures(&captures).expect("merged");
+        assert_eq!(merged.report.hotspots.len(), 3);
+        // Sorted by combined HITM: 0x300 (10), 0x100 (6), 0x200 (1).
+        let top = &merged.report.hotspots[0];
+        assert_eq!(top.cacheline, 0x300);
+        let shared = merged
+            .report
+            .hotspots
+            .iter()
+            .find(|row| row.cacheline == 0x100)
+            .expect("shared row");
+        assert_eq!(shared.local_hitm, 3);
+        assert_eq!(shared.remote_hitm, 3);
+        // One run lacked per-site counts, so the merged site must not invent them.
+        assert_eq!(shared.loads, None);
+        assert_eq!(shared.stores, Some(4));
+        assert_eq!(merged.report.summary.load_operations, 200);
+        assert_eq!(merged.duration_ms, 2000.0);
+    }
+
+    #[test]
+    fn repeat_summary_reports_rates_presence_and_consistency() {
+        let captures = vec![
+            capture(
+                1000.0,
+                vec![
+                    row(0x100, "/dev/shm/ring", 0x100, 2, 3),
+                    row(0x200, "[heap]", 0x200, 0, 1),
+                ],
+            ),
+            capture(1000.0, vec![row(0x100, "/dev/shm/ring", 0x100, 1, 1)]),
+            capture(1000.0, vec![row(0x100, "/dev/shm/ring", 0x100, 0, 0)]),
+        ];
+        let summary = c2c_repeat_summary(&captures, 3, 1);
+        assert_eq!(summary["requested"], 3);
+        assert_eq!(summary["completed"], 3);
+        assert_eq!(summary["failed"], 0);
+        assert_eq!(summary["runs_with_hitm"], 2);
+        assert_eq!(summary["captured_sec"], 3.0);
+        assert_eq!(summary["totals"]["total_hitm"], 8);
+        assert_eq!(summary["totals"]["hitm_per_sec"], 2.667);
+        // Run totals 6, 2, 0 per second.
+        assert_eq!(summary["run_rate_stats"]["min_per_sec"], 0.0);
+        assert_eq!(summary["run_rate_stats"]["median_per_sec"], 2.0);
+        assert_eq!(summary["run_rate_stats"]["max_per_sec"], 6.0);
+        let groups = summary["groups"].as_array().expect("groups");
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0]["mapping"], "/dev/shm/ring");
+        assert_eq!(groups[0]["total_hitm"], 7);
+        assert_eq!(groups[0]["runs_present"], 2);
+        assert_eq!(groups[0]["presence"], 0.667);
+        assert_eq!(groups[0]["consistent"], true);
+        assert_eq!(groups[1]["mapping"], "[heap]");
+        assert_eq!(groups[1]["runs_present"], 1);
+        assert_eq!(groups[1]["consistent"], false);
+    }
+
+    #[test]
+    fn a_single_run_never_claims_consistency() {
+        let captures = vec![capture(
+            1000.0,
+            vec![row(0x100, "/dev/shm/ring", 0x100, 1, 1)],
+        )];
+        let summary = c2c_repeat_summary(&captures, 1, 1);
+        assert_eq!(summary["completed"], 1);
+        assert_eq!(summary["groups"][0]["runs_present"], 1);
+        assert_eq!(summary["groups"][0]["consistent"], false);
+    }
+
+    #[test]
+    fn unavailable_capture_reports_zero_completed_runs() {
+        let summary = c2c_repeat_summary(&[], 5, 2);
+        assert_eq!(summary["requested"], 5);
+        assert_eq!(summary["completed"], 0);
+        assert_eq!(summary["failed"], 5);
+        assert_eq!(summary["per_run"].as_array().unwrap().len(), 0);
+        assert_eq!(summary["groups"].as_array().unwrap().len(), 0);
+        assert_eq!(summary["totals"]["hitm_per_sec"], 0.0);
     }
 }

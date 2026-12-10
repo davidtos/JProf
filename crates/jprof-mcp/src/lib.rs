@@ -232,7 +232,7 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "diff_sessions",
-            "description": "Compare a baseline and candidate session: CPU/off-CPU, io_uring p50/p99, io-wq fallbacks, IPC deltas, plus top positive/negative differential folded stacks. Additive blocks compare futex waits/time, scheduler handoffs (all/cross-process), JFR custom-event counts, custom-pair residence and c2c HITM; unavailable channels are null.",
+            "description": "Compare a baseline and candidate session: CPU/off-CPU, io_uring p50/p99, io-wq fallbacks, IPC and dTLB deltas, plus top positive/negative differential folded stacks. Additive blocks compare futex waits/time, scheduler handoffs (all/cross-process), JFR custom-event counts, custom-pair residence, c2c HITM/mapping groups, repeated-c2c rates and consistency transitions (`c2c.repeat`, `comparable`, `stopped`/`started`), hot-method assembly and JMH scores. `warnings` flags non-TSC/clock-governor/affinity issues and `instrumented_pmu` when JFR or method timing makes PMU/throughput rows non-comparable; unavailable channels are null.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -247,7 +247,7 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "capture_c2c",
-            "description": "Run a bounded perf c2c cache-line contention capture (1..=10 s) and persist shared-cacheline HITM hotspots. Attaches to an existing session via session_id, or creates a c2c-only session. On hosts/VM guests without usable Intel PEBS / AMD IBS / Arm SPE memory sampling, returns available=false with a concrete structured reason and zero fabricated rows.",
+            "description": "Run a bounded perf c2c cache-line contention capture (1..=10 s) and persist shared-cacheline HITM hotspots. Set repeat>1 to run the capture N times and get HITM/s, run-to-run spread and per-mapping consistency instead of a single directional count. Attaches to an existing session via session_id, or creates a c2c-only session. On hosts/VM guests without usable Intel PEBS / AMD IBS / Arm SPE memory sampling, returns available=false with a concrete structured reason and zero fabricated rows.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -255,7 +255,8 @@ pub fn tool_definitions() -> Value {
                     "pid": {"type": "integer", "description": "Single target process id (tgid)."},
                     "pids": {"type": "array", "items": {"type": "integer"}, "maxItems": 16, "description": "Target process ids (tgids), at most 16."},
                     "pgid": {"type": "integer", "description": "Optional process-group id expanded to concrete live PIDs at capture time."},
-                    "duration_sec": {"type": "integer", "minimum": 1, "maximum": 10, "default": 3, "description": "Bounded perf c2c capture duration in seconds (default 3, max 10)."}
+                    "duration_sec": {"type": "integer", "minimum": 1, "maximum": 10, "default": 3, "description": "Bounded perf c2c capture duration in seconds (default 3, max 10)."},
+                    "repeat": {"type": "integer", "minimum": 1, "maximum": 5, "default": 1, "description": "Repeat the bounded capture N times (1..=5), each --duration seconds, and report per-run HITM/s plus a `consistent` flag on mapping groups that recur. Hotspot rows are merged (summed) across runs."}
                 },
                 "required": [],
                 "additionalProperties": false
@@ -263,7 +264,7 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "get_c2c_hotspots",
-            "description": "Return persisted cache-line contention hotspots (cacheline, pid, tid, symbol, module, code_addr, java_method when the JIT log maps it, mapping/mapping_offset from /proc/<pid>/maps when resolvable, local/remote HITM, loads/stores when attributable, source) plus the structured c2c availability and reason and java_methods_mapped. When c2c was unavailable the result has count=0 and the exact unavailability reason.",
+            "description": "Return persisted cache-line contention hotspots (cacheline, pid, tid, symbol, module, code_addr, java_method when the JIT log maps it, mapping/mapping_kind/mapping_offset from /proc/<pid>/maps when resolvable, local/remote HITM, loads/stores when attributable, source) plus the structured c2c availability and reason, java_methods_mapped, a `java_mapping` block that warns when no Java method could be resolved, `mapping_groups` that aggregate HITM by backing mapping (ring shared memory, JVM heap, native library) with offsets even when Java attribution is unavailable, and the stored `repeat` block (per-run HITM/s, totals, run-to-run stats and per-mapping consistency) when the capture used repeat>1. When c2c was unavailable the result has count=0 and the exact unavailability reason.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -302,7 +303,7 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "get_pmu",
-            "description": "Return the persisted hardware PMU window (cycles, instructions, LLC misses, branch misses, IPC), the same counters split per thread (`threads` and `top_threads`), plus structured `available` and a concrete `reason`; unavailable counters are explicit nulls, never zero. Read-only and session-scoped.",
+            "description": "Return the persisted hardware PMU window (cycles, instructions, LLC misses, branch misses, IPC, plus dTLB-loads/dTLB-load-misses/dTLB-store-misses and the dTLB miss rate), the same counters split per thread (`threads`/`top_threads`) and per target process (`processes`/`top_processes`), structured `available` and a concrete `reason`, a single top-level `unavailable_counters` reason map, and `instrumentation` (JFR/JEP 520 method timing) so instrumented PMU/throughput numbers are not mistaken for a clean run. Unavailable counters are explicit nulls, never zero. Read-only and session-scoped.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

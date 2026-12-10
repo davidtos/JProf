@@ -112,6 +112,9 @@ CREATE TABLE IF NOT EXISTS pmu_windows (
     instructions INTEGER,
     llc_misses INTEGER,
     branch_misses INTEGER,
+    dtlb_loads INTEGER,
+    dtlb_load_misses INTEGER,
+    dtlb_store_misses INTEGER,
     ipc REAL
 );
 
@@ -336,6 +339,9 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
     ensure_column(conn, "c2c_hotspots", "java_method", "TEXT")?;
     ensure_column(conn, "c2c_hotspots", "mapping", "TEXT")?;
     ensure_column(conn, "c2c_hotspots", "mapping_offset", "INTEGER")?;
+    ensure_column(conn, "pmu_windows", "dtlb_loads", "INTEGER")?;
+    ensure_column(conn, "pmu_windows", "dtlb_load_misses", "INTEGER")?;
+    ensure_column(conn, "pmu_windows", "dtlb_store_misses", "INTEGER")?;
     Ok(())
 }
 
@@ -469,6 +475,37 @@ mod tests {
             "submit_stack_source missing after upgrade: {columns:?}"
         );
         // The upgrade is idempotent.
+        init_schema(&conn).unwrap();
+    }
+
+    #[test]
+    fn schema_upgrades_pmu_windows_with_tlb_columns() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE pmu_windows (
+                 session_id TEXT NOT NULL,
+                 cycles INTEGER,
+                 instructions INTEGER,
+                 llc_misses INTEGER,
+                 branch_misses INTEGER,
+                 ipc REAL
+             );",
+        )
+        .unwrap();
+        init_schema(&conn).unwrap();
+        let mut stmt = conn.prepare("PRAGMA table_info(pmu_windows)").unwrap();
+        let columns: Vec<String> = stmt
+            .query_map([], |row| row.get(1))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        for expected in ["dtlb_loads", "dtlb_load_misses", "dtlb_store_misses"] {
+            assert!(
+                columns.iter().any(|column| column == expected),
+                "{expected} missing after upgrade: {columns:?}"
+            );
+        }
+        // Idempotent.
         init_schema(&conn).unwrap();
     }
 
