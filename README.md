@@ -1,10 +1,11 @@
 # jprof
 
-`jprof` is a Linux profiler for JVM and mixed Java/native workloads. It combines
-JVMTI Java stacks (including `[inlined]` frames), eBPF CPU/off-CPU sampling,
-futex waits, `io_uring` and block-I/O latency, PSI, hardware PMU counters, JFR
-samples and `perf c2c` cache-line contention in **one SQLite session**, then
-exposes that session through an **MCP server** so an AI agent can query it.
+`jprof` is a Linux profiler for JVM, mixed Java/native, and native poll-mode
+workloads such as DPDK and AF_XDP. It combines JVMTI Java stacks (including
+`[inlined]` frames), eBPF CPU/off-CPU sampling, futex waits, `io_uring` and
+block-I/O latency, PSI, hardware PMU counters, JFR samples and `perf c2c`
+cache-line contention in **one SQLite session**, then exposes that session
+through an **MCP server** so an AI agent can query it.
 
 It is built for the loop: **run a benchmark → capture → read evidence → change
 code → rebuild → compare sessions**.
@@ -14,7 +15,11 @@ code → rebuild → compare sessions**.
 - Kernel and user stacks are sampled together; off-CPU time is tracked with
   `sched_switch`.
 - io_uring outliers are joined to the Java submission path; block latency is
-  stitched when the kernel exposes a link.
+  stitched when the kernel exposes a link. `io_uring` is the only datapath with
+  built-in per-operation latency stitching.
+- Native CPU paths (including DPDK and AF_XDP poll loops) are sampled like any
+  other process; packet- and queue-level latency for those datapaths is not
+  implemented yet. See [Workload coverage](#workload-coverage).
 - Sessions are ordinary SQLite, so they can be copied, diffed and queried later.
 - The MCP server has 17 typed tools; it is a profiling API, **not** a code
   editor. An AI agent edits code with its own shell/editor tools.
@@ -44,6 +49,28 @@ The full development log, measurement evidence and design notes are in
 
 Unavailable data is stored as SQL `NULL` with a concrete reason. It is never
 replaced by zero or guessed values.
+
+---
+
+## Workload coverage
+
+jprof is **not io_uring-only**. `io_uring` is the only datapath with built-in
+per-operation latency stitching; CPU/off-CPU, PMU, `perf c2c` and scheduler
+handoff apply to native processes as well.
+
+| Workload | Works today | Not implemented |
+|---|---|---|
+| JVM / Java | JVMTI stacks with inlines, futex, JFR, PMU, c2c, io_uring attribution | — |
+| io_uring | submit → complete latency, histograms, outliers, block-I/O stitching | block latency when issued by io-wq/filesystem kworkers |
+| DPDK | CPU stacks, PMU/IPC, c2c ring-buffer false sharing | per-packet/burst/queue latency, descriptor/drop counters, PMD/NIC probes |
+| AF_XDP | CPU/off-CPU stacks, PMU, c2c, scheduler handoff when the consumer sleeps | `xsk_*`/XDP/NAPI probes, per-packet queue latency, busy-poll handoff |
+| IPC (process-to-process) | up to 16 PIDs on one timeline, producer wakeup → consumer switch, c2c rings | application enqueue/dequeue or per-message latency, queue depth, backpressure |
+
+For DPDK/AF_XDP, the current release gives you CPU, off-CPU (only when the
+thread blocks), PMU and cache-line contention evidence. It does **not** invent
+packet latency from CPU samples. [docs/WORKLOADS.md](docs/WORKLOADS.md) explains
+the exact `get_handoffs` semantics and what a first-class AF_XDP or DPDK probe
+would require.
 
 ---
 
@@ -496,7 +523,7 @@ agent-jvmti/              C++ JVMTI agent
 scripts/                  build, gate, bundle, install, preflight
 packaging/                systemd unit, sysusers, tmpfiles
 bench-java/               InlineBench, JUring, JMH, false-sharing, blind test
-docs/                     USAGE, DEPLOYMENT, REMOTE, detailed reference
+docs/                     USAGE, DEPLOYMENT, REMOTE, WORKLOADS, reference material
 SPEC.md                   normative data contracts
 REFERENCE.md              full development log and measurement evidence
 ```
@@ -510,6 +537,8 @@ REFERENCE.md              full development log and measurement evidence
   upgrade/uninstall, bare-metal checklist.
 - [docs/REMOTE.md](docs/REMOTE.md) — portable bundle, remote MCP over SSH,
   offline DB analysis, JUring on another machine.
+- [docs/WORKLOADS.md](docs/WORKLOADS.md) — DPDK/AF_XDP/IPC coverage, exact
+  handoff semantics, and what first-class datapath probes would require.
 - [REFERENCE.md](REFERENCE.md) — full design, gates and observed evidence.
 - [SPEC.md](SPEC.md) — schemas, rules and data contracts.
 - [AGENTS.md](AGENTS.md) — cross-agent entry point.
@@ -521,3 +550,8 @@ Phases 0–4 are implemented and tested. The live gates pass in root QEMU/KVM;
 a real Fedora/AMD host run after `setcap` produced `BAREMETAL: PASS` with real
 IPC, c2c HITM, JFR, futex, 17 MCP tools and `dropped_events=0`. The workspace
 test suite currently passes 173 tests.
+
+The SPEC's implemented scope ends at Phase 4. DPDK/AF_XDP packet-level probes
+and application-level IPC markers are not part of this release; see
+[Workload coverage](#workload-coverage) and
+[docs/WORKLOADS.md](docs/WORKLOADS.md).

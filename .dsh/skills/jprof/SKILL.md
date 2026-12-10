@@ -117,6 +117,8 @@ Inspect:
 
 - `README.md` — full feature/reference documentation.
 - `docs/USAGE.md` — short human quickstart and tool cheat sheet.
+- `docs/WORKLOADS.md` — DPDK/AF_XDP/IPC coverage, handoff semantics and
+  first-class datapath probe options.
 - `docs/DEPLOYMENT.md` — systemd unit, capabilities vs root, socket group for
   unprivileged MCP clients, SELinux/AppArmor, upgrade/uninstall, bare-metal
   checklist.
