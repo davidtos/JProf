@@ -64,6 +64,10 @@ grep -aq 'probe\[.*getpid_kretprobe.*recorded=[1-9]' "$CONSOLE" || fail "kretpro
 grep -aq 'hist_rows=[1-9]' "$CONSOLE" || fail "argument histogram rows were not persisted"
 grep -aq 'outliers=[1-9]' "$CONSOLE" || fail "latency outliers were not persisted"
 grep -aq 'outlier pair\[' "$CONSOLE" || fail "outlier preview missing from summarize"
+grep -aq 'syscall=clock_gettime count=[1-9]' "$CONSOLE" || fail "clock_gettime syscall preset had no events"
+grep -aq 'syscall=futex count=[1-9]' "$CONSOLE" || fail "futex syscall preset had no events"
+grep -aqE '^  tid=[0-9]+ .*count=[1-9]' "$CONSOLE" || fail "per-thread syscall slices missing"
+grep -aq 'SYSCALL-THREADS: PASS' "$CONSOLE" || fail "MCP per-thread syscall gate failed"
 grep -aq 'CUSTOM-MCP: PASS' "$CONSOLE" || fail "MCP custom-probe query gate failed"
 grep -aq 'MCP-CAPTURE: PASS' "$CONSOLE" || fail "MCP custom-probe configure/capture gate failed"
 

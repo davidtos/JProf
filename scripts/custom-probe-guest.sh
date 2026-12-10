@@ -37,6 +37,7 @@ cat /work/custom-gc.log 2>/dev/null || true
 /opt/jprof/jprof record --pid "$BPID" --pid "$GPID" --duration 5 \
     --db /work/custom.db --label custom-gate \
     --probe-spec /work/custom-probes.json --no-futex \
+    --syscall clock_gettime --syscall futex \
     >/work/custom-record.out 2>/work/custom-record.err
 REC=$?
 echo "GUEST-CUSTOM-RECORD-EXIT: $REC"
@@ -48,6 +49,7 @@ if [ -n "$SID" ]; then
     /opt/jprof/jprof summarize --db /work/custom.db --session "$SID" \
         >/work/custom-summary.txt 2>&1
     echo "GUEST-CUSTOM-SUMMARIZE-EXIT: $?"
+    sed -n '/\[syscalls\]/,/\[custom_probes\]/p' /work/custom-summary.txt
     sed -n '/\[custom_probes\]/,/\[pmu\]/p' /work/custom-summary.txt
 fi
 
