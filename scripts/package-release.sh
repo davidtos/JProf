@@ -114,7 +114,7 @@ fi
 echo "== creating archive =="
 mkdir -p "$DIST"
 tar -C "$DIST" -czf "$DIST/$NAME.tar.gz" "$NAME"
-sha256sum "$DIST/$NAME.tar.gz" > "$DIST/$NAME.tar.gz.sha256"
+( cd "$DIST" && sha256sum "$NAME.tar.gz" > "$NAME.tar.gz.sha256" )
 
 echo
 echo "bundle: $DIST/$NAME.tar.gz"
