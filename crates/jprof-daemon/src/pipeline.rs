@@ -205,28 +205,28 @@ fn thread_name(tid: u32) -> String {
 /// Resolve the owning process and a display name for a tid that may have
 /// already exited by the time the session is persisted.
 fn thread_identity(tid: u32) -> (Option<u32>, String) {
-    let status = std::fs::read_to_string(format!("/proc/{tid}/status")).ok();
-    if let Some(status) = status {
-        let mut tgid = None;
-        let mut name = None;
-        for line in status.lines() {
-            if let Some(value) = line.strip_prefix("Tgid:") {
-                tgid = value.trim().parse::<u32>().ok();
-            } else if let Some(value) = line.strip_prefix("Name:") {
-                let value = value.trim();
-                if !value.is_empty() {
-                    name = Some(value.to_string());
-                }
+    resolve_thread_identity(tid).unwrap_or_else(|| (None, thread_name(tid)))
+}
+
+/// Resolve live `/proc` identity, or `None` when the thread is already gone.
+fn resolve_thread_identity(tid: u32) -> Option<(Option<u32>, String)> {
+    let status = std::fs::read_to_string(format!("/proc/{tid}/status")).ok()?;
+    let mut tgid = None;
+    let mut name = None;
+    for line in status.lines() {
+        if let Some(value) = line.strip_prefix("Tgid:") {
+            tgid = value.trim().parse::<u32>().ok();
+        } else if let Some(value) = line.strip_prefix("Name:") {
+            let value = value.trim();
+            if !value.is_empty() {
+                name = Some(value.to_string());
             }
         }
-        if let Some(name) = name {
-            return (tgid, name);
-        }
-        if tgid.is_some() {
-            return (tgid, thread_name(tid));
-        }
     }
-    (None, thread_name(tid))
+    if let Some(name) = name {
+        return Some((tgid, name));
+    }
+    tgid.map(|tgid| (Some(tgid), thread_name(tid)))
 }
 
 /// Convert the BPF histogram aggregate into `uring_histograms` rows.
@@ -379,6 +379,7 @@ pub fn uring_summary_json(window: &CaptureWindow) -> serde_json::Value {
 pub fn build_custom_probe_rows(
     window: &CaptureWindow,
     symbolizers: &HashMap<u32, Symbolizer>,
+    fallback_identities: &BTreeMap<u32, (u32, String)>,
 ) -> CustomProbeRows {
     let Some(capture) = window.custom.as_ref() else {
         return CustomProbeRows::default();
@@ -491,7 +492,13 @@ pub fn build_custom_probe_rows(
             .get(&slice.pair_id)
             .cloned()
             .unwrap_or_else(|| format!("pair-{}", slice.pair_id));
-        let (tgid, name) = thread_identity(slice.tid);
+        let (tgid, name) = resolve_thread_identity(slice.tid)
+            .or_else(|| {
+                fallback_identities
+                    .get(&slice.tid)
+                    .map(|(tgid, name)| (Some(*tgid), name.clone()))
+            })
+            .unwrap_or_else(|| (None, format!("tid-{}", slice.tid)));
         rows.pair_threads.push(CustomProbePairThreadRow {
             pair_id: i64::from(slice.pair_id),
             pair_name,
@@ -569,6 +576,55 @@ mod tests {
         RawCpuSample, RawFutexSample, RawHandoffAggregate, RawOffCpuSample,
     };
     use jprof_symbolizer::{CompiledRegion, InlineFrame, JavaMethod, LineEntry, PcEntry};
+
+    #[test]
+    fn resolves_current_process_and_thread_names() {
+        let pid = std::process::id();
+        let (tgid, name) = thread_identity(pid);
+        assert_eq!(tgid, Some(pid), "main thread tgid");
+        assert!(!name.starts_with("tid-"), "main thread name: {name}");
+    }
+
+    #[test]
+    fn exited_pair_threads_fall_back_to_start_identities() {
+        use jprof_bpf::custom_collector::{CustomProbeCapture, RawCustomPairThread};
+        use jprof_common::{CustomProbePlan, PairScope, PlannedCustomPair};
+
+        // Far above any real pid_max, so the live /proc lookup must fail.
+        let dead_tid = 4_000_000_000u32;
+        let capture = CustomProbeCapture {
+            plan: CustomProbePlan {
+                probes: Vec::new(),
+                pairs: vec![PlannedCustomPair {
+                    pair_id: 0,
+                    name: "syscall_futex".into(),
+                    key_slot: None,
+                    scope: PairScope::Thread,
+                    threshold_ns: 0,
+                }],
+            },
+            pair_threads: vec![RawCustomPairThread {
+                pair_id: 0,
+                tid: dead_tid,
+                matched: 3,
+                total_ns: 3_000,
+                max_ns: 1_500,
+            }],
+            ..CustomProbeCapture::default()
+        };
+        let window = CaptureWindow {
+            custom: Some(capture),
+            ..CaptureWindow::default()
+        };
+        let mut identities = BTreeMap::new();
+        identities.insert(dead_tid, (1234u32, "producer".to_string()));
+        let rows = build_custom_probe_rows(&window, &HashMap::new(), &identities);
+        assert_eq!(rows.pair_threads.len(), 1);
+        assert_eq!(rows.pair_threads[0].tgid, Some(1234));
+        assert_eq!(rows.pair_threads[0].thread_name, "producer");
+        assert_eq!(rows.pair_threads[0].pair_name, "syscall_futex");
+        assert_eq!(rows.pair_threads[0].count, 3);
+    }
 
     fn synthetic_log(class_name: &str, method_id: u64) -> JitLog {
         let root = JavaMethod {

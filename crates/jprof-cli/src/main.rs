@@ -489,6 +489,7 @@ fn run_record(args: RecordArgs) -> Result<()> {
     };
     let pmu_session = PmuSession::start(&target_pids);
     let cpu_session = CpuAccountingSession::start(&target_pids);
+    let thread_identities = cpu_session.identities();
     let start_mono_ns = mono_now_ns();
     let outcome = capture(&config, Duration::from_secs(args.duration));
     let end_mono_ns = mono_now_ns();
@@ -507,7 +508,7 @@ fn run_record(args: RecordArgs) -> Result<()> {
     let uring_histograms = build_uring_histogram_rows(&window);
     let uring_outliers = build_uring_outlier_rows(&window, &symbolizers);
     let handoffs = build_handoff_rows(&window);
-    let custom = build_custom_probe_rows(&window, &symbolizers);
+    let custom = build_custom_probe_rows(&window, &symbolizers, &thread_identities);
     let uring_summary = uring_summary_json(&window);
     let futex_summary = futex_summary_json(&window);
 

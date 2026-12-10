@@ -121,6 +121,17 @@ impl CpuAccountingSession {
         }
     }
 
+    /// Thread identities (tgid, name) observed at capture start.
+    ///
+    /// Used to attribute custom-probe rows to threads that have already exited
+    /// by the time the session is persisted.
+    pub fn identities(&self) -> std::collections::BTreeMap<u32, (u32, String)> {
+        self.start
+            .values()
+            .map(|sample| (sample.tid, (sample.tgid, sample.thread_name.clone())))
+            .collect()
+    }
+
     /// Snapshot again after the window and compute per-thread deltas.
     pub fn finish(self) -> CpuAccountingCapture {
         if self.target_pids.is_empty() {

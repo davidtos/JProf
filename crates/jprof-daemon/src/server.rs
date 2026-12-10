@@ -1134,6 +1134,8 @@ fn capture_window(
     // OS CPU accounting brackets the same window as the BPF sampler: both
     // snapshots are taken at the edges so the delta is the capture window.
     let cpu_session = CpuAccountingSession::start(&config.target_pids);
+    // Thread names for tids that exit before the session is persisted.
+    let thread_identities = cpu_session.identities();
 
     let start_mono_ns = mono_now_ns();
     let psi_stop = Arc::new(AtomicBool::new(false));
@@ -1217,7 +1219,7 @@ fn capture_window(
         let uring_histograms = build_uring_histogram_rows(&window);
         let uring_outliers = build_uring_outlier_rows(&window, &symbolizers);
         let handoffs = build_handoff_rows(&window);
-        let custom = build_custom_probe_rows(&window, &symbolizers);
+        let custom = build_custom_probe_rows(&window, &symbolizers, &thread_identities);
         let uring_summary = uring_summary_json(&window);
         let futex_summary = futex_summary_json(&window);
         let pmu_json = pmu_capture.to_json();

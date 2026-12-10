@@ -260,6 +260,28 @@ fn main() -> Result<()> {
         bail!("get_session_details omitted custom probes: {details}");
     }
 
+    // The CLI capture configured clock_gettime and futex presets; both the
+    // pair-wide rows and the bounded per-thread slices must be present.
+    let syscalls = mcp.tool("get_syscalls", json!({"session_id": session}))?;
+    if syscalls["count"].as_u64().unwrap_or(0) == 0 {
+        bail!("expected configured syscall presets: {syscalls}");
+    }
+    let syscall_thread_rows: usize = syscalls["syscalls"]
+        .as_array()
+        .map(|rows| {
+            rows.iter()
+                .map(|row| row["threads"].as_array().map_or(0, Vec::len))
+                .sum()
+        })
+        .unwrap_or(0);
+    if syscall_thread_rows == 0 {
+        bail!("expected per-thread syscall slices: {syscalls}");
+    }
+    println!(
+        "SYSCALL-THREADS: PASS presets={} thread_rows={syscall_thread_rows}",
+        syscalls["count"]
+    );
+
     println!(
         "CUSTOM-MCP: PASS probes={} stacks={} hist={} latency={} outliers={}",
         probes["count"], stacks["count"], hist["count"], latency["count"], outliers["count"]
