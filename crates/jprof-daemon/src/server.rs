@@ -23,12 +23,12 @@ use jprof_common::{
     annotate_mappings, build_syscall_probe_specs, c2c_config_value, capture_c2c, create_session_at,
     detect_c2c_availability, diff_sessions, expand_process_group, finish_session,
     insert_custom_probe_rows, insert_folded_stacks, insert_handoff_latency, insert_methods,
-    insert_uring_histograms, insert_uring_outliers, load_session, mono_now_ns,
+    insert_thread_cpu, insert_uring_histograms, insert_uring_outliers, load_session, mono_now_ns,
     normalize_jfr_event_names, normalize_jfr_pair_specs, normalize_target_pids, open_db,
     persist_pmu_window, replace_c2c_hotspots, require_alive, session_target_pids,
-    update_session_c2c_config, wall_iso8601_now, C2cAvailability, CustomProbeSpec, EnvSnapshot,
-    JfrCapture, JfrPairSpec, JfrSession, PmuSession, DEFAULT_C2C_CAPTURE_SECS,
-    MAX_C2C_CAPTURE_SECS, MAX_CUSTOM_PROBES, MAX_JFR_METHODS,
+    update_session_c2c_config, wall_iso8601_now, C2cAvailability, CpuAccountingSession,
+    CustomProbeSpec, EnvSnapshot, JfrCapture, JfrPairSpec, JfrSession, PmuSession,
+    DEFAULT_C2C_CAPTURE_SECS, MAX_C2C_CAPTURE_SECS, MAX_CUSTOM_PROBES, MAX_JFR_METHODS,
 };
 
 use crate::c2c::{
@@ -295,6 +295,15 @@ struct GetMethodsParams {
     session_id: String,
     #[serde(default)]
     prefix: Option<String>,
+    #[serde(default)]
+    limit: Option<u32>,
+    #[serde(default)]
+    offset: Option<u32>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct GetCpuAccountingParams {
+    session_id: String,
     #[serde(default)]
     limit: Option<u32>,
     #[serde(default)]
@@ -790,6 +799,19 @@ fn dispatch(
             let conn = state.lock_db();
             session_data::syscalls(&conn, &params.session_id).map_err(map_query_error)
         }
+        "get_cpu_accounting" => {
+            let params: GetCpuAccountingParams = parse_params(params)?;
+            let conn = state.lock_db();
+            session_data::cpu_accounting(
+                &conn,
+                &params.session_id,
+                params
+                    .limit
+                    .unwrap_or(session_data::DEFAULT_CPU_ACCOUNTING_LIMIT),
+                params.offset.unwrap_or(0),
+            )
+            .map_err(map_query_error)
+        }
         "get_custom_probes" => {
             let params: SessionParams = parse_params(params)?;
             let conn = state.lock_db();
@@ -1109,6 +1131,9 @@ fn capture_window(
         None
     };
     let pmu_session = PmuSession::start(&config.target_pids);
+    // OS CPU accounting brackets the same window as the BPF sampler: both
+    // snapshots are taken at the edges so the delta is the capture window.
+    let cpu_session = CpuAccountingSession::start(&config.target_pids);
 
     let start_mono_ns = mono_now_ns();
     let psi_stop = Arc::new(AtomicBool::new(false));
@@ -1117,6 +1142,7 @@ fn capture_window(
     let outcome = capture_with_cancel(&config, Duration::from_secs(params.duration_sec), &cancel);
     let end_mono_ns = mono_now_ns();
     let pmu_capture = pmu_session.finish();
+    let cpu_capture = cpu_session.finish();
     let jfr_capture = match jfr_session {
         Some(session) => session.finish(),
         None => JfrCapture::not_requested(&config.target_pids),
@@ -1261,6 +1287,7 @@ fn capture_window(
             "jvmti_method_enter_records": jvmti_method_enters,
             "futex": futex_summary,
             "pmu": pmu_json,
+            "cpu_accounting": cpu_capture.to_json(),
             "jfr": jfr_json,
             "custom_probes": {
                 "count": custom.probes.len(),
@@ -1309,6 +1336,7 @@ fn capture_window(
             insert_custom_probe_rows(&mut conn, &session.id, &custom)?;
             insert_psi_samples(&mut conn, &session.id, &psi_samples)?;
             persist_pmu_window(&mut conn, &session.id, &pmu_capture)?;
+            insert_thread_cpu(&mut conn, &session.id, &cpu_capture.rows)?;
             finish_session(&conn, &session.id, end_mono_ns, dropped_events)?;
             session
         };
@@ -1859,6 +1887,16 @@ mod tests {
         )
         .unwrap();
         assert_eq!(handoffs["count"], 0);
+
+        let cpu = dispatch(
+            &state,
+            -1,
+            "get_cpu_accounting",
+            json!({"session_id": id, "limit": 5}),
+        )
+        .unwrap();
+        assert_eq!(cpu["available"], false);
+        assert_eq!(cpu["count"], 0);
 
         let psi = dispatch(
             &state,

@@ -115,6 +115,26 @@ CREATE TABLE IF NOT EXISTS pmu_windows (
     ipc REAL
 );
 
+-- Per-thread OS CPU accounting captured as a start/end delta around the
+-- window.  utime/stime come from /proc/<tid>/stat (clock ticks converted to
+-- ns); context-switch counters come from /proc/<tid>/status and stay NULL when
+-- that file was unreadable rather than being defaulted to zero.
+CREATE TABLE IF NOT EXISTS thread_cpu (
+    session_id TEXT NOT NULL REFERENCES sessions(id),
+    tgid INTEGER NOT NULL,
+    tid INTEGER NOT NULL,
+    thread_name TEXT NOT NULL,
+    user_ns INTEGER NOT NULL,
+    system_ns INTEGER NOT NULL,
+    total_ns INTEGER NOT NULL,
+    voluntary_ctxt_switches INTEGER,
+    involuntary_ctxt_switches INTEGER,
+    PRIMARY KEY (session_id, tid)
+);
+
+CREATE INDEX IF NOT EXISTS idx_thread_cpu_total
+    ON thread_cpu(session_id, total_ns DESC);
+
 -- Cache-line contention / false-sharing hotspots from `perf c2c`.
 -- `loads`/`stores` are nullable: perf's Pareto table has no per-site load and
 -- store counts, so rows for a cacheline shared by several access sites store
@@ -416,6 +436,7 @@ mod tests {
             "pmu_windows",
             "psi_samples",
             "sessions",
+            "thread_cpu",
             "uring_histograms",
             "uring_outliers",
         ] {

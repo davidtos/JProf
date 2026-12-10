@@ -155,6 +155,25 @@ pub fn session_overview(conn: &Connection, session_id: &str) -> Result<Value> {
     let handoffs = handoff_overview(conn, session_id)?;
     let futex = futex_overview(conn, session_id)?;
     let pmu = pmu_overview(conn, session_id, &config_json)?;
+    let cpu_accounting = {
+        let totals = jprof_common::thread_cpu_totals(conn, session_id)?;
+        let processes = jprof_common::thread_cpu_per_process(conn, session_id, 4)?;
+        json!({
+            "available": totals.threads > 0,
+            "threads": totals.threads,
+            "user_ms": totals.user_ns as f64 / 1_000_000.0,
+            "system_ms": totals.system_ns as f64 / 1_000_000.0,
+            "total_ms": totals.total_ns as f64 / 1_000_000.0,
+            "voluntary_ctxt_switches": totals.voluntary_ctxt_switches,
+            "involuntary_ctxt_switches": totals.involuntary_ctxt_switches,
+            "top_processes": processes.iter().map(|process| json!({
+                "tgid": process.tgid,
+                "threads": process.threads,
+                "total_ms": process.total_ns as f64 / 1_000_000.0,
+            })).collect::<Vec<_>>(),
+            "note": "OS /proc utime+stime and context-switch deltas around the window; use get_cpu_accounting for per-thread rows",
+        })
+    };
     let jfr = jfr_overview(&config_json);
     let target_pids = target_pids_from_config(&config_json, pid);
     // One streaming scan over every persisted outlier stack.  This is what
@@ -218,6 +237,7 @@ pub fn session_overview(conn: &Connection, session_id: &str) -> Result<Value> {
         "futex": futex,
         "c2c": crate::c2c::c2c_overview(conn, session_id)?,
         "pmu": pmu,
+        "cpu_accounting": cpu_accounting,
         "jfr": jfr,
         "dropped_events": dropped_events,
     }))

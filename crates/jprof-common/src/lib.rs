@@ -11,6 +11,7 @@
 
 pub mod c2c;
 pub mod clock;
+pub mod cpu_accounting;
 pub mod custom_probe;
 pub mod db;
 pub mod diff;
@@ -31,6 +32,12 @@ pub use c2c::{
     DEFAULT_C2C_HOTSPOTS, MAX_C2C_CAPTURE_SECS, MAX_C2C_HOTSPOTS, MAX_C2C_HOTSPOTS_RETURNED,
 };
 pub use clock::{mono_now_ns, wall_iso8601_now};
+pub use cpu_accounting::{
+    count_thread_cpu, insert_thread_cpu, load_thread_cpu, parse_proc_stat, parse_proc_status,
+    thread_cpu_per_process, thread_cpu_totals, ticks_to_ns, CpuAccountingCapture, CpuAccountingRow,
+    CpuAccountingSession, CpuAccountingTotals, ProcessCpuAccounting, ThreadCpuSample,
+    DEFAULT_CPU_ACCOUNTING_LIMIT, MAX_CPU_ACCOUNTING_LIMIT, MAX_CPU_ACCOUNTING_THREADS,
+};
 pub use custom_probe::{
     build_syscall_probe_specs, custom_bucket_index, insert_custom_probe_rows,
     load_custom_probe_histograms, load_custom_probe_latency, load_custom_probe_outliers,

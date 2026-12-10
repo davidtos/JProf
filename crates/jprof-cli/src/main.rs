@@ -16,15 +16,16 @@ use jprof_common::{
     annotate_mappings, build_syscall_probe_specs, c2c_config_value, capture_c2c, create_session_at,
     detect_c2c_availability, diff_sessions, expand_process_group, finish_session,
     insert_custom_probe_rows, insert_folded_stacks, insert_handoff_latency, insert_methods,
-    insert_uring_histograms, insert_uring_outliers, load_c2c_hotspots,
+    insert_thread_cpu, insert_uring_histograms, insert_uring_outliers, load_c2c_hotspots,
     load_custom_probe_histograms, load_custom_probe_latency, load_custom_probe_outliers,
     load_custom_probes, load_env_snapshot, load_folded_stacks, load_handoff_latency,
-    load_pmu_window, load_session, mono_now_ns, normalize_jfr_event_names,
+    load_pmu_window, load_session, load_thread_cpu, mono_now_ns, normalize_jfr_event_names,
     normalize_jfr_pair_specs, normalize_target_pids, open_db, persist_pmu_window,
-    replace_c2c_hotspots, require_alive, session_target_pids, update_session_c2c_config,
-    wall_iso8601_now, CustomProbeSpec, EnvSnapshot, JfrCapture, JfrPairSpec, JfrSession,
-    PmuSession, SessionRecord, DEFAULT_C2C_CAPTURE_SECS, MAX_C2C_CAPTURE_SECS, MAX_CUSTOM_PROBES,
-    MAX_JFR_METHODS, MAX_JFR_PAIR_SPECS,
+    replace_c2c_hotspots, require_alive, session_target_pids, thread_cpu_totals,
+    update_session_c2c_config, wall_iso8601_now, CpuAccountingSession, CustomProbeSpec,
+    EnvSnapshot, JfrCapture, JfrPairSpec, JfrSession, PmuSession, SessionRecord,
+    DEFAULT_C2C_CAPTURE_SECS, MAX_C2C_CAPTURE_SECS, MAX_CUSTOM_PROBES, MAX_JFR_METHODS,
+    MAX_JFR_PAIR_SPECS,
 };
 use jprof_daemon::pipeline::{
     build_custom_probe_rows, build_folded_rows, build_handoff_rows, build_uring_histogram_rows,
@@ -487,10 +488,12 @@ fn run_record(args: RecordArgs) -> Result<()> {
         None
     };
     let pmu_session = PmuSession::start(&target_pids);
+    let cpu_session = CpuAccountingSession::start(&target_pids);
     let start_mono_ns = mono_now_ns();
     let outcome = capture(&config, Duration::from_secs(args.duration));
     let end_mono_ns = mono_now_ns();
     let pmu_capture = pmu_session.finish();
+    let cpu_capture = cpu_session.finish();
     let jfr_capture = match jfr_session {
         Some(session) => session.finish(),
         None => JfrCapture::not_requested(&target_pids),
@@ -531,6 +534,7 @@ fn run_record(args: RecordArgs) -> Result<()> {
         "io_uring_summary": uring_summary,
         "futex": futex_summary,
         "pmu": pmu_capture.to_json(),
+        "cpu_accounting": cpu_capture.to_json(),
         "jfr": jfr_capture.to_json(),
         "custom_probes": {
             "count": custom.probes.len(),
@@ -572,6 +576,7 @@ fn run_record(args: RecordArgs) -> Result<()> {
     insert_uring_outliers(&mut conn, &session.id, &uring_outliers)?;
     insert_custom_probe_rows(&mut conn, &session.id, &custom)?;
     persist_pmu_window(&mut conn, &session.id, &pmu_capture)?;
+    insert_thread_cpu(&mut conn, &session.id, &cpu_capture.rows)?;
     finish_session(
         &conn,
         &session.id,
@@ -1115,6 +1120,12 @@ fn run_diff(args: DiffArgs) -> Result<()> {
     Ok(())
 }
 
+fn optional_counter(value: Option<u64>) -> String {
+    value
+        .map(|count| count.to_string())
+        .unwrap_or_else(|| "null".to_string())
+}
+
 fn run_summarize(args: SummarizeArgs) -> Result<()> {
     if !args.db.exists() {
         bail!("database {} does not exist", args.db.display());
@@ -1291,6 +1302,37 @@ fn run_summarize(args: SummarizeArgs) -> Result<()> {
         );
     } else {
         println!("\n[pmu] no pmu_windows row for this session (not an eBPF capture window)");
+    }
+    let cpu_totals = thread_cpu_totals(&conn, &args.session)?;
+    if cpu_totals.threads > 0 {
+        println!(
+            "\n[cpu-accounting] threads={} user={:.3} ms system={:.3} ms total={:.3} ms voluntary_ctxt={} involuntary_ctxt={}",
+            cpu_totals.threads,
+            cpu_totals.user_ns as f64 / 1_000_000.0,
+            cpu_totals.system_ns as f64 / 1_000_000.0,
+            cpu_totals.total_ns as f64 / 1_000_000.0,
+            cpu_totals.voluntary_ctxt_switches,
+            cpu_totals.involuntary_ctxt_switches
+        );
+        for row in load_thread_cpu(&conn, &args.session, 10, 0)? {
+            println!(
+                "  {:>10.3} ms  tid={} {:<16} user={:.3} sys={:.3} vcsw={} ivcsw={}",
+                row.total_ns as f64 / 1_000_000.0,
+                row.tid,
+                row.thread_name,
+                row.user_ns as f64 / 1_000_000.0,
+                row.system_ns as f64 / 1_000_000.0,
+                optional_counter(row.voluntary_ctxt_switches),
+                optional_counter(row.involuntary_ctxt_switches)
+            );
+        }
+    } else if let Some(meta) = config.get("cpu_accounting") {
+        println!(
+            "\n[cpu-accounting] unavailable: {}",
+            meta.get("reason")
+                .and_then(Value::as_str)
+                .unwrap_or("no reason recorded")
+        );
     }
     if let Some(jfr) = config.get("jfr") {
         println!(

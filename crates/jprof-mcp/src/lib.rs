@@ -349,6 +349,20 @@ pub fn tool_definitions() -> Value {
             }
         },
         {
+            "name": "get_cpu_accounting",
+            "description": "Return per-thread OS CPU accounting for a session: window deltas of utime/stime from /proc/<tid>/stat and voluntary/involuntary context switches from /proc/<tid>/status, plus session totals and per-process aggregates. Only threads present before and after the window are listed; a thread that appeared or exited is counted in meta. Null switches mean the status file was unreadable, never zero. Read-only.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session_id": {"type": "string", "description": "Session id."},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 2000, "default": 100, "description": "Maximum thread rows to return (default 100, max 2000)."},
+                    "offset": {"type": "integer", "minimum": 0, "maximum": 10000000, "default": 0, "description": "Paging offset into the thread list ordered by CPU time."}
+                },
+                "required": ["session_id"],
+                "additionalProperties": false
+            }
+        },
+        {
             "name": "get_custom_probes",
             "description": "List the declarative probes configured for a session: probe id/name/kind, spec, recorded/seen/filtered counts, stack rows, per-probe dropped events, and latency-pair summaries (count/total/max/avg/p50/p99, orphan ends, overwrites, dropped). Read-only.",
             "inputSchema": {
@@ -615,6 +629,7 @@ pub fn tool_method(name: &str) -> Option<&'static str> {
         "get_jfr" => Some("get_jfr"),
         "get_handoffs" => Some("get_handoffs"),
         "get_syscalls" => Some("get_syscalls"),
+        "get_cpu_accounting" => Some("get_cpu_accounting"),
         "get_custom_probes" => Some("get_custom_probes"),
         "get_custom_probe_stacks" => Some("get_custom_probe_stacks"),
         "get_custom_probe_histograms" => Some("get_custom_probe_histograms"),
@@ -676,6 +691,7 @@ mod tests {
                 "get_jfr",
                 "get_handoffs",
                 "get_syscalls",
+                "get_cpu_accounting",
                 "get_custom_probes",
                 "get_custom_probe_stacks",
                 "get_custom_probe_histograms",
@@ -723,6 +739,7 @@ mod tests {
         assert_eq!(required("get_jfr"), json!(["session_id"]));
         assert_eq!(required("get_handoffs"), json!(["session_id"]));
         assert_eq!(required("get_syscalls"), json!(["session_id"]));
+        assert_eq!(required("get_cpu_accounting"), json!(["session_id"]));
         assert_eq!(required("get_custom_probes"), json!(["session_id"]));
         assert_eq!(required("get_custom_probe_stacks"), json!(["session_id"]));
         assert_eq!(

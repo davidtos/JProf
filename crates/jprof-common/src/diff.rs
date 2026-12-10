@@ -23,6 +23,7 @@ use anyhow::{bail, Context, Result};
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
 
+use crate::cpu_accounting::{count_thread_cpu, load_thread_cpu, thread_cpu_totals};
 use crate::custom_probe::load_custom_probe_latency;
 use crate::handoff::{load_handoff_latency, percentile_ns, HandoffLatencyRow, HANDOFF_BUCKETS};
 use crate::pmu::PmuCounters;
@@ -37,6 +38,7 @@ pub const STACK_KINDS: [&str; 4] = ["cpu", "off_cpu", "syscall", "futex"];
 pub const DEFAULT_MIN_DELTA_PCT: f64 = 5.0;
 const MAX_DIFFERENTIAL_STACKS: usize = 10;
 const MAX_DIFF_PMU_THREADS: usize = 32;
+const MAX_DIFF_CPU_THREADS: usize = 32;
 const MAX_DIFF_C2C_MAPPINGS: usize = 16;
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -120,6 +122,7 @@ pub fn diff_sessions(
     let custom_pairs = custom_pairs_block(&baseline, &candidate);
     let syscalls = syscalls_block(&baseline, &candidate);
     let pmu = pmu_block(&baseline, &candidate);
+    let cpu_accounting = cpu_accounting_block(&baseline, &candidate);
     let c2c = c2c_block(&baseline, &candidate);
 
     Ok(json!({
@@ -152,6 +155,7 @@ pub fn diff_sessions(
         "handoffs": handoffs,
         "syscalls": syscalls,
         "pmu": pmu,
+        "cpu_accounting": cpu_accounting,
         "jfr": {
             "custom_events": custom_events,
             "custom_pairs": custom_pairs,
@@ -266,6 +270,30 @@ struct C2cKpis {
 }
 
 #[derive(Debug, Clone, Default)]
+struct ThreadCpuKpis {
+    tgid: u32,
+    thread_name: String,
+    user_ns: u64,
+    system_ns: u64,
+    total_ns: u64,
+    voluntary_ctxt_switches: Option<u64>,
+    involuntary_ctxt_switches: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct CpuAccountingKpis {
+    available: bool,
+    reason: Option<String>,
+    user_ns: u64,
+    system_ns: u64,
+    total_ns: u64,
+    voluntary_ctxt_switches: u64,
+    involuntary_ctxt_switches: u64,
+    threads: BTreeMap<u32, ThreadCpuKpis>,
+    threads_truncated: bool,
+}
+
+#[derive(Debug, Clone, Default)]
 struct SessionKpis {
     cpu_samples: f64,
     cpu_total_ms: f64,
@@ -286,6 +314,7 @@ struct SessionKpis {
     syscalls: BTreeMap<String, SyscallKpis>,
     pmu_available: Option<bool>,
     pmu_threads: BTreeMap<u32, PmuCounters>,
+    cpu_accounting: CpuAccountingKpis,
     c2c: C2cKpis,
 }
 
@@ -302,6 +331,7 @@ impl SessionKpis {
         let (handoffs, cross_process_handoffs) = handoff_kpis(conn, session_id)?;
         let syscalls = syscall_kpis(conn, session_id)?;
         let (pmu_available, pmu_threads) = pmu_kpis(&config);
+        let cpu_accounting = cpu_accounting_kpis(conn, session_id, &config)?;
         let c2c = c2c_kpis(conn, session_id, &config)?;
         Ok(Self {
             cpu_samples: cpu_samples as f64,
@@ -323,6 +353,7 @@ impl SessionKpis {
             syscalls,
             pmu_available,
             pmu_threads,
+            cpu_accounting,
             c2c,
         })
     }
@@ -693,6 +724,96 @@ fn pmu_block(baseline: &SessionKpis, candidate: &SessionKpis) -> Value {
     })
 }
 
+fn cpu_accounting_block(baseline: &SessionKpis, candidate: &SessionKpis) -> Value {
+    let total = |b: u64, c: u64| {
+        Kpi::optional(
+            baseline
+                .cpu_accounting
+                .available
+                .then_some(b as f64 / 1_000_000.0),
+            candidate
+                .cpu_accounting
+                .available
+                .then_some(c as f64 / 1_000_000.0),
+        )
+        .to_json()
+    };
+    let base = &baseline.cpu_accounting;
+    let cand = &candidate.cpu_accounting;
+
+    let mut tids: Vec<u32> = base
+        .threads
+        .keys()
+        .chain(cand.threads.keys())
+        .copied()
+        .collect();
+    tids.sort_unstable();
+    tids.dedup();
+    let mut threads = serde_json::Map::new();
+    for tid in tids {
+        let b = base.threads.get(&tid);
+        let c = cand.threads.get(&tid);
+        let counter = |value: Option<&ThreadCpuKpis>, field: fn(&ThreadCpuKpis) -> u64| {
+            value.map(|thread| field(thread) as f64)
+        };
+        let switches = |value: Option<&ThreadCpuKpis>, field: fn(&ThreadCpuKpis) -> Option<u64>| {
+            value.and_then(field).map(|count| count as f64)
+        };
+        threads.insert(
+            tid.to_string(),
+            json!({
+                "tgid": b.or(c).map(|thread| thread.tgid).unwrap_or(0),
+                "thread_name": b.or(c).map(|thread| thread.thread_name.clone()).unwrap_or_default(),
+                "user_ms": Kpi::optional(
+                    counter(b, |thread| thread.user_ns).map(|ns| ns / 1_000_000.0),
+                    counter(c, |thread| thread.user_ns).map(|ns| ns / 1_000_000.0),
+                ).to_json(),
+                "system_ms": Kpi::optional(
+                    counter(b, |thread| thread.system_ns).map(|ns| ns / 1_000_000.0),
+                    counter(c, |thread| thread.system_ns).map(|ns| ns / 1_000_000.0),
+                ).to_json(),
+                "total_ms": Kpi::optional(
+                    counter(b, |thread| thread.total_ns).map(|ns| ns / 1_000_000.0),
+                    counter(c, |thread| thread.total_ns).map(|ns| ns / 1_000_000.0),
+                ).to_json(),
+                "voluntary_ctxt_switches": Kpi::optional(
+                    switches(b, |thread| thread.voluntary_ctxt_switches),
+                    switches(c, |thread| thread.voluntary_ctxt_switches),
+                ).to_json(),
+                "involuntary_ctxt_switches": Kpi::optional(
+                    switches(b, |thread| thread.involuntary_ctxt_switches),
+                    switches(c, |thread| thread.involuntary_ctxt_switches),
+                ).to_json(),
+            }),
+        );
+    }
+    json!({
+        "baseline_available": base.available,
+        "candidate_available": cand.available,
+        "baseline_reason": base.reason,
+        "candidate_reason": cand.reason,
+        "user_ms": total(base.user_ns, cand.user_ns),
+        "system_ms": total(base.system_ns, cand.system_ns),
+        "total_ms": total(base.total_ns, cand.total_ns),
+        "voluntary_ctxt_switches": Kpi::optional(
+            base.available.then_some(base.voluntary_ctxt_switches as f64),
+            cand.available.then_some(cand.voluntary_ctxt_switches as f64),
+        ).to_json(),
+        "involuntary_ctxt_switches": Kpi::optional(
+            base.available.then_some(base.involuntary_ctxt_switches as f64),
+            cand.available.then_some(cand.involuntary_ctxt_switches as f64),
+        ).to_json(),
+        "threads": threads,
+        "threads_truncated": {
+            "baseline": base.threads_truncated,
+            "candidate": cand.threads_truncated,
+        },
+        "note": "OS utime+stime and ctxt-switch snapshot deltas over the window. A session captured before the sidecar, \
+                 a thread outside that side's top-32 view, or a thread absent from one snapshot is null, never zero. \
+                 This is kernel accounting, not hardware cycles (see pmu).",
+    })
+}
+
 fn futex_block(baseline: &SessionKpis, candidate: &SessionKpis) -> Value {
     json!({
         "waits": Kpi::optional(baseline.futex_waits, candidate.futex_waits).to_json(),
@@ -836,6 +957,55 @@ fn c2c_kpis(conn: &Connection, session_id: &str, config: &Value) -> Result<C2cKp
         mappings_truncated: distinct_mappings > MAX_DIFF_C2C_MAPPINGS as i64,
         mappings,
     })
+}
+
+/// Per-thread OS CPU accounting persisted in `thread_cpu`.
+fn cpu_accounting_kpis(
+    conn: &Connection,
+    session_id: &str,
+    config: &Value,
+) -> Result<CpuAccountingKpis> {
+    let totals = thread_cpu_totals(conn, session_id)?;
+    let count = count_thread_cpu(conn, session_id)?;
+    let meta = config.get("cpu_accounting");
+    let reason = (count == 0).then(|| {
+        meta.and_then(|value| value.get("reason"))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                if meta.is_some() {
+                    "captured, but no thread existed in both snapshots".to_string()
+                } else {
+                    "session predates per-thread CPU accounting".to_string()
+                }
+            })
+    });
+    let mut cpu = CpuAccountingKpis {
+        available: count > 0,
+        reason,
+        user_ns: totals.user_ns,
+        system_ns: totals.system_ns,
+        total_ns: totals.total_ns,
+        voluntary_ctxt_switches: totals.voluntary_ctxt_switches,
+        involuntary_ctxt_switches: totals.involuntary_ctxt_switches,
+        threads_truncated: count > MAX_DIFF_CPU_THREADS as u64,
+        ..CpuAccountingKpis::default()
+    };
+    for row in load_thread_cpu(conn, session_id, MAX_DIFF_CPU_THREADS as u32, 0)? {
+        cpu.threads.insert(
+            row.tid,
+            ThreadCpuKpis {
+                tgid: row.tgid,
+                thread_name: row.thread_name,
+                user_ns: row.user_ns,
+                system_ns: row.system_ns,
+                total_ns: row.total_ns,
+                voluntary_ctxt_switches: row.voluntary_ctxt_switches,
+                involuntary_ctxt_switches: row.involuntary_ctxt_switches,
+            },
+        );
+    }
+    Ok(cpu)
 }
 
 /// Configured syscall presets in a session.
@@ -982,6 +1152,7 @@ fn stack_counts(
 mod tests {
     use super::*;
     use crate::c2c::{insert_c2c_hotspots, C2cHotspotRow};
+    use crate::cpu_accounting::{insert_thread_cpu, CpuAccountingRow};
     use crate::db::init_schema;
     use crate::env::EnvSnapshot;
     use crate::handoff::{bucket_index, insert_handoff_latency};
@@ -1140,6 +1311,25 @@ mod tests {
         }
     }
 
+    fn cpu_row(
+        tid: u32,
+        user_ns: u64,
+        system_ns: u64,
+        voluntary: Option<u64>,
+        involuntary: Option<u64>,
+    ) -> CpuAccountingRow {
+        CpuAccountingRow {
+            tgid: 1,
+            tid,
+            thread_name: format!("thread-{tid}"),
+            user_ns,
+            system_ns,
+            total_ns: user_ns + system_ns,
+            voluntary_ctxt_switches: voluntary,
+            involuntary_ctxt_switches: involuntary,
+        }
+    }
+
     /// Insert one configured syscall pair row.  `count` may be zero: the
     /// collector emits a zeroed row for every configured pair, which is how the
     /// diff distinguishes "configured but unused" from "not configured".
@@ -1285,6 +1475,7 @@ mod tests {
             json!({
                 "command": "test",
                 "c2c": {"available": true},
+                "cpu_accounting": {"enabled": true, "available": true, "rows": 2},
                 "pmu": {"available": true, "threads": {
                     "101": {"cycles": 1000, "instructions": 2000, "llc_misses": 5},
                     "102": {"cycles": 500, "instructions": 250}
@@ -1303,6 +1494,7 @@ mod tests {
             json!({
                 "command": "test",
                 "c2c": {"available": true},
+                "cpu_accounting": {"enabled": true, "available": true, "rows": 1},
                 "pmu": {"available": true, "threads": {
                     "101": {"cycles": 3000, "instructions": 9000, "llc_misses": 10},
                     "103": {"cycles": 100, "instructions": 300}
@@ -1329,8 +1521,50 @@ mod tests {
             5,
             0,
         );
+        insert_thread_cpu(
+            &mut conn,
+            &baseline,
+            &[
+                cpu_row(101, 1_000_000, 500_000, Some(3), Some(1)),
+                cpu_row(102, 1_000_000, 0, Some(1), Some(0)),
+            ],
+        )
+        .unwrap();
+        insert_thread_cpu(
+            &mut conn,
+            &candidate,
+            &[cpu_row(101, 3_000_000, 1_000_000, Some(5), Some(2))],
+        )
+        .unwrap();
 
         let report = diff_sessions(&conn, &baseline, &candidate, None, None).unwrap();
+
+        assert_eq!(report["cpu_accounting"]["baseline_available"], true);
+        assert_eq!(report["cpu_accounting"]["candidate_available"], true);
+        assert_eq!(report["cpu_accounting"]["user_ms"]["baseline"], 2.0);
+        assert_eq!(report["cpu_accounting"]["user_ms"]["candidate"], 3.0);
+        assert_eq!(report["cpu_accounting"]["user_ms"]["delta"], 1.0);
+        assert_eq!(report["cpu_accounting"]["system_ms"]["delta"], 0.5);
+        assert_eq!(
+            report["cpu_accounting"]["threads"]["101"]["total_ms"]["baseline"],
+            1.5
+        );
+        assert_eq!(
+            report["cpu_accounting"]["threads"]["101"]["total_ms"]["delta"],
+            2.5
+        );
+        assert_eq!(
+            report["cpu_accounting"]["threads"]["101"]["voluntary_ctxt_switches"]["delta"],
+            2.0
+        );
+        assert_eq!(
+            report["cpu_accounting"]["threads"]["102"]["total_ms"]["candidate"],
+            Value::Null
+        );
+        assert_eq!(
+            report["cpu_accounting"]["threads_truncated"]["baseline"],
+            json!(false)
+        );
 
         assert_eq!(
             report["syscalls"]["syscalls"]["futex"]["count"]["delta"],

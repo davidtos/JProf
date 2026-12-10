@@ -4,8 +4,9 @@
 //! `get_session_details`, `get_pmu`, `get_jfr`, `get_handoffs`, `get_psi`,
 //! `get_methods`, `get_outlier_stacks`).  They only read the existing
 //! `sessions`, `env_snapshot`, `folded_stacks`, `psi_samples`, `pmu_windows`,
-//! `handoff_latency`, `uring_histograms`, `uring_outliers`, `c2c_hotspots` and
-//! `methods` tables; nothing here writes and nothing here invents data.
+//! `thread_cpu`, `handoff_latency`, `uring_histograms`, `uring_outliers`,
+//! `c2c_hotspots` and `methods` tables; nothing here writes and nothing here
+//! invents data.
 //!
 //! Every result is bounded.  Full rows are only returned by tools with an
 //! explicit `limit`/`offset`; aggregate views scan the full table but return a
@@ -19,8 +20,8 @@ use jprof_common::{
     aggregate_uring_outlier_stacks, aggregate_uring_outlier_stacks_top, async_wq_fallback_count,
     handoff_percentile_ns, load_custom_probe_histograms, load_custom_probe_latency,
     load_custom_probe_outliers, load_custom_probe_stacks, load_custom_probes, load_env_snapshot,
-    load_handoff_latency, load_session, load_uring_histograms, UringOutlierAggregate,
-    CUSTOM_HIST_BUCKETS,
+    load_handoff_latency, load_session, load_thread_cpu, load_uring_histograms,
+    thread_cpu_per_process, thread_cpu_totals, UringOutlierAggregate, CUSTOM_HIST_BUCKETS,
 };
 
 use crate::c2c::c2c_overview;
@@ -50,6 +51,9 @@ pub const MAX_OUTLIER_STACK_LIMIT: u32 = 1_000;
 pub const DETAIL_PSI_SAMPLES: u32 = 60;
 pub const DETAIL_HANDOFF_PAIRS: u32 = 20;
 pub const DETAIL_C2C_HOTSPOTS: u32 = 5;
+/// Default / maximum rows for `get_cpu_accounting`.
+pub const DEFAULT_CPU_ACCOUNTING_LIMIT: u32 = jprof_common::DEFAULT_CPU_ACCOUNTING_LIMIT;
+pub const MAX_CPU_ACCOUNTING_LIMIT: u32 = jprof_common::MAX_CPU_ACCOUNTING_LIMIT;
 /// Default / maximum rows for `get_custom_probe_stacks`.
 pub const DEFAULT_CUSTOM_STACK_LIMIT: u32 = 200;
 pub const MAX_CUSTOM_STACK_LIMIT: u32 = 2_000;
@@ -379,6 +383,11 @@ pub fn list_sessions(
             "SELECT COUNT(*) FROM c2c_hotspots WHERE session_id = ?1",
             &id,
         )?;
+        let cpu_rows = count_query(
+            conn,
+            "SELECT COUNT(*) FROM thread_cpu WHERE session_id = ?1",
+            &id,
+        )?;
         // `capture_window` always stores a jfr block (with enabled=false when
         // the sidecar was not requested); "present" means a JFR capture was
         // requested or produced data, not merely that the key exists.
@@ -407,6 +416,9 @@ pub fn list_sessions(
             "c2c_present": c2c_present,
             "c2c_available": bool_field(&config, &["c2c", "available"]),
             "c2c_hotspots": c2c_rows,
+            "cpu_accounting_present": cpu_rows > 0,
+            "cpu_accounting_available": bool_field(&config, &["cpu_accounting", "available"]),
+            "cpu_accounting_threads": cpu_rows,
         }));
     }
 
@@ -474,6 +486,7 @@ pub fn session_details(conn: &Connection, session_id: &str) -> Result<Value> {
         "folded_stacks": folded_totals(conn, session_id)?,
         "psi": psi,
         "pmu": pmu_overview(conn, session_id, &session.config_json)?,
+        "cpu_accounting": cpu_accounting_summary(conn, session_id)?,
         "jfr": jfr_overview(&session.config_json),
         "handoffs": handoff_section(conn, session_id, DETAIL_HANDOFF_PAIRS)?,
         "custom_probes": custom_probe_list(conn, session_id)?,
@@ -761,6 +774,128 @@ pub fn syscalls(conn: &Connection, session_id: &str) -> Result<Value> {
     }))
 }
 
+/// `get_cpu_accounting`: per-thread OS CPU time and context-switch deltas.
+///
+/// Rows come from `/proc/<tid>/stat` and `/proc/<tid>/status` snapshots taken
+/// at the capture-window edges.  Only threads present in both snapshots have a
+/// row; threads that appeared or exited inside the window are counted in
+/// `meta` instead of being reported as zero.
+pub fn cpu_accounting(
+    conn: &Connection,
+    session_id: &str,
+    limit: u32,
+    offset: u32,
+) -> Result<Value> {
+    ensure_session(conn, session_id)?;
+    validate_limit(limit, MAX_CPU_ACCOUNTING_LIMIT)?;
+    validate_offset(offset)?;
+
+    let (totals, meta) = cpu_accounting_meta(conn, session_id)?;
+    let rows = load_thread_cpu(conn, session_id, limit, offset)?;
+    let threads: Vec<Value> = rows.iter().map(thread_cpu_json).collect();
+    let per_process: Vec<Value> = thread_cpu_per_process(conn, session_id, 16)?
+        .iter()
+        .map(|row| {
+            json!({
+                "tgid": row.tgid,
+                "threads": row.threads,
+                "user_ms": row.user_ns as f64 / 1_000_000.0,
+                "system_ms": row.system_ns as f64 / 1_000_000.0,
+                "total_ms": row.total_ns as f64 / 1_000_000.0,
+                "voluntary_ctxt_switches": row.voluntary_ctxt_switches,
+                "involuntary_ctxt_switches": row.involuntary_ctxt_switches,
+            })
+        })
+        .collect();
+    let available = totals.threads > 0;
+    let reason = if available {
+        Value::Null
+    } else {
+        json!(meta
+            .get("reason")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                if meta.is_object() {
+                    "captured, but no thread existed in both snapshots".to_string()
+                } else {
+                    "session predates per-thread CPU accounting".to_string()
+                }
+            }))
+    };
+    let next = offset.saturating_add(threads.len() as u32);
+    Ok(json!({
+        "session_id": session_id,
+        "implemented": true,
+        "available": available,
+        "reason": reason,
+        "count": totals.threads,
+        "limit": limit,
+        "offset": offset,
+        "next_offset": if next < totals.threads as u32 { json!(next) } else { Value::Null },
+        "totals": totals_json(&totals),
+        "per_process": per_process,
+        "threads": threads,
+        "meta": meta,
+        "note": "utime/stime counters from /proc/<tid>/stat snapshot deltas over the capture window; context switches from /proc/<tid>/status. Null switches mean that file was unreadable, never zero. Only threads present before and after the window are listed.",
+        "read_only": true,
+    }))
+}
+
+/// Compact CPU-accounting block embedded in `get_session_details`.
+pub fn cpu_accounting_summary(conn: &Connection, session_id: &str) -> Result<Value> {
+    let (totals, meta) = cpu_accounting_meta(conn, session_id)?;
+    let top_threads: Vec<Value> = load_thread_cpu(conn, session_id, 10, 0)?
+        .iter()
+        .map(thread_cpu_json)
+        .collect();
+    Ok(json!({
+        "available": totals.threads > 0,
+        "count": totals.threads,
+        "totals": totals_json(&totals),
+        "top_threads": top_threads,
+        "meta": meta,
+        "note": "top 10 threads by window CPU time; use get_cpu_accounting(session_id, limit, offset) for the full list",
+    }))
+}
+
+fn cpu_accounting_meta(
+    conn: &Connection,
+    session_id: &str,
+) -> Result<(jprof_common::CpuAccountingTotals, Value)> {
+    let totals = thread_cpu_totals(conn, session_id)?;
+    let config_json = session_config_json(conn, session_id)?;
+    let config: Value = serde_json::from_str(&config_json).unwrap_or(Value::Null);
+    Ok((
+        totals,
+        config.get("cpu_accounting").cloned().unwrap_or(Value::Null),
+    ))
+}
+
+fn totals_json(totals: &jprof_common::CpuAccountingTotals) -> Value {
+    json!({
+        "threads": totals.threads,
+        "user_ms": totals.user_ns as f64 / 1_000_000.0,
+        "system_ms": totals.system_ns as f64 / 1_000_000.0,
+        "total_ms": totals.total_ns as f64 / 1_000_000.0,
+        "voluntary_ctxt_switches": totals.voluntary_ctxt_switches,
+        "involuntary_ctxt_switches": totals.involuntary_ctxt_switches,
+    })
+}
+
+fn thread_cpu_json(row: &jprof_common::CpuAccountingRow) -> Value {
+    json!({
+        "tgid": row.tgid,
+        "tid": row.tid,
+        "thread_name": row.thread_name,
+        "user_ms": row.user_ns as f64 / 1_000_000.0,
+        "system_ms": row.system_ns as f64 / 1_000_000.0,
+        "total_ms": row.total_ns as f64 / 1_000_000.0,
+        "voluntary_ctxt_switches": row.voluntary_ctxt_switches,
+        "involuntary_ctxt_switches": row.involuntary_ctxt_switches,
+    })
+}
+
 /// `get_custom_probe_outliers`: paged latency-gated pair outliers.
 pub fn custom_probe_outliers(
     conn: &Connection,
@@ -924,10 +1059,10 @@ mod tests {
     use jprof_common::{
         create_session_at, finish_session, init_schema, insert_c2c_hotspots,
         insert_custom_probe_rows, insert_folded_stacks, insert_handoff_latency, insert_methods,
-        insert_uring_histograms, insert_uring_outliers, C2cHotspotRow, CustomProbeHistogramRow,
-        CustomProbeLatencyRow, CustomProbeOutlierRow, CustomProbeRow, CustomProbeRows,
-        CustomProbeStackRow, EnvSnapshot, FoldedStackRow, HandoffLatencyRow, MethodRow,
-        UringHistogramRow, UringOutlierRow, HANDOFF_BUCKETS,
+        insert_thread_cpu, insert_uring_histograms, insert_uring_outliers, C2cHotspotRow,
+        CpuAccountingRow, CustomProbeHistogramRow, CustomProbeLatencyRow, CustomProbeOutlierRow,
+        CustomProbeRow, CustomProbeRows, CustomProbeStackRow, EnvSnapshot, FoldedStackRow,
+        HandoffLatencyRow, MethodRow, UringHistogramRow, UringOutlierRow, HANDOFF_BUCKETS,
     };
     use rusqlite::Connection;
 
@@ -1074,6 +1209,21 @@ mod tests {
             }],
         )
         .unwrap();
+        insert_thread_cpu(
+            &mut conn,
+            &older,
+            &[CpuAccountingRow {
+                tgid: 100,
+                tid: 101,
+                thread_name: "main".into(),
+                user_ns: 1_000_000,
+                system_ns: 0,
+                total_ns: 1_000_000,
+                voluntary_ctxt_switches: Some(2),
+                involuntary_ctxt_switches: Some(0),
+            }],
+        )
+        .unwrap();
 
         let page = list_sessions(&conn, 10, 0, None).unwrap();
         assert_eq!(page["count"], 2);
@@ -1107,6 +1257,8 @@ mod tests {
         assert_eq!(alpha["jfr_available"], true);
         assert_eq!(alpha["c2c_present"], true);
         assert_eq!(alpha["c2c_hotspots"], 1);
+        assert_eq!(alpha["cpu_accounting_present"], true);
+        assert_eq!(alpha["cpu_accounting_threads"], 1);
 
         let beta = page["sessions"]
             .as_array()
@@ -1117,6 +1269,7 @@ mod tests {
         assert_eq!(beta["pmu_present"], false);
         assert_eq!(beta["jfr_present"], false);
         assert_eq!(beta["c2c_present"], false);
+        assert_eq!(beta["cpu_accounting_present"], false);
         assert_eq!(beta["target_pids"], json!([300]));
 
         // Case-insensitive substring label filter.
@@ -1581,6 +1734,9 @@ mod tests {
         assert!(methods(&conn, &session_id, None, 10, MAX_SESSION_OFFSET + 1).is_err());
         assert!(outlier_stacks(&conn, &session_id, 0).is_err());
         assert!(outlier_stacks(&conn, &session_id, MAX_OUTLIER_STACK_LIMIT + 1).is_err());
+        assert!(cpu_accounting(&conn, &session_id, 0, 0).is_err());
+        assert!(cpu_accounting(&conn, &session_id, MAX_CPU_ACCOUNTING_LIMIT + 1, 0).is_err());
+        assert!(cpu_accounting(&conn, &session_id, 10, MAX_SESSION_OFFSET + 1).is_err());
     }
 
     #[test]
@@ -1594,6 +1750,7 @@ mod tests {
             psi(&conn, "missing", None, 10).unwrap_err(),
             methods(&conn, "missing", None, 10, 0).unwrap_err(),
             outlier_stacks(&conn, "missing", 10).unwrap_err(),
+            cpu_accounting(&conn, "missing", 10, 0).unwrap_err(),
         ] {
             assert!(
                 format!("{err:#}").contains("not found"),
@@ -1601,6 +1758,86 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn cpu_accounting_reports_totals_pages_and_summary() {
+        let mut conn = db();
+        let id = create(
+            &mut conn,
+            100,
+            Some("cpu"),
+            &json!({"cpu_accounting": {"enabled": true, "available": true}}),
+            0,
+        );
+        insert_thread_cpu(
+            &mut conn,
+            &id,
+            &[
+                CpuAccountingRow {
+                    tgid: 100,
+                    tid: 10,
+                    thread_name: "producer".into(),
+                    user_ns: 1_000_000,
+                    system_ns: 500_000,
+                    total_ns: 1_500_000,
+                    voluntary_ctxt_switches: Some(3),
+                    involuntary_ctxt_switches: Some(1),
+                },
+                CpuAccountingRow {
+                    tgid: 200,
+                    tid: 20,
+                    thread_name: "consumer".into(),
+                    user_ns: 2_000_000,
+                    system_ns: 0,
+                    total_ns: 2_000_000,
+                    voluntary_ctxt_switches: Some(5),
+                    involuntary_ctxt_switches: None,
+                },
+            ],
+        )
+        .unwrap();
+
+        let value = cpu_accounting(&conn, &id, 1, 0).unwrap();
+        assert_eq!(value["available"], true);
+        assert_eq!(value["count"], json!(2));
+        assert_eq!(value["threads"].as_array().unwrap().len(), 1);
+        assert_eq!(value["threads"][0]["tid"], json!(20));
+        assert_eq!(
+            value["threads"][0]["involuntary_ctxt_switches"],
+            Value::Null
+        );
+        assert_eq!(value["next_offset"], json!(1));
+        assert_eq!(value["totals"]["user_ms"], 3.0);
+        assert_eq!(value["totals"]["system_ms"], 0.5);
+        assert_eq!(value["totals"]["total_ms"], 3.5);
+        assert_eq!(value["per_process"].as_array().unwrap().len(), 2);
+
+        let page = cpu_accounting(&conn, &id, 1, 1).unwrap();
+        assert_eq!(page["threads"][0]["tid"], json!(10));
+        assert_eq!(page["next_offset"], Value::Null);
+
+        let details = session_details(&conn, &id).unwrap();
+        assert_eq!(details["cpu_accounting"]["available"], true);
+        assert_eq!(details["cpu_accounting"]["count"], json!(2));
+        assert_eq!(
+            details["cpu_accounting"]["top_threads"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+
+    #[test]
+    fn cpu_accounting_is_unavailable_for_old_sessions() {
+        let mut conn = db();
+        let id = create(&mut conn, 1, None, &json!({}), 0);
+        let value = cpu_accounting(&conn, &id, 10, 0).unwrap();
+        assert_eq!(value["available"], false);
+        assert_eq!(value["count"], json!(0));
+        assert!(value["reason"].as_str().unwrap().contains("predates"));
+        assert_eq!(value["next_offset"], Value::Null);
+    }
+
     #[test]
     fn custom_probe_queries_expose_rows_and_respect_bounds() {
         let mut conn = db();

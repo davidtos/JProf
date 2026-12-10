@@ -11,6 +11,9 @@
 #   baremetal-report/doctor.txt        human doctor report
 #   baremetal-report/capture.log       real CLI capture output
 #   baremetal-report/summarize.txt     CLI summarizer output
+#   baremetal-report/mcp-tools.out     unprivileged tools/call results for the
+#                                      new session surface (overview, details,
+#                                      pmu, syscalls, cpu accounting, jfr, c2c)
 #   baremetal-report/c2c.json          bounded c2c result (or exact reason)
 #   baremetal-report/baremetal-summary.json
 #   baremetal-report/baremetal-summary.txt
@@ -62,6 +65,7 @@ rm -f "$SOCKET" "$DB" "$DB-wal" "$DB-shm" \
       "$REPORT_DIR"/build.log "$REPORT_DIR"/javac.log \
       "$REPORT_DIR"/doctor.json "$REPORT_DIR"/doctor.txt "$REPORT_DIR"/doctor.err \
       "$REPORT_DIR"/daemon.log "$REPORT_DIR"/mcp.out "$REPORT_DIR"/mcp.err \
+      "$REPORT_DIR"/mcp-tools.out "$REPORT_DIR"/mcp-tools.err \
       "$REPORT_DIR"/workload.log "$REPORT_DIR"/capture.log "$REPORT_DIR"/capture.err \
       "$REPORT_DIR"/summarize.txt "$REPORT_DIR"/c2c.json "$REPORT_DIR"/c2c.err \
       "$REPORT_DIR"/baremetal-summary.json "$REPORT_DIR"/baremetal-summary.txt
@@ -72,6 +76,7 @@ COMPILE_RC=0
 DOCTOR_RC=127
 DAEMON_RC=127
 MCP_RC=127
+MCP_TOOLS_RC=127
 CAPTURE_RC=127
 C2C_RC=127
 SID=""
@@ -261,6 +266,22 @@ if [ -n "$SID" ] && [ "$CAPTURE_RC" -eq 0 ]; then
     else
         C2C_RC=0
     fi
+
+    echo "== MCP tool surface (unprivileged client, session $SID) =="
+    {
+        printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}'
+        printf '{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"get_overview","arguments":{"session_id":"%s"}}}\n' "$SID"
+        printf '{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"get_session_details","arguments":{"session_id":"%s"}}}\n' "$SID"
+        printf '{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"get_pmu","arguments":{"session_id":"%s"}}}\n' "$SID"
+        printf '{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"get_syscalls","arguments":{"session_id":"%s"}}}\n' "$SID"
+        printf '{"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"get_cpu_accounting","arguments":{"session_id":"%s","limit":10}}}\n' "$SID"
+        printf '{"jsonrpc":"2.0","id":16,"method":"tools/call","params":{"name":"get_jfr","arguments":{"session_id":"%s"}}}\n' "$SID"
+        printf '{"jsonrpc":"2.0","id":17,"method":"tools/call","params":{"name":"get_c2c_hotspots","arguments":{"session_id":"%s"}}}\n' "$SID"
+    } | timeout 60 "$CLI" mcp --socket "$SOCKET" >"$REPORT_DIR/mcp-tools.out" 2>"$REPORT_DIR/mcp-tools.err"
+    MCP_TOOLS_RC=$?
+    if [ "$MCP_TOOLS_RC" -ne 0 ]; then
+        echo "MCP tool-surface calls failed rc=$MCP_TOOLS_RC; see $REPORT_DIR/mcp-tools.err" >&2
+    fi
 fi
 
 # Stop the workload/daemon before reading the DB for the final summary.
@@ -276,7 +297,7 @@ BPID=""
 DPID=""
 
 # Build the report from the real files/database above.
-export ROOT REPORT_DIR DB SID CAPTURE_RC DOCTOR_RC DAEMON_RC MCP_RC C2C_RC
+export ROOT REPORT_DIR DB SID CAPTURE_RC DOCTOR_RC DAEMON_RC MCP_RC MCP_TOOLS_RC C2C_RC
 export BUILD_STATUS BUILD_RC COMPILE_RC DURATION JAVA AGENT JITBIN SOCKET CLI
 python3 - <<'PY'
 import datetime
@@ -298,6 +319,7 @@ doctor_rc = int(os.environ.get("DOCTOR_RC", "127"))
 daemon_rc = int(os.environ.get("DAEMON_RC", "127"))
 mcp_rc = int(os.environ.get("MCP_RC", "127"))
 c2c_rc = int(os.environ.get("C2C_RC", "127"))
+mcp_tools_rc = int(os.environ.get("MCP_TOOLS_RC", "127"))
 build_status = os.environ.get("BUILD_STATUS", "unknown")
 build_rc = int(os.environ.get("BUILD_RC", "0"))
 compile_rc = int(os.environ.get("COMPILE_RC", "0"))
@@ -423,6 +445,23 @@ if session:
         failures.append(f"daemon failed to start rc={daemon_rc}: " + (tail(report_dir / "daemon.log", 6) or "no log"))
     if mcp_rc != 0:
         warnings.append(f"MCP handshake failed rc={mcp_rc}: " + (tail(report_dir / "mcp.err", 4) or "no stderr"))
+    expected_tools = 24
+    if mcp_tools is None:
+        warnings.append("tools/list did not return a tool count")
+    elif mcp_tools < expected_tools:
+        warnings.append(f"tools/list returned {mcp_tools} tools; expected at least {expected_tools}")
+    if mcp_tools_rc != 0:
+        failures.append(
+            f"MCP tool-surface calls failed rc={mcp_tools_rc}: "
+            + (tail(report_dir / "mcp-tools.err", 6) or "no stderr")
+        )
+    for name, call in mcp_tool_calls.items():
+        if not call.get("ok"):
+            failures.append(f"MCP tool {name} failed: {call.get('error') or 'unknown error'}")
+    if cpu_accounting_rows is None:
+        warnings.append("get_cpu_accounting returned no parseable count")
+    elif cpu_accounting_rows == 0:
+        failures.append("get_cpu_accounting returned zero thread rows for a successful capture")
     if doctor and doctor.get("overall") == "FAIL" and capture_rc == 0:
         warnings.append("doctor reported FAIL but the capture succeeded; re-check capabilities")
 
@@ -463,6 +502,46 @@ try:
             mcp_tools = len(msg["result"].get("tools") or [])
 except Exception:
     pass
+
+tool_call_names = {
+    11: "get_overview",
+    12: "get_session_details",
+    13: "get_pmu",
+    14: "get_syscalls",
+    15: "get_cpu_accounting",
+    16: "get_jfr",
+    17: "get_c2c_hotspots",
+}
+mcp_tool_calls = {}
+cpu_accounting_rows = None
+try:
+    for line in (report_dir / "mcp-tools.out").read_text(errors="replace").splitlines():
+        msg = json.loads(line)
+        name = tool_call_names.get(msg.get("id"))
+        if not name:
+            continue
+        result = msg.get("result") or {}
+        ok = result.get("isError") is False
+        payload = None
+        error = None
+        if ok:
+            try:
+                payload = json.loads(result["content"][0]["text"])
+            except Exception as exc:
+                ok = False
+                error = f"unparseable tool payload: {exc}"
+        else:
+            try:
+                error = result["content"][0]["text"]
+            except Exception:
+                error = msg.get("error") or "tool call failed"
+        mcp_tool_calls[name] = {"ok": ok, "error": error}
+        if name == "get_cpu_accounting" and ok and isinstance(payload, dict):
+            cpu_accounting_rows = payload.get("count")
+except FileNotFoundError:
+    pass
+except Exception as exc:
+    mcp_tool_calls["_parse_error"] = {"ok": False, "error": str(exc)}
 
 jitbin_size = None
 if jitbin:
@@ -608,7 +687,14 @@ report = {
          "detail": jfr.get("reason", "no reason recorded")},
         {"id": "mcp", "status": "pass" if mcp_rc == 0 and (mcp_tools or 0) > 0 else "warn",
          "detail": f"rc={mcp_rc} tools={mcp_tools}"},
+        {"id": "mcp_tool_calls",
+         "status": "pass" if mcp_tool_calls and all(call.get("ok") for call in mcp_tool_calls.values()) else "fail",
+         "detail": f"rc={mcp_tools_rc} calls=" + ",".join(mcp_tool_calls)},
+        {"id": "cpu_accounting",
+         "status": "pass" if (cpu_accounting_rows or 0) > 0 else "fail",
+         "detail": f"thread_rows={cpu_accounting_rows}"},
     ],
+    "mcp_tool_calls": mcp_tool_calls,
     "warnings": warnings,
     "failures": failures,
 }
@@ -626,6 +712,10 @@ lines.append(f"report dir: {report_dir}")
 lines.append(f"doctor: {(doctor or {}).get('overall')} rc={doctor_rc}  ({(doctor or {}).get('counts')})")
 lines.append(f"build: {build_status} rc={build_rc} compile_rc={compile_rc}")
 lines.append(f"daemon: rc={daemon_rc} socket={report['daemon']['socket']} mcp_rc={mcp_rc} tools={mcp_tools}")
+lines.append("mcp tool calls: " + (", ".join(
+    f"{name}={'ok' if call.get('ok') else 'FAIL'}" for name, call in mcp_tool_calls.items()
+) or "<none>"))
+lines.append(f"cpu accounting: thread_rows={cpu_accounting_rows}")
 lines.append(f"workload: java={os.environ.get('JAVA')} jitbin_bytes={jitbin_size}")
 lines.append(f"capture: ok={report['capture']['ok']} rc={capture_rc} session={sid or '<none>'} duration={duration}s")
 if overview:
@@ -663,7 +753,7 @@ lines.append("")
 lines.append("warnings: " + (", ".join(warnings) if warnings else "<none>"))
 lines.append("failures: " + (", ".join(failures) if failures else "<none>"))
 lines.append("")
-lines.append("artifacts: doctor.json, doctor.txt, daemon.log, capture.log, capture.err, summarize.txt, c2c.json, baremetal-summary.json")
+lines.append("artifacts: doctor.json, doctor.txt, daemon.log, mcp.out, mcp-tools.out, capture.log, capture.err, summarize.txt, c2c.json, baremetal-summary.json")
 lines.append(f"BAREMETAL: {status}")
 text = "\n".join(lines) + "\n"
 human_path.write_text(text)
