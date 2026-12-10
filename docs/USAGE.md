@@ -228,6 +228,7 @@ aggregates, c2c, and method count.
 | Method metadata | `get_methods` |
 | JIT machine code / inline BCI | `get_method_asm` (persisted hot methods; live `.jitbin` fallback) |
 | Cache-line contention | `get_c2c_hotspots` (`mapping_groups`, `java_mapping`), `capture_c2c` |
+| External counters (ring occupancy, queue depth) | `jprof sample` → `get_series` |
 | Compare two runs | `diff_sessions` (CPU, off-CPU, futex, handoffs, syscalls, per-thread PMU + dTLB, OS CPU accounting, custom JFR pairs, c2c + mapping groups, hot-method assembly, JMH scores, hardware/clock and instrumentation warnings) |
 | Raw table access | `query_sql` (read-only, 200 rows, 2 s) |
 
@@ -252,6 +253,14 @@ aggregates, c2c, and method count.
   still says "ring data + 0x180" when `java_method` cannot be resolved.
   `java_mapping.available:false` carries the reason (usually a missing
   `/tmp/jprof-<pid>.jitbin`); HITM counts remain valid.
+- `get_series` returns what an external collector pushed with `jprof sample`:
+  ring head/tail distance, occupancy, wraps or any other sampled `u64`. The
+  sampler is workload-agnostic — `examples/spsc-ring.json` is just a layout
+  (offsets + `(tail - head) mod capacity`). It samples, so a fast ring turns
+  over between polls: use it for occupancy/backpressure, not per-message
+  residence (use JFR pairs or app-side histograms for that). `available:false`
+  means no collector ran; a short read aborts the sampler instead of writing a
+  zero.
 - A single c2c window is directional. Use `capture_c2c` with `repeat: 5` (CLI
   `--repeat 5`) for a `repeat` block with `hitm_per_sec`, the run-to-run
   `run_rate_stats` range, and `groups[].consistent`. Only quote a hotspot as an

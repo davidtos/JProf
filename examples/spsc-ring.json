@@ -1,0 +1,14 @@
+{
+  "note": "SPSC ring example. tail/head are little-endian u64 counters at these byte offsets in a /dev/shm ring; occupancy is the free-running index distance (tail - head) mod capacity. Adjust path/offsets/modulus to your layout.",
+  "source": "spsc-ring",
+  "path": "/dev/shm/ipcring.ring",
+  "sample_ms": 5,
+  "group": "ring-0",
+  "counters": [
+    {"name": "tail", "offset": 128},
+    {"name": "head", "offset": 136}
+  ],
+  "derived": [
+    {"name": "occupancy", "a": "tail", "b": "head", "modulus": 65536}
+  ]
+}

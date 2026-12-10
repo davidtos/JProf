@@ -25,6 +25,7 @@ pub mod jfr;
 pub mod jfr_custom;
 pub mod jfr_series;
 pub mod pmu;
+pub mod series;
 pub mod session;
 pub mod targets;
 pub mod uring;
@@ -102,6 +103,11 @@ pub use jfr_series::{
 pub use pmu::{
     load_pmu_window, persist_pmu_window, pmu_config_from_json, PerfEventAttr, PmuAvailability,
     PmuCapture, PmuCounter, PmuCounterStatus, PmuCounters, PmuSession, PmuWindowRow,
+};
+pub use series::{
+    insert_series, series_summary, SeriesIngest, SeriesSample, DEFAULT_SERIES_LIMIT,
+    MAX_SERIES_BUCKETS, MAX_SERIES_BUCKET_MS, MAX_SERIES_GROUPS, MAX_SERIES_LIMIT,
+    MAX_SERIES_NAMES_PER_SESSION, MAX_SERIES_ROWS_PER_SESSION, MAX_SERIES_SAMPLES_PER_CALL,
 };
 pub use session::{
     create_session, create_session_at, finish_session, insert_folded_stacks, insert_methods,

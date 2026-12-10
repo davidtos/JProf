@@ -581,6 +581,95 @@ The built-in probe set is extended by `crates/jprof-common/src/custom_probe.rs`,
   probe, and MCP configure/capture/query.  Last observed:
   `CUSTOM-PROBE-GATE: PASS`, with 8 probes and thousands of pair completions.
 
+## External series / generic collectors (`jprof sample`)
+
+Workload-specific signals (ring occupancy, a queue depth exported by a stats
+file, a counter in `/dev/shm`) do not belong in the daemon as domain code.  The
+collector path instead lets any process sample `u64` counters and push them
+into a live session as named series.  The core stores and aggregates values and
+never interprets the names, so a ring and a NIC counter share one shape.
+
+The "plugin" is a **layout file**, not a binary: the sampler is generic, and a
+new workload is a new `counters`/`derived` list.
+
+```json
+{
+  "source": "spsc-ring",
+  "path": "/dev/shm/ipcring.ring",
+  "sample_ms": 5,
+  "group": "ring-0",
+  "counters": [
+    {"name": "tail", "offset": 128},
+    {"name": "head", "offset": 136}
+  ],
+  "derived": [
+    {"name": "occupancy", "a": "tail", "b": "head", "modulus": 65536}
+  ]
+}
+```
+
+```sh
+# while the target JVM (and a capture session) is live:
+jprof sample --spec examples/spsc-ring.json --session <session-id> \
+  --socket /run/jprof/daemon.sock --duration 10 --interval-ms 5
+```
+
+* Each counter is a **little-endian `u64`** read with `pread` at `offset`; the
+  sampler needs only read access to the file and the daemon socket group.  No
+  mmap, no `unsafe`, no BPF, no `CAP_*` beyond the socket permission.
+* `derived` is `(a - b) mod modulus` (free-running SPSC indices; the modulus is
+  the ring capacity).  At most 32 counters and 32 derived series.
+* `sample_ms` (or `--interval-ms`) is the cadence.  The sampler resynchronises
+  instead of spinning when a tick is missed; it never fabricates a sample for a
+  skipped tick.
+* Every offset is validated against the file length before sampling starts, and
+  a later short read aborts with an error.  A missing value is never a zero.
+* `group` (optional) is stored with every sample so several rings/ports can
+  share a series name.
+
+Read it back with `get_series`:
+
+```json
+{
+  "session_id": "...",
+  "available": true,
+  "row_count": 600,
+  "names_truncated": false,
+  "series": [
+    {
+      "name": "occupancy",
+      "samples": 200,
+      "groups_total": 1,
+      "groups_truncated": false,
+      "groups": [
+        {
+          "group": "ring-0",
+          "samples": 200,
+          "min": 41.0, "max": 889.0, "mean": 486.7, "last": 889.0,
+          "first_ts_ns": 123, "last_ts_ns": 456,
+          "buckets": {"bucket_ms": 100, "coalesced": false, "buckets": [ ... ]}
+        }
+      ]
+    }
+  ]
+}
+```
+
+`last` is the newest raw sample (not an interpolation).  `bucket_ms` is
+optional; buckets are sparse and coalesce by doubling when a group would exceed
+256, and the final width is echoed.  Names (100), groups (16) and buckets (256)
+are capped with `*_truncated` flags.  A session with no collector samples
+returns `available=false` with a reason — never an empty success.
+
+Ingest is daemon-only (`ingest_series`) and bounded: at most 4096 samples per
+call, 64 distinct names per session and 500,000 rows per session; the oldest
+rows are evicted first and the evicted count is returned.
+
+This is sampling, not per-message tracing: a fast ring (tens of millions of
+messages per second) turns over between polls, so use it for occupancy,
+head/tail distance, wrap counts and coarse backpressure, and use JFR pairs or
+app-side histograms for per-message residence.
+
 ## Phase 4: hardware PMU, futex contention, JFR
 
 Phase 4 adds three independent observability channels.  None of them is allowed

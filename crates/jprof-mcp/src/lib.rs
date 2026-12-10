@@ -485,6 +485,21 @@ pub fn tool_definitions() -> Value {
                 "required": ["session_id"],
                 "additionalProperties": false
             }
+        },
+        {
+            "name": "get_series",
+            "description": "Return bounded external-collector time series pushed by `jprof sample` (or any client of `ingest_series`): per series name and optional group, sample count, min/max/mean/last and first/last timestamps, plus an optional sparse bucket curve (`bucket_ms`; buckets coalesce by doubling when a group exceeds 256). The core does not interpret the names, so ring occupancy, queue depth and any other sampled gauge share this shape. An empty session returns available=false with a concrete reason, never a fabricated zero.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session_id": {"type": "string", "description": "Session id that received collector samples."},
+                    "name": {"type": "string", "description": "Optional series name filter (exact match); omit for all series."},
+                    "bucket_ms": {"type": "integer", "minimum": 1, "maximum": 60000, "description": "Optional bucket width in milliseconds for the per-group curve. Buckets coalesce (doubling the width) when a group would exceed 256 buckets."},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 20, "description": "Maximum series names to return, sorted by name (default 20, max 100)."}
+                },
+                "required": ["session_id"],
+                "additionalProperties": false
+            }
         }
     ])
 }
@@ -654,6 +669,7 @@ pub fn tool_method(name: &str) -> Option<&'static str> {
         "get_methods" => Some("get_methods"),
         "get_method_asm" => Some("get_method_asm"),
         "get_outlier_stacks" => Some("get_outlier_stacks"),
+        "get_series" => Some("get_series"),
         _ => None,
     }
 }
@@ -716,7 +732,8 @@ mod tests {
                 "get_psi",
                 "get_methods",
                 "get_method_asm",
-                "get_outlier_stacks"
+                "get_outlier_stacks",
+                "get_series"
             ]
         );
         for tool in tools {

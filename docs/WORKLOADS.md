@@ -223,11 +223,18 @@ What is still missing for rings:
 
 - automatic enqueue/dequeue timestamps and per-message ring residence time
   without application-emitted events,
-- head/tail distance, wrap count and per-slot state,
-- a message or slot identifier tying a wakeup to a specific ring entry,
+- per-slot state and a message or slot identifier tying a wakeup to a specific
+  ring entry,
 - a canonical marker ABI that names the event/field layout once.
 
-Occupancy, queue depth and backpressure are now observable when the
+Head/tail distance and wrap counts no longer need application changes when the
+ring is file-backed: `jprof sample` samples the two indices at a configured
+cadence and `get_series` reports occupancy over time
+(`examples/spsc-ring.json` is the layout template).  This is sampling, so a
+fast ring turns over between polls; it is backpressure evidence, not a
+per-message view.
+
+Occupancy, queue depth and backpressure are also observable when the
 application emits periodic counters: define a `jfr_series` over the relevant
 field and group by queue.  The application still owns the event schema and the
 metric semantics.  Per-message residence still needs application markers at

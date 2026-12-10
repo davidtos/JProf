@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -198,6 +198,26 @@ struct C2cHotspotsParams {
     session_id: String,
     #[serde(default)]
     limit: Option<u32>,
+}
+
+/// Parameters of `ingest_series` (collector → daemon, not an MCP tool).
+#[derive(Debug, Clone, Deserialize)]
+struct IngestSeriesParams {
+    session_id: String,
+    #[serde(default)]
+    source: Option<String>,
+    samples: Vec<jprof_common::SeriesSample>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct GetSeriesParams {
+    session_id: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    bucket_ms: Option<u64>,
+    #[serde(default)]
+    limit: Option<usize>,
 }
 
 /// Default auto-trigger thresholds (documented in README).
@@ -945,6 +965,19 @@ fn dispatch(
             .map_err(map_query_error)
         }
         "capture_c2c" => capture_c2c_tool(state, params),
+        "ingest_series" => ingest_series_tool(state, params),
+        "get_series" => {
+            let params: GetSeriesParams = parse_params(params)?;
+            let conn = state.lock_db();
+            jprof_common::series_summary(
+                &conn,
+                &params.session_id,
+                params.name.as_deref(),
+                params.bucket_ms,
+                params.limit.unwrap_or(jprof_common::DEFAULT_SERIES_LIMIT),
+            )
+            .map_err(map_query_error)
+        }
         "get_c2c_hotspots" => {
             let params: C2cHotspotsParams = parse_params(params)?;
             let conn = state.lock_db();
@@ -2079,6 +2112,50 @@ fn capture_c2c_tool(
     }))
 }
 
+/// `ingest_series`: persist samples pushed by an out-of-process collector.
+///
+/// This method is daemon-only on purpose: collectors talk to the same socket as
+/// MCP clients, but the samples are data, not a tool surface.  The core never
+/// inspects the names or values.
+fn ingest_series_tool(
+    state: &Arc<DaemonState>,
+    params: Value,
+) -> std::result::Result<Value, RpcError> {
+    let params: IngestSeriesParams = parse_params(params)?;
+    if params.samples.is_empty() {
+        return Err(RpcError::invalid_params("samples must not be empty"));
+    }
+    let source = params.source.as_deref().unwrap_or("collector");
+    let conn = state.lock_db();
+    // A clear error beats a raw foreign-key failure when a collector points at
+    // a session id that does not exist.
+    let exists: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM sessions WHERE id = ?1",
+            rusqlite::params![params.session_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|err| RpcError::server(format!("{err:#}")))?;
+    if exists.is_none() {
+        return Err(RpcError::invalid_params(format!(
+            "session {} does not exist",
+            params.session_id
+        )));
+    }
+    let mut conn = conn;
+    let outcome =
+        jprof_common::insert_series(&mut conn, &params.session_id, source, &params.samples)
+            .map_err(|err| RpcError::invalid_params(format!("{err:#}")))?;
+    Ok(json!({
+        "session_id": params.session_id,
+        "source": source,
+        "inserted": outcome.inserted,
+        "evicted": outcome.evicted,
+        "total_rows": outcome.total_rows,
+    }))
+}
+
 /// Watches the client socket while a capture runs and sets `cancel` on hangup.
 struct DisconnectWatcher {
     fd: RawFd,
@@ -2625,5 +2702,82 @@ mod tests {
         assert_eq!(resolve_group_gid("0").unwrap(), 0);
         assert_eq!(resolve_group_gid("65534").unwrap(), 65534);
         assert!(resolve_group_gid("jprof-group-that-does-not-exist").is_err());
+    }
+}
+
+#[cfg(test)]
+mod series_dispatch_tests {
+    use super::*;
+
+    fn state_with_session() -> (Arc<DaemonState>, String) {
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        jprof_common::init_schema(&conn).unwrap();
+        let env = EnvSnapshot {
+            kernel_release: "test".into(),
+            cpu_topology_json: "{}".into(),
+            block_devices_json: "[]".into(),
+            cgroup_limits_json: "{}".into(),
+            jvm_flags_text: String::new(),
+        };
+        let session = jprof_common::create_session(
+            &mut conn,
+            std::process::id(),
+            Some("series"),
+            &json!({"command": "test"}),
+            &env,
+        )
+        .unwrap();
+        let state = Arc::new(DaemonState::new(PathBuf::from(":memory:"), conn));
+        (state, session.id)
+    }
+
+    #[test]
+    fn ingest_and_read_series_dispatch_through_the_daemon() {
+        let (state, session_id) = state_with_session();
+        let ingest = dispatch(
+            &state,
+            -1,
+            "ingest_series",
+            json!({
+                "session_id": session_id,
+                "source": "spsc-ring",
+                "samples": [
+                    {"name": "occupancy", "group": "ring", "ts_mono_ns": 1_000_000, "value": 0.0},
+                    {"name": "occupancy", "group": "ring", "ts_mono_ns": 2_000_000, "value": 7.0},
+                    {"name": "occupancy", "group": "ring", "ts_mono_ns": 3_000_000, "value": 2.0}
+                ]
+            }),
+        )
+        .unwrap();
+        assert_eq!(ingest["inserted"], 3);
+        assert_eq!(ingest["evicted"], 0);
+        assert_eq!(ingest["total_rows"], 3);
+
+        let series = dispatch(
+            &state,
+            -1,
+            "get_series",
+            json!({"session_id": session_id, "bucket_ms": 1}),
+        )
+        .unwrap();
+        assert_eq!(series["available"], true);
+        assert_eq!(series["row_count"], 3);
+        let group = &series["series"][0]["groups"][0];
+        assert_eq!(group["group"], "ring");
+        assert_eq!(group["max"], 7.0);
+        assert_eq!(group["last"], 2.0);
+        assert_eq!(group["buckets"]["buckets"].as_array().unwrap().len(), 3);
+
+        let missing = dispatch(
+            &state,
+            -1,
+            "ingest_series",
+            json!({
+                "session_id": "does-not-exist",
+                "samples": [{"name": "x", "ts_mono_ns": 1, "value": 1.0}]
+            }),
+        )
+        .unwrap_err();
+        assert!(missing.message.contains("does not exist"), "{missing:?}");
     }
 }

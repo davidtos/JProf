@@ -460,6 +460,51 @@ Expose these exact tools (Phase 2 implements tools 1–5; Phase 3 adds 6–7; Ph
 - `bash scripts/c2c-vm-gate.sh` passes in TCG: `capture_c2c` returns `available:false`, a concrete reason, zero rows; `get_c2c_hotspots`, `get_overview`, the CLI and the `auto_c2c` PMU-skip reason all work.
 - `JPROF_C2C_REQUIRE_HITM=1 bash scripts/c2c-vm-gate.sh` on bare-metal Intel/AMD with usable PEBS/IBS asserts at least one symbolized cacheline with non-zero local/remote HITM.
 
+### Phase 3+++ (extension): External Series / Generic Collectors (`jprof sample`)
+
+Deliberately **not** a plugin ABI and not workload-specific: an out-of-process
+collector samples `u64` counters at byte offsets in a mapped file and pushes
+them to a live session.  The core stores and aggregates values; it never
+interprets names, so ring occupancy, queue depth and any other gauge are the
+same shape.
+
+**Deliverables:**
+- `session_series (session_id, source, name, group_key, ts_mono_ns, value)` with
+  a `(session_id, name, group_key, ts_mono_ns)` index.  One row per sample.
+- Daemon JSON-RPC `ingest_series(session_id, source?, samples[{name, group?,
+  ts_mono_ns, value}])` — daemon-only, **not** an MCP tool.  It is rejected when
+  `samples` is empty, a name/group/timestamp/value is invalid, the call carries
+  more than 4096 samples, or the session would exceed 64 distinct series names.
+  The per-session row cap is 500,000; when it is exceeded the oldest samples are
+  evicted and `evicted` reports the count, so a gap is never silent.
+- MCP tool `get_series(session_id, name?, bucket_ms?, limit?)`: bounded
+  per-series/per-group `samples`, `min`, `max`, `mean`, `last`, `first_ts_ns`,
+  `last_ts_ns`, plus an optional sparse bucket curve.  Buckets coalesce by
+  doubling the width when a group would exceed 256 buckets and report the final
+  `bucket_ms` + `coalesced`.  Names (100), groups per series (16) and buckets
+  (256) are capped with explicit `*_truncated` flags.  A session with no
+  collector samples returns `available=false` and a concrete reason.
+- CLI `jprof sample --spec <file.json> --session <id> --socket <path>
+  [--duration 1..=3600] [--interval-ms 1..=1000] [--json]`.  The spec is JSON:
+  `{source?, path, sample_ms?, group?, counters[{name, offset}],
+  derived[{name, a, b, modulus}]}`.  Each counter is a little-endian `u64` read
+  with `pread` (no mmap, no unsafe, no BPF, no `CAP_*` beyond the socket).
+  `derived` is `(a - b) mod modulus`, the free-running SPSC index case.
+  Counters/derived are capped at 32 each and every offset is validated against
+  the file length before sampling starts; a later short read is a hard error,
+  never a zero.
+- `examples/spsc-ring.json` is the reference layout (tail/head at 128/136,
+  `occupancy = (tail - head) mod 65536`); other rings/DPDK stats files differ
+  only in path/offsets.
+
+**Verification Gate:**
+- `cargo test -p jprof-common --lib series`, `cargo test -p jprof-daemon --lib
+  series_dispatch_tests` and `cargo test -p jprof-cli --bins` pass.
+- Local end-to-end: daemon + `jprof sample` against a file updated by a writer +
+  `get_series` over MCP returns the pushed samples and a bucket curve.
+- `jprof sample` with a spec whose offset exceeds the file length fails before
+  sampling and writes nothing.
+
 ### Phase 4: Hardware PMU Counters, Lock Contention & JFR Integration
 
 **Deliverables:**

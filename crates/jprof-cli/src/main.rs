@@ -4,6 +4,7 @@
 //! sampling → SQLite) and `summarize`. `doctor` reports bare-metal readiness.
 
 mod doctor;
+mod sample;
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
@@ -67,6 +68,8 @@ enum Command {
     Diff(DiffArgs),
     /// Capture cache-line contention / false-sharing hotspots with perf c2c.
     C2c(C2cArgs),
+    /// Sample counters from a mapped file and push them to a live session.
+    Sample(sample::SampleArgs),
     /// Check this host and JVM toolchain for a bare-metal validation run.
     Doctor(DoctorArgs),
     /// Run a command under the JVMTI agent and capture it through the daemon.
@@ -401,6 +404,7 @@ fn main() -> Result<()> {
         Command::Mcp(args) => jprof_mcp::run_stdio(&args.socket),
         Command::Diff(args) => run_diff(args),
         Command::C2c(args) => run_c2c(args),
+        Command::Sample(args) => sample::run(args),
         Command::Doctor(args) => run_doctor(args),
         Command::Run(args) => run_run(args),
     }

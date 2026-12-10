@@ -51,6 +51,7 @@ The full development log, measurement evidence and design notes are in
 | Custom probes | declarative uprobe/uretprobe, kprobe/kretprobe, tracepoint/raw tracepoint and USDT, with args, filters, stacks, arg histograms and latency pairs |
 | Syscall profile | built-in presets for `futex`, `clock_gettime`, `sched_yield`, `madvise`, etc.; per-syscall count/latency histogram and slow outliers |
 | Multi-process handoff | producer wakeup → consumer switch latency |
+| External counters | `jprof sample` reads `u64` counters at offsets in a mapped file (ring head/tail, queue depth, any stats file) and pushes them as bounded series; `get_series` returns min/max/mean/last + a bucket curve. Workload-agnostic: the layout is a JSON spec, the collector needs no BPF or extra capabilities |
 | Cache-line false sharing | per-cacheline HITM rows with pid/tid/symbol |
 
 Unavailable data is stored as SQL `NULL` with a concrete reason. It is never
@@ -70,7 +71,7 @@ handoff apply to native processes as well.
 | io_uring | submit → complete latency, histograms, outliers, block-I/O stitching | block latency when issued by io-wq/filesystem kworkers |
 | DPDK | CPU stacks, PMU/IPC, c2c ring-buffer false sharing | per-packet/burst/queue latency, descriptor/drop counters, PMD/NIC probes |
 | AF_XDP | CPU/off-CPU stacks, PMU, c2c, scheduler handoff when the consumer sleeps | `xsk_*`/XDP/NAPI probes, per-packet queue latency, busy-poll handoff |
-| IPC ring / channel between two apps | up to 16 PIDs on one timeline, producer wakeup → consumer switch, c2c shared-memory rings, generic custom JFR event aggregates, configurable enqueue/dequeue pairing, bounded per-queue occupancy/backpressure time series | automatic marker ABI, per-message latency without application-emitted events |
+| IPC ring / channel between two apps | up to 16 PIDs on one timeline, producer wakeup → consumer switch, c2c shared-memory rings, generic custom JFR event aggregates, configurable enqueue/dequeue pairing, bounded per-queue occupancy/backpressure time series, external sampling of ring head/tail (`jprof sample` → `get_series`) | automatic marker ABI, per-message latency without application-emitted events |
 
 For DPDK/AF_XDP, the current release gives you CPU, off-CPU (only when the
 thread blocks), PMU and cache-line contention evidence. It does **not** invent
@@ -660,8 +661,8 @@ crates/jprof-common/      data model, SQLite, PMU/JFR/PSI/uring/handoff/c2c/cust
 crates/jprof-bpf/         eBPF C + libbpf-rs collector
 crates/jprof-symbolizer/  JVMTI log parser, inlines, blazesym native/kernel
 crates/jprof-daemon/      privileged JSON-RPC daemon and queries
-crates/jprof-mcp/         MCP stdio server (25 tools)
-crates/jprof-cli/         `jprof` CLI, doctor, record, c2c, diff
+crates/jprof-mcp/         MCP stdio server (26 tools)
+crates/jprof-cli/         `jprof` CLI, doctor, record, c2c, sample, diff
 agent-jvmti/              C++ JVMTI agent
 scripts/                  build, gate, bundle, install, preflight
 packaging/                systemd unit, sysusers, tmpfiles

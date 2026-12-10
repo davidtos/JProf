@@ -53,8 +53,10 @@ fields passed as `jfr_series`/`--jfr-series` (for example queue backlog), and
 suspects. For a symbol, tracepoint or USDT target, add `custom_probes` to
 `configure_probes` and query `get_custom_probes`/`get_custom_probe_stacks`/
 `get_custom_probe_histograms`/`get_custom_probe_latency`/
-`get_custom_probe_outliers`. Use `query_sql` only for fields not exposed by a
-typed tool.
+`get_custom_probe_outliers`. When the workload exposes a counter in a mapped
+file (ring head/tail, queue depth), run `jprof sample --spec <layout.json>
+--session <id>` and read the result with `get_series`; the layout is data, not
+code. Use `query_sql` only for fields not exposed by a typed tool.
 
 ## Constraints
 

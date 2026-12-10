@@ -298,6 +298,23 @@ CREATE TABLE IF NOT EXISTS method_asm (
 
 CREATE INDEX IF NOT EXISTS idx_method_asm_samples
     ON method_asm(session_id, samples DESC);
+
+-- Generic numeric time series pushed by out-of-process collectors (`jprof
+-- sample`).  One row per sample, keyed by the collector's source, series name
+-- and optional group.  The core never interprets the names: ring occupancy,
+-- DPDK port counters and any other external gauge look the same here.  The
+-- table is bounded per session by the ingest path.
+CREATE TABLE IF NOT EXISTS session_series (
+    session_id TEXT NOT NULL REFERENCES sessions(id),
+    source TEXT NOT NULL,
+    name TEXT NOT NULL,
+    group_key TEXT NOT NULL,
+    ts_mono_ns INTEGER NOT NULL,
+    value REAL NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_session_series_lookup
+    ON session_series(session_id, name, group_key, ts_mono_ns);
 "#;
 
 /// Open (creating if needed) a session database, enforce WAL + NORMAL, and
