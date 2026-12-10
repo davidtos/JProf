@@ -18,6 +18,10 @@ curl -fLO https://github.com/davidtos/JProf/releases/latest/download/jprof-0.8.0
 gh release download v0.8.0 -R davidtos/JProf --pattern 'jprof-0.8.0-*'
 ```
 
+The published `v0.8.0` asset was built on Fedora 45 and its `BUILD-INFO` records
+`glibc_floor=GLIBC_2.39` (`portable_build=no`), so use it only on a host at or
+above that floor; rebuild on bookworm for older hosts.
+
 To build one from source, use the portable build (Debian bookworm, glibc 2.34
 floor; needs podman + kernel BTF).  This covers Debian 12, Ubuntu 22.04+,
 Fedora 36+ and RHEL 9:
