@@ -11,7 +11,11 @@
 //! * IPC is `instructions / cycles` from `pmu_windows` (Phase 4; `null` when
 //!   the hardware PMU was unavailable for a session),
 //! * differential folded stacks compare each stack's *percentage share* of
-//!   its kind's population, not raw sample counts.
+//!   its kind's population, not raw sample counts,
+//! * configured syscall presets compare count/total/p50/p99/max and pairing
+//!   errors per syscall (an unconfigured syscall is `null`, not zero),
+//! * per-thread PMU counters compare cycles/instructions/IPC per native tid,
+//! * c2c rows compare HITM plus resolved `/proc/<pid>/maps` mappings.
 
 use std::collections::BTreeMap;
 
@@ -19,7 +23,9 @@ use anyhow::{bail, Context, Result};
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
 
+use crate::custom_probe::load_custom_probe_latency;
 use crate::handoff::{load_handoff_latency, percentile_ns, HandoffLatencyRow, HANDOFF_BUCKETS};
+use crate::pmu::PmuCounters;
 use crate::session::load_session;
 use crate::uring::{
     async_wq_fallback_count, histogram_total, load_uring_histograms, percentile_us,
@@ -30,6 +36,8 @@ pub const STACK_KINDS: [&str; 4] = ["cpu", "off_cpu", "syscall", "futex"];
 /// Default differential-stack threshold in percentage points.
 pub const DEFAULT_MIN_DELTA_PCT: f64 = 5.0;
 const MAX_DIFFERENTIAL_STACKS: usize = 10;
+const MAX_DIFF_PMU_THREADS: usize = 32;
+const MAX_DIFF_C2C_MAPPINGS: usize = 16;
 
 #[derive(Debug, Clone, Copy, Default)]
 struct Kpi {
@@ -110,6 +118,8 @@ pub fn diff_sessions(
     let handoffs = handoff_block(&baseline, &candidate);
     let custom_events = custom_events_block(&baseline, &candidate);
     let custom_pairs = custom_pairs_block(&baseline, &candidate);
+    let syscalls = syscalls_block(&baseline, &candidate);
+    let pmu = pmu_block(&baseline, &candidate);
     let c2c = c2c_block(&baseline, &candidate);
 
     Ok(json!({
@@ -140,6 +150,8 @@ pub fn diff_sessions(
         },
         "futex": futex,
         "handoffs": handoffs,
+        "syscalls": syscalls,
+        "pmu": pmu,
         "jfr": {
             "custom_events": custom_events,
             "custom_pairs": custom_pairs,
@@ -205,6 +217,54 @@ struct CustomPairKpis {
     inflight_overflow: f64,
 }
 
+/// One configured `syscall_<name>` custom-probe latency pair.
+///
+/// Presence in the map means the preset was configured for that session (the
+/// collector emits a zeroed pair row even when no call completed), so a
+/// missing entry is "not configured", not "zero calls".
+#[derive(Debug, Clone, Default)]
+struct SyscallKpis {
+    count: i64,
+    total_ns: i64,
+    max_ns: i64,
+    histogram: Vec<i64>,
+    orphan_ends: i64,
+    overwrites: i64,
+    dropped_events: i64,
+}
+
+impl SyscallKpis {
+    fn p50_us(&self) -> Option<f64> {
+        percentile_ns(&self.histogram, 50.0).map(|ns| ns.min(self.max_ns as f64) / 1_000.0)
+    }
+
+    fn p99_us(&self) -> Option<f64> {
+        percentile_ns(&self.histogram, 99.0).map(|ns| ns.min(self.max_ns as f64) / 1_000.0)
+    }
+
+    fn max_us(&self) -> f64 {
+        self.max_ns as f64 / 1_000.0
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct C2cMappingKpis {
+    rows: i64,
+    local_hitm: i64,
+    remote_hitm: i64,
+}
+
+#[derive(Debug, Clone, Default)]
+struct C2cKpis {
+    available: bool,
+    rows: i64,
+    local_hitm: i64,
+    remote_hitm: i64,
+    mappings_resolved: i64,
+    mappings: BTreeMap<String, C2cMappingKpis>,
+    mappings_truncated: bool,
+}
+
 #[derive(Debug, Clone, Default)]
 struct SessionKpis {
     cpu_samples: f64,
@@ -223,10 +283,10 @@ struct SessionKpis {
     cross_process_handoffs: HandoffAggregate,
     custom_events: BTreeMap<String, u64>,
     custom_pairs: BTreeMap<String, CustomPairKpis>,
-    c2c_available: bool,
-    c2c_rows: i64,
-    c2c_local_hitm: i64,
-    c2c_remote_hitm: i64,
+    syscalls: BTreeMap<String, SyscallKpis>,
+    pmu_available: Option<bool>,
+    pmu_threads: BTreeMap<u32, PmuCounters>,
+    c2c: C2cKpis,
 }
 
 impl SessionKpis {
@@ -240,8 +300,9 @@ impl SessionKpis {
         let (futex_waits, futex_total_ms) = futex_kpis(&config);
         let (custom_events, custom_pairs) = custom_kpis(&config);
         let (handoffs, cross_process_handoffs) = handoff_kpis(conn, session_id)?;
-        let (c2c_available, c2c_rows, c2c_local_hitm, c2c_remote_hitm) =
-            c2c_kpis(conn, session_id, &config)?;
+        let syscalls = syscall_kpis(conn, session_id)?;
+        let (pmu_available, pmu_threads) = pmu_kpis(&config);
+        let c2c = c2c_kpis(conn, session_id, &config)?;
         Ok(Self {
             cpu_samples: cpu_samples as f64,
             cpu_total_ms: cpu_total_ns as f64 / 1_000_000.0,
@@ -259,10 +320,10 @@ impl SessionKpis {
             cross_process_handoffs,
             custom_events,
             custom_pairs,
-            c2c_available,
-            c2c_rows,
-            c2c_local_hitm,
-            c2c_remote_hitm,
+            syscalls,
+            pmu_available,
+            pmu_threads,
+            c2c,
         })
     }
 }
@@ -454,28 +515,181 @@ fn c2c_block(baseline: &SessionKpis, candidate: &SessionKpis) -> Value {
         )
         .to_json()
     };
+    let mapping_rows = |c2c: &C2cKpis| -> Vec<Value> {
+        c2c.mappings
+            .iter()
+            .map(|(mapping, counts)| {
+                json!({
+                    "mapping": mapping,
+                    "rows": counts.rows,
+                    "local_hitm": counts.local_hitm,
+                    "remote_hitm": counts.remote_hitm,
+                })
+            })
+            .collect()
+    };
     json!({
-        "baseline_available": baseline.c2c_available,
-        "candidate_available": candidate.c2c_available,
+        "baseline_available": baseline.c2c.available,
+        "candidate_available": candidate.c2c.available,
         "rows": kpi(
-            baseline.c2c_rows,
-            candidate.c2c_rows,
-            baseline.c2c_available,
-            candidate.c2c_available,
+            baseline.c2c.rows,
+            candidate.c2c.rows,
+            baseline.c2c.available,
+            candidate.c2c.available,
         ),
         "local_hitm": kpi(
-            baseline.c2c_local_hitm,
-            candidate.c2c_local_hitm,
-            baseline.c2c_available,
-            candidate.c2c_available,
+            baseline.c2c.local_hitm,
+            candidate.c2c.local_hitm,
+            baseline.c2c.available,
+            candidate.c2c.available,
         ),
         "remote_hitm": kpi(
-            baseline.c2c_remote_hitm,
-            candidate.c2c_remote_hitm,
-            baseline.c2c_available,
-            candidate.c2c_available,
+            baseline.c2c.remote_hitm,
+            candidate.c2c.remote_hitm,
+            baseline.c2c.available,
+            candidate.c2c.available,
         ),
-        "note": "c2c HITM counts are sampled; null means perf c2c was unavailable, not zero.",
+        "mappings_resolved": kpi(
+            baseline.c2c.mappings_resolved,
+            candidate.c2c.mappings_resolved,
+            baseline.c2c.available,
+            candidate.c2c.available,
+        ),
+        "baseline_mappings": mapping_rows(&baseline.c2c),
+        "candidate_mappings": mapping_rows(&candidate.c2c),
+        "mappings_truncated": {
+            "baseline": baseline.c2c.mappings_truncated,
+            "candidate": candidate.c2c.mappings_truncated,
+        },
+        "note": "c2c HITM counts and mapping resolution are sampled; null means perf c2c was unavailable, not zero. \
+                 Per-mapping rows are listed per session rather than compared: a mapping missing from one side may be \
+                 unresolved (process exited or non-user address) rather than idle.",
+    })
+}
+
+fn syscalls_block(baseline: &SessionKpis, candidate: &SessionKpis) -> Value {
+    let mut names: Vec<&String> = baseline
+        .syscalls
+        .keys()
+        .chain(candidate.syscalls.keys())
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    let mut rows = serde_json::Map::new();
+    for name in names {
+        let baseline_syscall = baseline.syscalls.get(name);
+        let candidate_syscall = candidate.syscalls.get(name);
+        let count = |value: Option<&SyscallKpis>, field: fn(&SyscallKpis) -> i64| {
+            value.map(|syscall| field(syscall) as f64)
+        };
+        rows.insert(
+            name.clone(),
+            json!({
+                "count": Kpi::optional(
+                    count(baseline_syscall, |syscall| syscall.count),
+                    count(candidate_syscall, |syscall| syscall.count),
+                ).to_json(),
+                "total_ms": Kpi::optional(
+                    baseline_syscall.map(|syscall| syscall.total_ns as f64 / 1_000_000.0),
+                    candidate_syscall.map(|syscall| syscall.total_ns as f64 / 1_000_000.0),
+                ).to_json(),
+                "p50_us": Kpi::optional(
+                    baseline_syscall.and_then(SyscallKpis::p50_us),
+                    candidate_syscall.and_then(SyscallKpis::p50_us),
+                ).to_json(),
+                "p99_us": Kpi::optional(
+                    baseline_syscall.and_then(SyscallKpis::p99_us),
+                    candidate_syscall.and_then(SyscallKpis::p99_us),
+                ).to_json(),
+                "max_us": Kpi::optional(
+                    baseline_syscall.map(SyscallKpis::max_us),
+                    candidate_syscall.map(SyscallKpis::max_us),
+                ).to_json(),
+                "orphan_ends": Kpi::optional(
+                    count(baseline_syscall, |syscall| syscall.orphan_ends),
+                    count(candidate_syscall, |syscall| syscall.orphan_ends),
+                ).to_json(),
+                "overwrites": Kpi::optional(
+                    count(baseline_syscall, |syscall| syscall.overwrites),
+                    count(candidate_syscall, |syscall| syscall.overwrites),
+                ).to_json(),
+                "dropped_events": Kpi::optional(
+                    count(baseline_syscall, |syscall| syscall.dropped_events),
+                    count(candidate_syscall, |syscall| syscall.dropped_events),
+                ).to_json(),
+            }),
+        );
+    }
+    json!({
+        "baseline_configured": baseline.syscalls.keys().collect::<Vec<_>>(),
+        "candidate_configured": candidate.syscalls.keys().collect::<Vec<_>>(),
+        "syscalls": rows,
+        "note": "one row per configured syscall_ preset; null means the syscall was not configured in that session, \
+                 0 means configured but no completed call. Latency is enter->exit syscall residence, not queue time.",
+    })
+}
+
+fn pmu_block(baseline: &SessionKpis, candidate: &SessionKpis) -> Value {
+    let mut ranked: Vec<(u32, u64)> = baseline
+        .pmu_threads
+        .keys()
+        .chain(candidate.pmu_threads.keys())
+        .map(|tid| {
+            let cycles = |threads: &BTreeMap<u32, PmuCounters>| {
+                threads
+                    .get(tid)
+                    .and_then(|counters| counters.cycles)
+                    .unwrap_or(0)
+            };
+            (
+                *tid,
+                cycles(&baseline.pmu_threads).max(cycles(&candidate.pmu_threads)),
+            )
+        })
+        .collect();
+    ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let threads_truncated = ranked.len() > MAX_DIFF_PMU_THREADS;
+    ranked.truncate(MAX_DIFF_PMU_THREADS);
+    ranked.sort_unstable_by_key(|(tid, _)| *tid);
+
+    let mut threads = serde_json::Map::new();
+    for (tid, _) in ranked {
+        let baseline_thread = baseline.pmu_threads.get(&tid);
+        let candidate_thread = candidate.pmu_threads.get(&tid);
+        let counter = |value: Option<&PmuCounters>, field: fn(&PmuCounters) -> Option<u64>| {
+            value.and_then(field).map(|counter| counter as f64)
+        };
+        threads.insert(
+            tid.to_string(),
+            json!({
+                "cycles": Kpi::optional(
+                    counter(baseline_thread, |counters| counters.cycles),
+                    counter(candidate_thread, |counters| counters.cycles),
+                ).to_json(),
+                "instructions": Kpi::optional(
+                    counter(baseline_thread, |counters| counters.instructions),
+                    counter(candidate_thread, |counters| counters.instructions),
+                ).to_json(),
+                "ipc": Kpi::optional(
+                    baseline_thread.and_then(PmuCounters::ipc),
+                    candidate_thread.and_then(PmuCounters::ipc),
+                ).to_json(),
+                "llc_misses": Kpi::optional(
+                    counter(baseline_thread, |counters| counters.llc_misses),
+                    counter(candidate_thread, |counters| counters.llc_misses),
+                ).to_json(),
+            }),
+        );
+    }
+    json!({
+        "baseline_available": baseline.pmu_available,
+        "candidate_available": candidate.pmu_available,
+        "baseline_threads": baseline.pmu_threads.len(),
+        "candidate_threads": candidate.pmu_threads.len(),
+        "threads": threads,
+        "threads_truncated": threads_truncated,
+        "note": "per-thread counters from sessions.config_json.pmu.threads, top threads by cycles; null means the \
+                 thread or the whole PMU was absent in that session, never zero",
     })
 }
 
@@ -562,20 +776,120 @@ fn handoff_kpis(
     Ok((all, cross_process))
 }
 
-fn c2c_kpis(conn: &Connection, session_id: &str, config: &Value) -> Result<(bool, i64, i64, i64)> {
-    let (rows, local_hitm, remote_hitm): (i64, i64, i64) = conn
+fn c2c_kpis(conn: &Connection, session_id: &str, config: &Value) -> Result<C2cKpis> {
+    let (rows, local_hitm, remote_hitm, mappings_resolved): (i64, i64, i64, i64) = conn
         .query_row(
-            "SELECT COUNT(*), COALESCE(SUM(local_hitm), 0), COALESCE(SUM(remote_hitm), 0)
+            "SELECT COUNT(*), COALESCE(SUM(local_hitm), 0), COALESCE(SUM(remote_hitm), 0),
+                    COALESCE(SUM(mapping IS NOT NULL), 0)
              FROM c2c_hotspots WHERE session_id = ?1",
             params![session_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .with_context(|| format!("summing c2c hotspots for {session_id}"))?;
+    let distinct_mappings: i64 = conn
+        .query_row(
+            "SELECT COUNT(DISTINCT mapping) FROM c2c_hotspots
+             WHERE session_id = ?1 AND mapping IS NOT NULL",
+            params![session_id],
+            |row| row.get(0),
+        )
+        .with_context(|| format!("counting c2c mappings for {session_id}"))?;
+    let mut mappings = BTreeMap::new();
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT mapping, COUNT(*), COALESCE(SUM(local_hitm), 0),
+                        COALESCE(SUM(remote_hitm), 0)
+                 FROM c2c_hotspots
+                 WHERE session_id = ?1 AND mapping IS NOT NULL
+                 GROUP BY mapping
+                 ORDER BY COUNT(*) DESC, mapping ASC
+                 LIMIT ?2",
+            )
+            .context("preparing c2c mapping summary query")?;
+        let rows = stmt
+            .query_map(params![session_id, MAX_DIFF_C2C_MAPPINGS as i64], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    C2cMappingKpis {
+                        rows: row.get(1)?,
+                        local_hitm: row.get(2)?,
+                        remote_hitm: row.get(3)?,
+                    },
+                ))
+            })
+            .with_context(|| format!("querying c2c mappings for {session_id}"))?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .context("reading c2c mapping rows")?;
+        mappings.extend(rows);
+    }
     let available = config
         .pointer("/c2c/available")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    Ok((available, rows, local_hitm, remote_hitm))
+    Ok(C2cKpis {
+        available,
+        rows,
+        local_hitm,
+        remote_hitm,
+        mappings_resolved,
+        mappings_truncated: distinct_mappings > MAX_DIFF_C2C_MAPPINGS as i64,
+        mappings,
+    })
+}
+
+/// Configured syscall presets in a session.
+///
+/// The collector records one zeroed `custom_probe_latency` row per configured
+/// pair, so a row's presence distinguishes "configured but unused" (count 0)
+/// from "not configured" (no row).
+fn syscall_kpis(conn: &Connection, session_id: &str) -> Result<BTreeMap<String, SyscallKpis>> {
+    let rows = load_custom_probe_latency(conn, session_id, None)?;
+    let mut syscalls = BTreeMap::new();
+    for row in rows {
+        let Some(name) = row.pair_name.strip_prefix("syscall_") else {
+            continue;
+        };
+        syscalls.insert(
+            name.to_string(),
+            SyscallKpis {
+                count: row.count,
+                total_ns: row.total_ns,
+                max_ns: row.max_ns,
+                histogram: row.histogram,
+                orphan_ends: row.orphan_ends,
+                overwrites: row.overwrites,
+                dropped_events: row.dropped_events,
+            },
+        );
+    }
+    Ok(syscalls)
+}
+
+/// Per-thread PMU counters persisted under `sessions.config_json.pmu.threads`.
+fn pmu_kpis(config: &Value) -> (Option<bool>, BTreeMap<u32, PmuCounters>) {
+    let Some(pmu) = config.get("pmu") else {
+        return (None, BTreeMap::new());
+    };
+    let available = pmu.get("available").and_then(Value::as_bool);
+    let mut threads = BTreeMap::new();
+    if let Some(map) = pmu.get("threads").and_then(Value::as_object) {
+        for (tid, counters) in map {
+            let Ok(tid) = tid.parse::<u32>() else {
+                continue;
+            };
+            threads.insert(
+                tid,
+                PmuCounters {
+                    cycles: counters.get("cycles").and_then(Value::as_u64),
+                    instructions: counters.get("instructions").and_then(Value::as_u64),
+                    llc_misses: counters.get("llc_misses").and_then(Value::as_u64),
+                    branch_misses: counters.get("branch_misses").and_then(Value::as_u64),
+                },
+            );
+        }
+    }
+    (available, threads)
 }
 
 fn differential_stacks(
@@ -818,6 +1132,51 @@ mod tests {
         }
     }
 
+    fn mapped_hotspot(mapping: &str, offset: i64, local: i64, remote: i64) -> C2cHotspotRow {
+        C2cHotspotRow {
+            mapping: Some(mapping.to_string()),
+            mapping_offset: Some(offset),
+            ..hotspot(local, remote)
+        }
+    }
+
+    /// Insert one configured syscall pair row.  `count` may be zero: the
+    /// collector emits a zeroed row for every configured pair, which is how the
+    /// diff distinguishes "configured but unused" from "not configured".
+    fn seed_syscall(
+        conn: &mut Connection,
+        session_id: &str,
+        pair_id: i64,
+        name: &str,
+        count: i64,
+        total_ns: i64,
+        max_ns: i64,
+        bucket: usize,
+        orphan_ends: i64,
+    ) {
+        let mut histogram = vec![0i64; 64];
+        if let Some(slot) = histogram.get_mut(bucket) {
+            *slot = count;
+        }
+        conn.execute(
+            "INSERT INTO custom_probe_latency
+                 (session_id, pair_id, pair_name, count, total_ns, max_ns,
+                  histogram_json, orphan_ends, overwrites, dropped_events)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, 0)",
+            params![
+                session_id,
+                pair_id,
+                format!("syscall_{name}"),
+                count,
+                total_ns,
+                max_ns,
+                serde_json::to_string(&histogram).unwrap(),
+                orphan_ends,
+            ],
+        )
+        .unwrap();
+    }
+
     #[test]
     fn diff_includes_futex_handoffs_custom_jfr_and_c2c() {
         let (mut conn, baseline, candidate) = db();
@@ -915,6 +1274,133 @@ mod tests {
         assert_eq!(report["c2c"]["remote_hitm"]["baseline"], 3.0);
         assert_eq!(report["c2c"]["remote_hitm"]["candidate"], 1.0);
         assert_eq!(report["c2c"]["remote_hitm"]["delta"], -2.0);
+    }
+
+    #[test]
+    fn diff_includes_syscalls_pmu_threads_and_c2c_mappings() {
+        let (mut conn, baseline, candidate) = db();
+        seed_extras(
+            &mut conn,
+            &baseline,
+            json!({
+                "command": "test",
+                "c2c": {"available": true},
+                "pmu": {"available": true, "threads": {
+                    "101": {"cycles": 1000, "instructions": 2000, "llc_misses": 5},
+                    "102": {"cycles": 500, "instructions": 250}
+                }}
+            }),
+            &[],
+            &[
+                mapped_hotspot("/dev/shm/ring", 0, 2, 3),
+                mapped_hotspot("/dev/shm/ring", 64, 1, 4),
+                hotspot(1, 1),
+            ],
+        );
+        seed_extras(
+            &mut conn,
+            &candidate,
+            json!({
+                "command": "test",
+                "c2c": {"available": true},
+                "pmu": {"available": true, "threads": {
+                    "101": {"cycles": 3000, "instructions": 9000, "llc_misses": 10},
+                    "103": {"cycles": 100, "instructions": 300}
+                }}
+            }),
+            &[],
+            &[mapped_hotspot("/dev/shm/ring", 0, 5, 5)],
+        );
+        seed_syscall(
+            &mut conn, &baseline, 1, "futex", 100, 2_000_000, 40_000, 14, 2,
+        );
+        seed_syscall(&mut conn, &baseline, 2, "clock_gettime", 0, 0, 0, 0, 0);
+        seed_syscall(
+            &mut conn, &candidate, 1, "futex", 50, 500_000, 20_000, 12, 0,
+        );
+        seed_syscall(
+            &mut conn,
+            &candidate,
+            3,
+            "sched_yield",
+            7,
+            70_000,
+            12_000,
+            5,
+            0,
+        );
+
+        let report = diff_sessions(&conn, &baseline, &candidate, None, None).unwrap();
+
+        assert_eq!(
+            report["syscalls"]["syscalls"]["futex"]["count"]["delta"],
+            -50.0
+        );
+        assert_eq!(
+            report["syscalls"]["syscalls"]["futex"]["total_ms"]["delta"],
+            -1.5
+        );
+        let baseline_p50 = report["syscalls"]["syscalls"]["futex"]["p50_us"]["baseline"]
+            .as_f64()
+            .unwrap();
+        let candidate_p50 = report["syscalls"]["syscalls"]["futex"]["p50_us"]["candidate"]
+            .as_f64()
+            .unwrap();
+        assert!(
+            baseline_p50 > candidate_p50,
+            "baseline p50 {baseline_p50} should exceed candidate {candidate_p50}"
+        );
+        assert_eq!(
+            report["syscalls"]["syscalls"]["futex"]["orphan_ends"]["delta"],
+            -2.0
+        );
+        assert_eq!(
+            report["syscalls"]["syscalls"]["clock_gettime"]["count"]["baseline"], 0.0,
+            "a configured syscall with no calls is zero, not null"
+        );
+        assert_eq!(
+            report["syscalls"]["syscalls"]["clock_gettime"]["count"]["candidate"],
+            Value::Null,
+            "an unconfigured syscall is null, not zero"
+        );
+        assert_eq!(
+            report["syscalls"]["syscalls"]["sched_yield"]["count"]["baseline"],
+            Value::Null
+        );
+        assert_eq!(
+            report["syscalls"]["syscalls"]["sched_yield"]["count"]["candidate"],
+            7.0
+        );
+
+        assert_eq!(report["pmu"]["threads"]["101"]["cycles"]["delta"], 2000.0);
+        assert_eq!(report["pmu"]["threads"]["101"]["ipc"]["baseline"], 2.0);
+        assert_eq!(report["pmu"]["threads"]["101"]["ipc"]["candidate"], 3.0);
+        assert_eq!(report["pmu"]["threads"]["101"]["ipc"]["delta"], 1.0);
+        assert_eq!(
+            report["pmu"]["threads"]["102"]["cycles"]["candidate"],
+            Value::Null
+        );
+        assert_eq!(
+            report["pmu"]["threads"]["103"]["cycles"]["baseline"],
+            Value::Null
+        );
+        assert_eq!(report["pmu"]["baseline_threads"], json!(2));
+        assert_eq!(report["pmu"]["candidate_threads"], json!(2));
+        assert_eq!(report["pmu"]["threads_truncated"], json!(false));
+
+        assert_eq!(report["c2c"]["mappings_resolved"]["baseline"], 2.0);
+        assert_eq!(report["c2c"]["mappings_resolved"]["candidate"], 1.0);
+        assert_eq!(report["c2c"]["mappings_resolved"]["delta"], -1.0);
+        let mappings = report["c2c"]["baseline_mappings"].as_array().unwrap();
+        assert_eq!(mappings.len(), 1);
+        assert_eq!(mappings[0]["mapping"], "/dev/shm/ring");
+        assert_eq!(mappings[0]["rows"], json!(2));
+        assert_eq!(mappings[0]["local_hitm"], json!(3));
+        assert_eq!(mappings[0]["remote_hitm"], json!(7));
+        assert_eq!(
+            report["c2c"]["mappings_truncated"]["baseline"],
+            json!(false)
+        );
     }
 
     #[test]

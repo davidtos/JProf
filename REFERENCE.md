@@ -209,7 +209,7 @@ MCP tools implemented (SPEC.md §4.5 tools 1–7 plus the direct session-data ex
 | `get_folded_stacks` | `kind` (`cpu`/`off_cpu`/`syscall`/`futex`), optional `thread_filter` (tid or name substring), `frame_prefix`, `min_pct` (default 0.5). Lines retain stored `[inlined]` and `file:line` annotations; response includes total samples and `pruned_pct`. |
 | `query_sql` | One read-only `SELECT`/`WITH`/table-valued `PRAGMA`; writes/DDL and multi-statement SQL are rejected before execution; 200-row cap and 2 s progress-handler timeout. |
 | `get_uring_outliers` | Paged slowest latency-gated `io_uring` completions (`limit` 1..=2000 default 200, optional `offset`, `next_offset`) with opcode, latency, io-wq flag, stitched block latency (`null` when unstitched, never zero), `user_data`, `res`, the symbolized submission stack, plus the full-DB `stack_aggregate` and `block_stitch`. |
-| `diff_sessions` | Baseline vs candidate KPI deltas (CPU, off-CPU, uring p50/p99, io-wq fallbacks, IPC) and top positive/negative differential folded stacks (percentage-share based). Additive blocks compare futex waits/time, handoff latency (all/cross-process), JFR custom-event counts, custom-pair residence, and c2c HITM; missing channels are `null`. |
+| `diff_sessions` | Baseline vs candidate KPI deltas (CPU, off-CPU, uring p50/p99, io-wq fallbacks, IPC) and top positive/negative differential folded stacks (percentage-share based). Additive blocks compare futex waits/time, handoff latency (all/cross-process), syscall count/total/p50/p99/max per configured preset, per-thread PMU cycles/instructions/IPC, JFR custom-event counts, custom-pair residence, and c2c HITM plus resolved mapping summaries; missing channels are `null`. |
 | `list_sessions` | Bounded page of persisted sessions (newest first; `limit` 1..=200 default 50, `offset`, optional case-insensitive `label` substring). Each row has id/pid/label/start/end/wall/duration/`dropped_events`, `config_json` target pids, per-kind folded-stack row+sample totals, and PMU/JFR/c2c presence (`pmu_present`, `jfr_present`, `c2c_present`) with availability when recorded. |
 | `get_session_details` | One comprehensive bounded document: session row, `config_json`, `env_snapshot`, per-kind folded totals, recent PSI samples+summary, PMU row/availability, JFR summary incl. `execution_samples.top_methods`/`top_stacks`, top handoffs, io_uring histogram summary + full-DB outlier stack aggregate + block-stitch diagnostics, c2c availability/top hotspots, and the method count (not the method list). Embedded caps are echoed in `limits`. |
 | `get_pmu` | Persisted PMU aggregate counters/IPC plus real per-thread `threads`/`top_threads`, `available` and a concrete `reason`; unavailable counters stay explicit `null`. |
@@ -1318,7 +1318,7 @@ No breakpoint or capture failures were reported (`capture failures=0`,
 ### Differential report blocks
 
 `diff_sessions` / `jprof diff` keeps the existing `kpis` and `stacks` shape and
-adds four blocks:
+adds six blocks:
 
 - `futex`: `waits` and `total_ms` Kpi deltas from
   `sessions.config_json.futex`; `null` when futex tracking was disabled or
@@ -1326,13 +1326,28 @@ adds four blocks:
 - `handoffs`: `all` and `cross_process` scheduler handoff aggregates
   (`task_pairs`, `hops`, `p50_us`, `p99_us`, `max_us`), plus raw baseline and
   candidate aggregates. Cross-process excludes JVM-internal task pairs.
+- `syscalls`: one row per configured `syscall_<name>` preset with `count`,
+  `total_ms`, `p50_us`, `p99_us`, `max_us`, `orphan_ends`, `overwrites` and
+  `dropped_events`. The collector records a zeroed latency row for every
+  configured preset, so a `null` side means "not configured in that session"
+  and `0` means "configured, no completed call". `baseline_configured` /
+  `candidate_configured` list the preset names. Latency is enter→exit
+  residence, not queue time.
+- `pmu`: per-thread `cycles`, `instructions`, `ipc` and `llc_misses` deltas for
+  the top threads by cycles (at most 32), from
+  `sessions.config_json.pmu.threads`. A thread missing from one session is
+  `null`, never zero; `threads_truncated` says whether the list was cut.
 - `jfr.custom_events`: total event counts and per-event-type counts. A type
   absent from one session is compared as zero.
 - `jfr.custom_pairs`: per configured pair name: `matched`, `p50_us`, `p99_us`,
   `max_us`, `unmatched_starts`, `unmatched_ends`, `inflight_overflow`. Latency
   is `null` when the pair is absent from a session; counts compare against zero.
-- `c2c`: `rows`, `local_hitm`, `remote_hitm`, with availability flags. `null`
-  means perf c2c was unavailable, not zero HITM.
+- `c2c`: `rows`, `local_hitm`, `remote_hitm`, `mappings_resolved` and
+  availability flags. `null` means perf c2c was unavailable, not zero HITM.
+  `baseline_mappings` / `candidate_mappings` list up to 16 resolved
+  `/proc/<pid>/maps` paths with row and HITM sums per session; they are listed
+  per side rather than compared because an unresolved row (process exited or
+  non-user address) is not an idle mapping.
 
 Every new block carries a short `note` describing its measurement. The
 differential stack selection and `kind`/`min_delta_pct` behavior are unchanged.

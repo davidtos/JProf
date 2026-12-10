@@ -174,7 +174,7 @@ aggregates, c2c, and method count.
 | PSI pressure | `get_psi` |
 | Method metadata | `get_methods` |
 | Cache-line contention | `get_c2c_hotspots`, `capture_c2c` |
-| Compare two runs | `diff_sessions` (CPU, off-CPU, futex, handoffs, custom JFR pairs, c2c) |
+| Compare two runs | `diff_sessions` (CPU, off-CPU, futex, handoffs, syscalls, per-thread PMU, custom JFR pairs, c2c + mappings) |
 | Raw table access | `query_sql` (read-only, 200 rows, 2 s) |
 
 ## 7. Interpret
