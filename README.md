@@ -44,10 +44,10 @@ The full development log, measurement evidence and design notes are in
 | io_uring latency | submit/queue-async/complete tracepoints, in-kernel log2 histograms |
 | Block I/O latency | `block_rq_issue` / `block_rq_complete` stitching |
 | PSI | `/proc/pressure/{cpu,memory,io}` deltas |
-| PMU / IPC | real `perf_event_open` cycles, instructions, branch misses, LLC where supported; aggregate and per-thread views |
+| PMU / IPC | real `perf_event_open` cycles, instructions, branch misses, LLC and dTLB loads/misses where supported; aggregate and per-thread views, with one global unavailability reason per counter |
 | OS CPU accounting | per-thread `/proc` `utime`/`stime` and voluntary/involuntary context-switch deltas around the window (`get_cpu_accounting`) |
 | JFR | bounded `jcmd` sidecar: GC, safepoints, heap memory/GC summary, old-object leak suspects, execution samples, allocation samples, monitor contention, virtual-thread pinning, JEP 520 timing, generic custom-event aggregates, configurable start/end pairing |
-| Cache-line contention | bounded `perf c2c` capture (PEBS/IBS/SPE where available); JIT code addresses mapped to Java methods; cacheline addresses resolved to `/proc/<pid>/maps` path/offset when possible |
+| Cache-line contention | bounded `perf c2c` capture (PEBS/IBS/SPE where available), optionally repeated (1..=5 runs) for HITM/s, run-to-run spread and per-mapping consistency; JIT code addresses mapped to Java methods; cacheline addresses resolved to `/proc/<pid>/maps` path/offset and grouped by backing mapping (ring shared memory / JVM heap / native library) even when Java mapping is unavailable |
 | Custom probes | declarative uprobe/uretprobe, kprobe/kretprobe, tracepoint/raw tracepoint and USDT, with args, filters, stacks, arg histograms and latency pairs |
 | Syscall profile | built-in presets for `futex`, `clock_gettime`, `sched_yield`, `madvise`, etc.; per-syscall count/latency histogram and slow outliers |
 | Multi-process handoff | producer wakeup → consumer switch latency |
@@ -129,11 +129,11 @@ Download the prebuilt bundle from
 
 ```sh
 # Public repository:
-curl -fLO https://github.com/davidtos/JProf/releases/download/v0.6.0/jprof-0.6.0-x86_64-linux.tar.gz
-curl -fLO https://github.com/davidtos/JProf/releases/download/v0.6.0/jprof-0.6.0-x86_64-linux.tar.gz.sha256
+curl -fLO https://github.com/davidtos/JProf/releases/download/v0.7.0/jprof-0.7.0-x86_64-linux.tar.gz
+curl -fLO https://github.com/davidtos/JProf/releases/download/v0.7.0/jprof-0.7.0-x86_64-linux.tar.gz.sha256
 
 # Private repository (after `gh auth login`):
-gh release download v0.6.0 -R davidtos/JProf --pattern 'jprof-0.6.0-*'
+gh release download v0.7.0 -R davidtos/JProf --pattern 'jprof-0.7.0-*'
 ```
 
 Or build one on the development machine:
@@ -146,12 +146,12 @@ bash scripts/package-release.sh    # dist/jprof-<version>-<arch>-linux.tar.gz
 Copy it to the benchmark host:
 
 ```sh
-scp dist/jprof-0.6.0-x86_64-linux.tar.gz bench-host:
+scp dist/jprof-0.7.0-x86_64-linux.tar.gz bench-host:
 ssh bench-host
 
-sha256sum -c jprof-0.6.0-x86_64-linux.tar.gz.sha256
-tar xzf jprof-0.6.0-x86_64-linux.tar.gz
-cd jprof-0.6.0-x86_64-linux
+sha256sum -c jprof-0.7.0-x86_64-linux.tar.gz.sha256
+tar xzf jprof-0.7.0-x86_64-linux.tar.gz
+cd jprof-0.7.0-x86_64-linux
 bash scripts/host-preflight.sh
 sudo ./install.sh --service-user "$USER"
 ```
@@ -498,7 +498,9 @@ Inspect:
   inline Java/BCI annotations and bounds-check / barrier / safepoint counts
 - `get_uring_outliers(session_id, limit?, offset?)`
 - `get_outlier_stacks(session_id, limit?)`
-- `get_c2c_hotspots(session_id, limit?)`
+- `get_c2c_hotspots(session_id, limit?)` — hotspots plus `mapping_groups`
+  (ring shared memory / heap / library with offsets) and a `java_mapping`
+  warning when the JVMTI `.jitbin` could not attribute code addresses
 - `query_sql(session_id, sql)` — read-only single SELECT/WITH, max 200 rows
 
 Session data is bounded and paged so a 100k-outlier run can be explored without
@@ -515,7 +517,8 @@ returning megabytes per call.
 - `dropped_events` counts lost records only. Missing stacks are tracked
   separately.
 - `NULL` means unavailable or unstitched, never zero:
-  - `llc_misses=NULL` on AMD (no per-thread LLC event);
+  - `llc_misses` and/or dTLB counters `NULL` on hosts/kernels that do not
+    expose them; read `unavailable_counters` once instead of per thread;
   - `block_latency_ns=NULL` when the block request was issued by an io-wq or
     filesystem kworker and cannot be linked to the io_uring request;
   - `available:false` with a `reason` when PMU/c2c/JFR cannot run.
@@ -640,7 +643,7 @@ worker tids with 359/325 local+remote HITM.
 | `socket permission denied` | user in `jprof` group; re-login/new SSH session |
 | `jcmd not found` / JFR unavailable | set `JAVA_HOME`/`JPROF_JCMD` for the daemon; daemon user must match JVM user |
 | no Java frames / `[unknown]` | start with `-XX:+PreserveFramePointer -XX:+UnlockDiagnosticVMOptions -XX:+DebugNonSafepoints -agentpath:...`; add `break=` for FFM |
-| `llc_misses=NULL` | AMD limitation; use c2c |
+| `llc_misses=NULL` | host/kernel limitation; read `get_pmu.unavailable_counters` once; use c2c |
 | `block_latency_ns=NULL` | block issue occurred in a kworker/btrfs; documented limit |
 | `perf c2c unavailable` | CPU/VM lacks PEBS/IBS/SPE; read the reason |
 | `GLIBC_2.34 not found` | bundle too new for host; rebuild on host or use an older-glibc build |

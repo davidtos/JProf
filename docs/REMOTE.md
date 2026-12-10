@@ -11,11 +11,11 @@ Prebuilt bundles are published on the
 
 ```sh
 # Public repository:
-curl -fLO https://github.com/davidtos/JProf/releases/latest/download/jprof-0.6.0-x86_64-linux.tar.gz
-curl -fLO https://github.com/davidtos/JProf/releases/latest/download/jprof-0.6.0-x86_64-linux.tar.gz.sha256
+curl -fLO https://github.com/davidtos/JProf/releases/latest/download/jprof-0.7.0-x86_64-linux.tar.gz
+curl -fLO https://github.com/davidtos/JProf/releases/latest/download/jprof-0.7.0-x86_64-linux.tar.gz.sha256
 
 # Private repository (after `gh auth login`):
-gh release download v0.6.0 -R davidtos/JProf --pattern 'jprof-0.6.0-*'
+gh release download v0.7.0 -R davidtos/JProf --pattern 'jprof-0.7.0-*'
 ```
 
 To build one from source, use the portable build (Debian bookworm, glibc 2.34
@@ -25,8 +25,8 @@ Fedora 36+ and RHEL 9:
 ```sh
 bash scripts/build-portable.sh
 bash scripts/package-release.sh
-# dist/jprof-0.6.0-x86_64-linux.tar.gz
-# dist/jprof-0.6.0-x86_64-linux.tar.gz.sha256
+# dist/jprof-0.7.0-x86_64-linux.tar.gz
+# dist/jprof-0.7.0-x86_64-linux.tar.gz.sha256
 ```
 
 `package-release.sh` prefers `target-bookworm/release/jprof` when it exists and
@@ -60,11 +60,11 @@ sudo apt-get install libelf1 zlib1g libzstd1 linux-perf
 ## 2. Install on the benchmark host
 
 ```sh
-scp dist/jprof-0.6.0-x86_64-linux.tar.gz bench-host:
+scp dist/jprof-0.7.0-x86_64-linux.tar.gz bench-host:
 ssh bench-host
-sha256sum -c jprof-0.6.0-x86_64-linux.tar.gz.sha256
-tar xzf jprof-0.6.0-x86_64-linux.tar.gz
-cd jprof-0.6.0-x86_64-linux
+sha256sum -c jprof-0.7.0-x86_64-linux.tar.gz.sha256
+tar xzf jprof-0.7.0-x86_64-linux.tar.gz
+cd jprof-0.7.0-x86_64-linux
 bash scripts/host-preflight.sh
 sudo ./install.sh --service-user "$USER"
 ```
