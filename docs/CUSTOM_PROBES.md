@@ -222,6 +222,7 @@ probe counts, pair percentiles and a few outlier previews.
 ## Verification gate
 
 `scripts/custom-probe-gate.sh` boots a root QEMU guest and checks a real
-uprobe latency pair, an argument histogram, a kprobe, a typed tracepoint, a
-raw tracepoint and a JDK `hotspot:gc__begin` USDT probe.  It fails if any kind
-produces no events or the latency pair has no completions.
+uprobe latency pair, an argument histogram, a kprobe, a kretprobe, a uretprobe,
+a typed tracepoint, a raw tracepoint and a JDK `hotspot:gc__begin` USDT probe,
+plus MCP configure/capture/query.  It fails if any kind produces no events or
+the latency pair has no completions.

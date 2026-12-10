@@ -617,5 +617,5 @@ and application-level IPC markers are not part of this release; see
 A post-Phase-4 declarative custom-probe layer is included: uprobe/uretprobe,
 kprobe/kretprobe, tracepoint/raw tracepoint and USDT probes with typed args,
 filters, stacks, argument histograms and start/end latency pairs.  The live
-root-VM gate (`scripts/custom-probe-gate.sh`) verifies all six kinds, a ring
+root-VM gate (`scripts/custom-probe-gate.sh`) verifies all seven kinds, a ring
 latency pair, histograms/outliers, and MCP configure/capture/query.

@@ -27,7 +27,14 @@
       "role": "start",
       "key": "seq",
       "threshold_ns": 50000
-    }
+    },
+    "filters": [
+      {
+        "arg": "seq",
+        "op": "ge",
+        "value": 1
+      }
+    ]
   },
   {
     "name": "ring_dequeue",
@@ -82,6 +89,32 @@
         "name": "full",
         "index": 0,
         "kind": "u8"
+      }
+    ]
+  },
+  {
+    "name": "ring_enqueue_ret",
+    "kind": "uretprobe",
+    "binary": "/opt/jprof/custom-ring-bench",
+    "symbol": "ring_enqueue",
+    "args": [
+      {
+        "name": "ret",
+        "source": "ret",
+        "kind": "i32"
+      }
+    ],
+    "sample_period": 2
+  },
+  {
+    "name": "getpid_kretprobe",
+    "kind": "kretprobe",
+    "symbol": "__x64_sys_getpid",
+    "args": [
+      {
+        "name": "ret",
+        "source": "ret",
+        "kind": "i64"
       }
     ]
   }

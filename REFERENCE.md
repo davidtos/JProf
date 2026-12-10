@@ -517,10 +517,10 @@ The built-in probe set is extended by `crates/jprof-common/src/custom_probe.rs`,
   `custom_probe_outliers` tables; five MCP query tools plus a `custom_probes`
   array on `configure_probes`.
 - **Live gate:** `scripts/custom-probe-gate.sh` boots a root QEMU guest and
-  verifies a real uprobe latency pair, argument histogram, kprobe, typed
-  tracepoint, raw tracepoint, JDK `hotspot:gc__begin` USDT probe, and MCP
-  configure/capture/query.  Last observed: `CUSTOM-PROBE-GATE: PASS`, with 6
-  probes and thousands of pair completions.
+  verifies a real uprobe latency pair, argument histogram, kprobe, kretprobe,
+  uretprobe, typed tracepoint, raw tracepoint, JDK `hotspot:gc__begin` USDT
+  probe, and MCP configure/capture/query.  Last observed:
+  `CUSTOM-PROBE-GATE: PASS`, with 8 probes and thousands of pair completions.
 
 ## Phase 4: hardware PMU, futex contention, JFR
 
