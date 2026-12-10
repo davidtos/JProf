@@ -18,12 +18,12 @@ The normative data contracts remain in [SPEC.md](../SPEC.md).
 
 | Workload | Works today | Not implemented |
 |---|---|---|
-| JVM / Java | JVMTI CPU/off-CPU stacks with `[inlined]` frames, futex, JFR, PMU, c2c, io_uring submission attribution | — |
+| JVM / Java | JVMTI CPU/off-CPU stacks with `[inlined]` frames, futex, JFR, generic custom JFR events, PMU, c2c, io_uring submission attribution | — |
 | io_uring | submit → complete latency, async-work flag, in-kernel histograms, latency-gated outliers, block-I/O stitching | block latency for requests issued by io-wq/filesystem kworkers |
 | Generic native process | CPU/off-CPU stacks, PMU/IPC, cache-line contention, scheduler handoff | application-level latency unless the app exposes markers |
 | DPDK | CPU stacks for EAL/PMD threads, PMU/IPC, c2c ring-buffer false sharing | per-packet/burst/queue latency, descriptor and drop counters, PMD/NIC tracepoints |
 | AF_XDP | CPU/off-CPU stacks, PMU, c2c, scheduler handoff when the consumer blocks | `xsk_*`/XDP/NAPI latency, per-packet queue latency, busy-poll handoff |
-| IPC ring / channel between two apps | up to 16 PIDs on one timeline, producer wakeup → consumer switch latency, c2c shared-memory rings | application enqueue/dequeue or per-message latency, ring occupancy, queue depth, backpressure |
+| IPC ring / channel between two apps | up to 16 PIDs on one timeline, producer wakeup → consumer switch latency, c2c shared-memory rings, generic custom JFR event aggregates | automatic enqueue/dequeue pairing, per-message latency, ring occupancy, queue depth, backpressure |
 
 PMU and `perf c2c` are host-dependent. In a VM they often return
 `available:false` with a reason; jprof does not substitute zero.
@@ -144,7 +144,7 @@ for ring-buffer throughput than scheduler handoff.
 ### Ring between two applications
 
 For a shared-memory SPSC/MPSC ring between two apps, the current release gives
-you three independent views:
+you five independent views:
 
 1. **CPU/off-CPU stacks for both apps** — the producer's enqueue path, the
    consumer's dequeue path, and any spin/wait loop. Run with repeated `--pid`
@@ -155,6 +155,15 @@ you three independent views:
 3. **Producer wakeup → consumer switch** — only if the consumer actually
    sleeps and is woken (futex, eventfd, pipe, socket, condvar). It measures
    scheduler handoff latency, not ring residence time.
+4. **Generic custom JFR event aggregates** — if the Java application emits its
+   own enqueue/dequeue/occupancy events, `jfr_events` captures them and
+   `get_jfr.custom_events` reports counts, field types, bounded top values and
+   integer ranges.
+5. **Configurable start/end pairing** — `jfr_pairs` / `--jfr-pair-spec` names
+   start/end event types, key fields and an optional timestamp field.
+   `get_jfr.custom_pairs` reports matched residence latency, p50/p99, unmatched
+   starts/ends and slow outliers. The application still owns the event schema
+   and must emit comparable timestamps.
 
 ```sh
 jprof record --pid "$PRODUCER" --pid "$CONSUMER" --duration 10 \
@@ -167,6 +176,43 @@ A lock-free ring with both sides busy-spinning will produce **zero**
 `get_handoffs` rows. That is expected: no `sched_wakeup`/`sched_switch` pair
 exists. It does not mean the capture failed.
 
+#### Validated on a bare-metal SPSC ring (IpcRing)
+
+The Java FFM ring project `IpcRing` was used to validate this path end to end
+on an AMD Ryzen 3 4300U (`systemd-detect-virt=none`). The host capture needs
+the normal three capabilities; with local file capabilities on the debug
+binary, both `jprof record` and `jprof c2c` work:
+
+```sh
+sudo setcap cap_bpf,cap_perfmon,cap_sys_ptrace+ep /path/to/jprof
+jprof record --pids "$PRODUCER,$CONSUMER" --duration 10 \
+  --db /tmp/jprof-ring.db --label ring --jfr
+# SID is the "session:" id printed by record; attaching c2c keeps one session.
+jprof c2c --session "$SID" --db /tmp/jprof-ring.db --duration 3
+```
+
+What the capture actually showed:
+
+- **PMU** — `available=true`, IPC ~0.30; `llc_misses=null` because the AMD
+  per-thread LLC event is unavailable. That is a documented limitation, not a
+  zero.
+- **Handoffs** — the cross-process pair had 95 wakeup→switch hops over an 8 s
+  window, p50 ~14 us, but p99 ~4.4 ms. With that few samples the p99 is a
+  couple of scheduler outliers, not a stable tail; do not report it as ring
+  latency.
+- **c2c** — 6 hotspot rows, 5/6 resolved to Java frames through the JVMTI JIT
+  log; kernel rows correctly stayed unmapped. The signal was only 6 HITM, so
+  it is evidence of where accesses happen, not a false-sharing verdict.
+- **Off-CPU** — a parked consumer was 96.9% `Futex.wait`; a busy-spinning
+  consumer has no handoff rows by design.
+- **JFR** — the producer can dominate the execution-sample population (872 of
+  874 samples in one host run), so a parked consumer may have only 1–2 samples.
+  Use a longer capture or the guest/stack capture for consumer Java
+  attribution; do not read the producer's percentages as consumer cost.
+
+The corresponding implementation handoff is in the sibling project at
+`IpcRing/AGENT-HANDOFF.md`, and the raw evidence is in `IpcRing/findings.md`.
+
 What is still missing for rings:
 
 - enqueue/dequeue timestamps and per-message ring residence time,
@@ -177,9 +223,22 @@ What is still missing for rings:
 Measuring those requires application markers at enqueue/dequeue (USDT, or
 stable noinline functions for uprobes) plus a correlation key such as a
 sequence number or ring slot. jprof does not currently define that marker ABI.
-For a Java ring library, the same information needs either a JFR custom event
-or a JVMTI/native marker; jprof's current JFR support does not ingest custom
-application events.
+
+For a Java ring library, the raw material is now available: `jfr_events` /
+`--jfr-event` captures arbitrary application JFR event types and exposes a
+schema-free aggregate under `get_jfr.custom_events` (count, field types,
+bounded scalar top values, integer min/max/sum).  `jfr_pairs` /
+`--jfr-pair-spec` then pairs a configured start event with a configured end
+event by arbitrary key fields (for example queue and sequence) and reports
+matched residence latency, p50/p99, unmatched starts/ends and slow outliers
+under `get_jfr.custom_pairs`.
+
+What is still missing is a canonical marker ABI: jprof does not define the
+event names or field names, does not compute occupancy/backpressure, and does
+not retain every per-message pair.  The application must emit the events and
+choose comparable timestamps; the profiler supplies the bounded correlation
+and aggregation.  Per-message JFR at millions/s remains too expensive; sample
+or threshold on the application side.
 
 ## Instructions per cycle (also abbreviated IPC)
 

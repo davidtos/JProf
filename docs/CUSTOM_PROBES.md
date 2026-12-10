@@ -10,6 +10,15 @@ CPU/off-CPU, PMU, c2c) is not enough: a ring between two applications, a native
 function, a kernel symbol, a tracepoint, a JDK USDT probe, or an
 entry-to-exit latency pair.
 
+## Built-in syscall presets
+
+`jprof record --syscall futex --syscall clock_gettime ...` (or
+`configure_probes(syscalls:[...])`) materializes thread-scoped
+`syscalls:sys_enter_<name>` / `sys_exit_<name>` pairs using this custom-probe
+layer.  No BPF is supplied by the client.  The presets are capped at 16 syscalls,
+share the 32-probe budget, and stack capture is opt-in with `syscall_stacks`.
+Read them with `get_syscalls`; the pair names are `syscall_<name>`.
+
 ## Supported probe kinds
 
 | `kind` | Target fields | Argument source |

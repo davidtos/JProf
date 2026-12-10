@@ -51,7 +51,7 @@ If `/run` is not writable, use any writable socket path and pass the same
 connect; `jprof mcp` itself needs no capabilities. The MCP client launches
 `jprof mcp` as a stdio server and speaks newline-delimited JSON-RPC 2.0.
 
-## Tools (22)
+## Tools (23)
 
 Capture:
 - `configure_probes(pid?|pids?|pgid?, sample_hz?, tids?, enable_offcpu?, enable_uring?, enable_block_io?, enable_futex?, uring_min_latency_us?)`
@@ -64,9 +64,10 @@ Inspect:
 - `get_session_details(session_id)` — best first call; includes env, PMU, JFR,
   folded totals, PSI, handoffs, io_uring summary/outliers, c2c, method count.
 - `get_overview`, `get_folded_stacks(kind, thread_filter?, frame_prefix?, min_pct?)`
-- `get_pmu`, `get_jfr`, `get_handoffs`, `get_psi`, `get_methods`
-  (`get_jfr` now includes `execution_samples`, `allocation_samples`,
-  `monitor_enter` and `virtual_thread_pinned`)
+- `get_pmu`, `get_jfr`, `get_handoffs`, `get_syscalls`, `get_psi`, `get_methods`
+  (`get_jfr` includes `execution_samples`, `allocation_samples`,
+  `monitor_enter`, `virtual_thread_pinned`, `heap`, `custom_events` and
+  `custom_pairs`)
 - `get_custom_probes`, `get_custom_probe_stacks`, `get_custom_probe_histograms`,
   `get_custom_probe_latency`, `get_custom_probe_outliers`
 - `get_uring_outliers(limit?, offset?)`, `get_outlier_stacks`
@@ -106,8 +107,11 @@ Inspect:
 4. `get_outlier_stacks` / `get_uring_outliers` for slow I/O; check
    `submit_stack_source` and `submit_stack_sources` (BPF vs JVMTI entry).
 5. `get_jfr` for Java self/inclusive methods, execution stacks, allocation
-   sites, monitor contention and virtual-thread pinning when the native stack
-   is incomplete. `available:false` on a channel is a real answer with a reason.
+   sites, monitor contention, virtual-thread pinning, heap/live-memory and
+   old-object leak suspects, generic `custom_events` from
+   `jfr_events`/`--jfr-event`, and configurable `custom_pairs` from
+   `jfr_pairs`/`--jfr-pair-spec` when the native stack is incomplete.
+   `available:false` on a channel is a real answer with a reason.
 6. `get_pmu`, `get_handoffs`, `get_psi` for hardware/IPC/IPC-handoff/PSI data.
 7. `query_sql` only when no typed tool exposes the field you need.
 

@@ -275,8 +275,9 @@ Expose these exact tools (Phase 2 implements tools 1–5; Phase 3 adds 6–7; Ph
    - Read-only SQLite query against the session DB (enforced `LIMIT 200`, read-only connection).
 6. `get_uring_outliers(session_id, limit?)` *(Phase 3)*
    - Returns top N slowest stitched `io_uring` ops with `opcode`, `latency_us`, `went_async_wq`, `block_latency_us`, `user_data`, and `submit_stack_text`.
-7. `diff_sessions(baseline_id, candidate_id, kind?, min_delta_pct?)` *(Phase 3)*
+7. `diff_sessions(baseline_id, candidate_id, kind?, min_delta_pct?)` *(Phase 3; extended post-Phase 4)*
    - Returns structured KPI deltas (CPU, off-CPU, `io_uring` p50/p99, `io-wq` fallbacks, IPC) and top positive/negative differential folded stacks.
+   - Additive blocks compare `futex` waits/time, scheduler `handoffs` (all and cross-process), JFR `custom_events`/`custom_pairs`, and c2c HITM rows. Missing channels are `null`, never fabricated zero.
 
 ---
 
@@ -377,7 +378,7 @@ Expose these exact tools (Phase 2 implements tools 1–5; Phase 3 adds 6–7; Ph
 **Deliverables:**
 - `jprof-common::c2c`: structured `C2cAvailability { available, reason, vendor, virtualization, perf_path, perf_event_paranoid, events, probe_* }`; detects `perf`, `perf c2c` support (bounded `perf c2c record -e list`), CPU vendor (Intel PEBS / AMD IBS / Arm SPE), virtualization (`systemd-detect-virt` + hypervisor flag), `perf_event_paranoid`, and PMU access via a bounded `perf c2c record -- true` + `perf c2c report --stats` probe. Never fabricates HITM/PMU counters.
 - Bounded `perf c2c` capture (`duration_sec` 1..=10, hard process-group timeout, self-cleaning private temp dir) and a parser for the real `perf c2c report --stdio --no-source -c pid,tid,iaddr,dso` format (exact cacheline table + Pareto attribution).
-- SQLite `c2c_hotspots(session_id, cacheline, pid, tid, symbol, module, code_addr, java_method, local_hitm, remote_hitm, loads, stores, source)` with index; `code_addr` is the Pareto `Code address`, `java_method` is resolved from the JVMTI JIT log when available. Availability/reason and `java_methods_mapped` are stored in `sessions.config_json.c2c`; existing DBs auto-upgrade via `CREATE TABLE IF NOT EXISTS` plus idempotent `ALTER TABLE` columns.
+- SQLite `c2c_hotspots(session_id, cacheline, pid, tid, symbol, module, code_addr, java_method, local_hitm, remote_hitm, loads, stores, source, mapping, mapping_offset)` with index; `code_addr` is the Pareto `Code address`, `java_method` is resolved from the JVMTI JIT log when available, and `mapping`/`mapping_offset` are a best-effort `/proc/<pid>/maps` resolution of the cacheline at capture time. Availability/reason and `java_methods_mapped` are stored in `sessions.config_json.c2c`; existing DBs auto-upgrade via `CREATE TABLE IF NOT EXISTS` plus idempotent `ALTER TABLE` columns.
 - Daemon/MCP tools `capture_c2c(session_id?, pid?/pids?/pgid?, duration_sec?)` and `get_c2c_hotspots(session_id, limit?)`; `get_overview` includes the c2c availability/reason and top hotspots.
 - `capture_window(auto_c2c=?, c2c_duration_sec=?, c2c_ipc_max=?, c2c_llc_misses_per_instruction_min=?)`: after a window, trigger a short c2c capture only if a `pmu_windows` row exists and `IPC < c2c_ipc_max` (default 1.0) and `LLC misses/instruction > c2c_llc_misses_per_instruction_min` (default 0.02). Without Phase 4 PMU data it skips with an explicit reason.
 - CLI `jprof c2c --pid/--pids/--pgid --db --duration [--session] [--json]`.
@@ -393,6 +394,8 @@ Expose these exact tools (Phase 2 implements tools 1–5; Phase 3 adds 6–7; Ph
 **Deliverables:**
 - `perf_event_open` PMU counter collection (cycles, instructions, LLC misses, branch misses, computed IPC) per capture window, with graceful fallback (`null` fields) if running in a VM without PMU access.
 - `crates/jprof-bpf/src/bpf/locks.bpf.c` tracking `futex` wait durations aggregated with user stacks (stored as `kind = 'futex'` in `folded_stacks`).
+- Hardware PMU counters are collected per thread; `pmu_windows` keeps the aggregate and `sessions.config_json.pmu.threads`/`top_threads` expose the per-tid split.  No tid column is added to `pmu_windows`.
+- Built-in syscall latency presets (`--syscall` / `configure_probes(syscalls:[...])`) materialize thread-scoped `syscalls:sys_enter_<name>` / `sys_exit_<name>` custom-probe pairs; `get_syscalls` reports count/total/avg/p50/p99/max and bounded outliers.  Only actual syscalls are visible (vDSO paths are not).
 - Optional JFR sidecar collection via `jcmd <pid> JFR.start`/`JFR.dump` for `jdk.GCPhasePause`, `jdk.SafepointBegin`/`SafepointEnd`, `jdk.ExecutionSample`, and (if target JDK >= 25) guarded on-demand JEP 520 method timing capped at max 5 methods per capture.  The Java-depth extension adds `jdk.ObjectAllocationSample`, `jdk.JavaMonitorEnter` and `jdk.VirtualThreadPinned` under the same bounded sidecar.
 
 **Verification Gate (must pass before stopping):**
@@ -415,10 +418,140 @@ Expose these exact tools (Phase 2 implements tools 1–5; Phase 3 adds 6–7; Ph
 - `virtual_thread_pinned`: `available`, `reason`, `event_count`,
   `total_ns`/`max_ns`, `reasons`, `blocking_operations`, `top_carriers`,
   `top_stacks`, `top_threads`, echoed `threshold`, and diagnostics.
+- `heap`: `available`, `reason`, `max_heap_bytes`/`min_heap_bytes`/
+  `initial_heap_bytes`, `memory_usage` (samples, last used/committed/max,
+  used min/max), `gc_summary` (events, last before/after, after-GC min/max),
+  bounded `memory_series`/`gc_series` timelines (up to 256 points each,
+  `series_truncated` when older points were dropped), and `old_object_samples`
+  (`available`, reason, event count, truncation,
+  top 20 by shallow `object_size` with class, array elements, age, allocation
+  time, `last_known_heap_usage`, allocation stack and stack truncation).
+  `object_size` is shallow size, not retained size; no heap dump is forced.
 
 Every channel reports `available:false` with a concrete reason when no event
 was parsed; zero is a real observation only when the event count is zero, and
 no pause, allocation weight, contention or pinning duration is synthesized.
+
+### Post-Phase-4 custom JFR event contract
+
+`capture_window(..., jfr_events:[...])` / `record --jfr-event NAME` accepts up
+to 16 exact application JFR event names.  No application-specific event or
+field name is built into jprof; the caller chooses the types and the target JVM
+must load/register its event class before `JFR.start`.
+
+`sessions.config_json.jfr` (and `get_jfr`) additionally exposes:
+
+```json
+"custom_events": {
+  "available": true,
+  "reason": "parsed 3145 custom JFR event(s) for 2 requested type(s) from 1 JVM(s)",
+  "requested": ["com.example.QueueEnqueue", "com.example.QueueDequeue"],
+  "max_event_types": 16,
+  "max_events_per_type": 20000,
+  "max_fields_per_type": 64,
+  "max_top_values_per_field": 10,
+  "note": "top_values is a bounded first-seen sample, not a guaranteed global top N",
+  "event_types": {
+    "com.example.QueueEnqueue": {
+      "event_count": 3145,
+      "events_truncated": false,
+      "fields_truncated": false,
+      "fields": {
+        "queue": {
+          "observed": 3145, "nulls": 0, "types": {"string": 3145},
+          "top_values": [{"value": "ring-0", "count": 3145}],
+          "other_values": 0, "values_truncated": false,
+          "numeric": {"count": 0, "min": null, "max": null, "sum": 0}
+        }
+      }
+    }
+  }
+}
+```
+
+The contract is deliberately bounded and lossy:
+
+- at most 16 requested event types, 20,000 parsed events per type, 64 fields
+  per type and 10 retained scalar values per field;
+- `top_values` is a bounded first-seen sample, not a guarantee of the true
+  global top N; `values_truncated`/`other_values` report what was dropped;
+- object/array fields contribute type counts, and conventional JFR object
+  labels (`javaName`/`osName`/`name`) are used for scalar top values; full
+  nested values and stack traces are not persisted;
+- `events_truncated`/`fields_truncated` are explicit; a bounded aggregate must
+  never be presented as a complete event census.
+
+Custom events are printed with `jfr print --stack-depth 0` in a separate
+command from the standard channels.  A custom-print failure marks only
+`custom_events.available=false` with the exact reason; it does not discard the
+GC/safepoint/execution data.  The class must be registered before `JFR.start`;
+an unregistered type is accepted by `JFR.start` but produces zero events, which
+is reported rather than treated as an error.
+
+### Post-Phase-4 custom JFR pairing contract
+
+`capture_window(..., jfr_pairs:[...])` / `record --jfr-pair-spec FILE` accepts
+up to 8 generic recipes.  A recipe selects `start_event`, `end_event`, 1..=4
+scalar `key_fields`, and an optional `timestamp_field`.  The start/end event
+types are added to the custom-event capture automatically.
+
+`sessions.config_json.jfr.custom_pairs` (and `get_jfr.custom_pairs`) exposes:
+
+```json
+"custom_pairs": {
+  "available": true,
+  "reason": "matched 1094 custom JFR pair(s) ...",
+  "requested": [{"name":"ring","start_event":"...","end_event":"...",
+                 "key_fields":["queue","seq"],"timestamp_field":null}],
+  "max_pairs": 8,
+  "max_key_fields": 4,
+  "max_inflight_per_pair": 10000,
+  "max_outliers_per_pair": 10,
+  "pairs": {
+    "ring": {
+      "start_event": "com.example.QueueEnqueue",
+      "end_event": "com.example.QueueDequeue",
+      "matched": 1094,
+      "unmatched_starts": 1,
+      "unmatched_ends": 0,
+      "negative_latency": 0,
+      "missing_key_fields": 0,
+      "non_scalar_key_fields": 0,
+      "missing_timestamp": 0,
+      "overwrites": 0,
+      "inflight_overflow": 0,
+      "events_truncated": false,
+      "total_ns": 1246841554,
+      "max_ns": 3164164,
+      "avg_ns": 1139708.9,
+      "p50_ns": 1570425.4,
+      "p99_ns": 2093308.8,
+      "max_us": 3164.164,
+      "histogram_buckets": 32,
+      "max_outliers": 10,
+      "outliers": [
+        {"key":"queue=ring-0;seq=1052",
+         "key_values":{"queue":"ring-0","seq":"1052"},
+         "start_ts_ns":1796905294881527565,
+         "end_ts_ns":1796905294884691729,
+         "latency_ns":3164164}
+      ]
+    }
+  }
+}
+```
+
+The default timestamp is the JFR `startTime`, parsed from ISO-8601 into epoch
+nanoseconds.  A custom `timestamp_field` may be an integer or ISO-8601 string
+and must be comparable on both sides; do not mix unrelated clock domains such
+as `System.nanoTime()` from separate processes.  Latency is end minus start;
+negative intervals are counted and dropped, not silently clamped.
+
+Pairing is streaming with a bounded in-flight map; an end without a start is
+`unmatched_ends`, a start without an end is `unmatched_starts`, and replacing a
+live start is `overwrites`.  The 100,000-event cap and 10,000 in-flight cap are
+explicit; `events_truncated`/`inflight_overflow` are never hidden.  This layer
+does not infer queue occupancy or a canonical application marker ABI.
 
 ---
 

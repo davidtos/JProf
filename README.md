@@ -21,7 +21,7 @@ code → rebuild → compare sessions**.
   other process; packet- and queue-level latency for those datapaths is not
   implemented yet. See [Workload coverage](#workload-coverage).
 - Sessions are ordinary SQLite, so they can be copied, diffed and queried later.
-- The MCP server has 22 typed tools; it is a profiling API, **not** a code
+- The MCP server has 23 typed tools; it is a profiling API, **not** a code
   editor. An AI agent edits code with its own shell/editor tools.
 - The custom-probe layer lets an AI supply declarative uprobe/kprobe/
   tracepoint/USDT specs (with args, filters, histograms and latency pairs)
@@ -44,10 +44,11 @@ The full development log, measurement evidence and design notes are in
 | io_uring latency | submit/queue-async/complete tracepoints, in-kernel log2 histograms |
 | Block I/O latency | `block_rq_issue` / `block_rq_complete` stitching |
 | PSI | `/proc/pressure/{cpu,memory,io}` deltas |
-| PMU / IPC | real `perf_event_open` cycles, instructions, branch misses, LLC where supported |
-| JFR | bounded `jcmd` sidecar: GC, safepoints, execution samples, allocation samples, monitor contention, virtual-thread pinning, JEP 520 timing |
-| Cache-line contention | bounded `perf c2c` capture (PEBS/IBS/SPE where available); JIT code addresses mapped to Java methods via the JVMTI log |
+| PMU / IPC | real `perf_event_open` cycles, instructions, branch misses, LLC where supported; aggregate and per-thread views |
+| JFR | bounded `jcmd` sidecar: GC, safepoints, heap memory/GC summary, old-object leak suspects, execution samples, allocation samples, monitor contention, virtual-thread pinning, JEP 520 timing, generic custom-event aggregates, configurable start/end pairing |
+| Cache-line contention | bounded `perf c2c` capture (PEBS/IBS/SPE where available); JIT code addresses mapped to Java methods; cacheline addresses resolved to `/proc/<pid>/maps` path/offset when possible |
 | Custom probes | declarative uprobe/uretprobe, kprobe/kretprobe, tracepoint/raw tracepoint and USDT, with args, filters, stacks, arg histograms and latency pairs |
+| Syscall profile | built-in presets for `futex`, `clock_gettime`, `sched_yield`, `madvise`, etc.; per-syscall count/latency histogram and slow outliers |
 | Multi-process handoff | producer wakeup → consumer switch latency |
 | Cache-line false sharing | per-cacheline HITM rows with pid/tid/symbol |
 
@@ -64,11 +65,11 @@ handoff apply to native processes as well.
 
 | Workload | Works today | Not implemented |
 |---|---|---|
-| JVM / Java | JVMTI stacks with inlines, futex, JFR execution/allocation samples, monitor contention, virtual-thread pinning, PMU, c2c, io_uring attribution | — |
+| JVM / Java | JVMTI stacks with inlines, futex, JFR heap/live-memory and leak suspects, execution/allocation samples, monitor contention, virtual-thread pinning, generic custom JFR event aggregates, configurable start/end pairing, PMU, c2c, io_uring attribution | — |
 | io_uring | submit → complete latency, histograms, outliers, block-I/O stitching | block latency when issued by io-wq/filesystem kworkers |
 | DPDK | CPU stacks, PMU/IPC, c2c ring-buffer false sharing | per-packet/burst/queue latency, descriptor/drop counters, PMD/NIC probes |
 | AF_XDP | CPU/off-CPU stacks, PMU, c2c, scheduler handoff when the consumer sleeps | `xsk_*`/XDP/NAPI probes, per-packet queue latency, busy-poll handoff |
-| IPC ring / channel between two apps | up to 16 PIDs on one timeline, producer wakeup → consumer switch, c2c shared-memory rings | application enqueue/dequeue or per-message latency, ring occupancy, queue depth, backpressure |
+| IPC ring / channel between two apps | up to 16 PIDs on one timeline, producer wakeup → consumer switch, c2c shared-memory rings, generic custom JFR event aggregates, configurable enqueue/dequeue pairing | app-defined occupancy/backpressure metrics, automatic marker ABI |
 
 For DPDK/AF_XDP, the current release gives you CPU, off-CPU (only when the
 thread blocks), PMU and cache-line contention evidence. It does **not** invent
@@ -379,7 +380,9 @@ and edit tools for code changes:
    `get_c2c_hotspots`, `get_pmu`, `get_jfr`.
 6. **Agent edit tools:** change the code.
 7. Rebuild, rerun, `capture_window(label="after")`, then
-   `diff_sessions(baseline_id, candidate_id)`.
+   `diff_sessions(baseline_id, candidate_id)`. The report includes futex,
+   scheduler handoff, custom JFR event/pair and c2c blocks in addition to the
+   original CPU/off-CPU/io_uring/IPC deltas.
 
 `capture_window` profiles an already-running PID; it does not launch the JVM.
 Agents should use the MCP/daemon rather than direct `jprof record` unless the
@@ -429,14 +432,15 @@ schema, semantics and limits.
 
 ---
 
-## MCP tools (22)
+## MCP tools (23)
 
 Capture:
 
 - `configure_probes(pid?|pids?|pgid?, sample_hz?, tids?, enable_offcpu?,
-  enable_uring?, enable_block_io?, enable_futex?, uring_min_latency_us?)`
+  enable_uring?, enable_block_io?, enable_futex?, uring_min_latency_us?,
+  custom_probes?, syscalls?, syscall_stacks?, syscall_threshold_us?)`
 - `capture_window(duration_sec, pid?, label?, auto_c2c?, enable_jfr?,
-  jfr_methods?)`
+  jfr_methods?, jfr_events?, jfr_pairs?)`
 - `capture_c2c(pid?|pids?|pgid?, duration_sec?, session_id?)`
 - `diff_sessions(baseline_id, candidate_id, kind?, min_delta_pct?)`
 
@@ -447,8 +451,9 @@ Inspect:
 - `get_overview(session_id)`
 - `get_folded_stacks(session_id, kind?, thread_filter?, frame_prefix?, min_pct?)`
 - `get_pmu(session_id)`
-- `get_jfr(session_id)`
+- `get_jfr(session_id)` — standard channels, `heap`, `custom_events` and `custom_pairs`
 - `get_handoffs(session_id)`
+- `get_syscalls(session_id)`
 - `get_custom_probes(session_id)`
 - `get_custom_probe_stacks(session_id, probe_id?, limit?)`
 - `get_custom_probe_histograms(session_id, probe_id?)`
@@ -538,6 +543,34 @@ worker tids with 359/325 local+remote HITM.
   reports the concrete reason instead of fake data.
 - **JFR:** the daemon user must match the JVM user for `jcmd` attach; use
   `--service-user "$USER"`.
+- **Custom JFR events:** pass exact event names (`--jfr-event`,
+  `jfr_events:[...]`); the target must load/register its event class before
+  `JFR.start`. The aggregate is bounded and lossy: at most 16 types, 20k
+  events/type, 64 fields/type and 10 scalar top values/field. It is discovery
+  data, not a complete event log. Per-message JFR at millions/s will distort
+  the workload; sample or threshold on the application side.
+- **JFR heap profiling:** `get_jfr.heap` reports live heap used/committed/max,
+  GC before/after used, a bounded memory/GC timeline, and up to 20
+  `jdk.OldObjectSample` leak suspects with
+  shallow object size, age, allocation time, class and allocation stack.
+  Old-object samples are sampled and shallow: this is not a retained-size or
+  complete heap-dump analysis. No heap dump is forced.
+- **Syscall profile:** `--syscall` / `configure_probes(syscalls:[...])`
+  materializes thread-scoped `syscalls:sys_enter/sys_exit` pairs. It only sees
+  real syscalls; vDSO `clock_gettime` is invisible. Stack capture is opt-in
+  (`syscall_stacks`) and the default 10 µs threshold keeps outliers bounded.
+- **Per-thread PMU:** `get_pmu.threads` / `top_threads` are the same real
+  counters split by tid; use them to compare producer vs consumer. They are
+  absent/null when the PMU is unavailable, never zero-filled.
+- **c2c mapping:** `cacheline` is resolved against `/proc/<pid>/maps` at capture
+  time. It is best-effort; a `null` mapping does not invalidate the HITM row.
+- **JFR pairing:** `jfr_pairs` / `--jfr-pair-spec` names a start event, an end
+  event, key fields and an optional timestamp field. Pair events are added to
+  the custom-event capture automatically. The default latency timestamp is the
+  JFR `startTime`; a custom numeric/ISO-8601 field can be selected when both
+  sides share a suitable clock. Pairing is bounded to 10,000 in-flight starts
+  and 100,000 considered events per spec, with 10 outliers; unmatched
+  starts/ends and overflows are reported.
 - **JFR allocation samples:** `weight_bytes` is the sampled estimate from
   `jdk.ObjectAllocationSample` under the `profile.jfc` throttle (default
   300/s), not an exact byte count of every allocation.
@@ -581,7 +614,7 @@ crates/jprof-common/      data model, SQLite, PMU/JFR/PSI/uring/handoff/c2c/cust
 crates/jprof-bpf/         eBPF C + libbpf-rs collector
 crates/jprof-symbolizer/  JVMTI log parser, inlines, blazesym native/kernel
 crates/jprof-daemon/      privileged JSON-RPC daemon and queries
-crates/jprof-mcp/         MCP stdio server (22 tools)
+crates/jprof-mcp/         MCP stdio server (23 tools)
 crates/jprof-cli/         `jprof` CLI, doctor, record, c2c, diff
 agent-jvmti/              C++ JVMTI agent
 scripts/                  build, gate, bundle, install, preflight

@@ -103,8 +103,42 @@ From an MCP client, a minimal CPU/JFR capture is:
 {"name":"capture_window","arguments":{"duration_sec":5,"label":"checkout","enable_jfr":true}}
 ```
 
+For an application that emits its own JFR events, add exact event names; the
+target must have loaded/registered the event class before the capture:
+
+```json
+{"name":"capture_window","arguments":{
+  "duration_sec":5,"enable_jfr":true,
+  "jfr_events":["com.example.QueueEnqueue","com.example.QueueDequeue"]
+}}
+```
+
+The aggregate is returned under `get_jfr` → `custom_events`.
+
+To measure start→end residence, add pairing specs. The two event types are
+added to the custom-event capture automatically:
+
+```json
+{"name":"capture_window","arguments":{
+  "duration_sec":5,"enable_jfr":true,
+  "jfr_pairs":[{
+    "name":"ring",
+    "start_event":"com.example.QueueEnqueue",
+    "end_event":"com.example.QueueDequeue",
+    "key_fields":["queue","seq"]
+  }]
+}}
+```
+
+The same specs can be supplied to the CLI with
+`jprof record --jfr-pair-spec pairs.json ...`; the file is a JSON array or an
+object with a `pairs` array. Results are under `get_jfr` → `custom_pairs`.
+
 For io_uring and block I/O add `enable_uring:true, enable_block_io:true,
 uring_min_latency_us:1000`. For multi-process IPC use `pids:[a,b]` or `pgid`.
+For syscall latency add `syscalls:["futex","clock_gettime","sched_yield"]`
+(thread-scoped enter/exit pairs; results via `get_syscalls`). Stack capture is
+off by default; set `syscall_stacks:true` only when you need outlier stacks.
 For a symbol, tracepoint or USDT probe, add a `custom_probes` array (see
 [CUSTOM_PROBES.md](CUSTOM_PROBES.md)); `jprof record --probe-spec file.json` is
 the CLI equivalent.
@@ -115,8 +149,9 @@ For full Java submit stacks through FFM stubs, launch the target with
 
 Start with `get_session_details(session_id)`. It returns the bounded complete
 picture: session/config, environment, folded totals, PSI, PMU, JFR (including
-execution/allocation samples, monitor contention and virtual-thread pinning),
-handoffs, io_uring histograms/outlier aggregates, c2c, and method count.
+execution/allocation samples, monitor contention, virtual-thread pinning and
+generic custom-event aggregates), handoffs, io_uring histograms/outlier
+aggregates, c2c, and method count.
 
 | Question | Tool |
 |---|---|
@@ -125,8 +160,12 @@ handoffs, io_uring histograms/outlier aggregates, c2c, and method count.
 | CPU/off-CPU/futex hot stacks | `get_folded_stacks` (`kind`, `min_pct`) |
 | Slow io_uring operations | `get_uring_outliers`, `get_outlier_stacks` |
 | Java hot methods/stacks | `get_jfr` |
-| IPC/hardware counters | `get_pmu` |
+| Heap live usage / leak suspects | `get_jfr` (`heap`) |
+| Application JFR event aggregates | `get_jfr` (`custom_events`) |
+| Application start/end residence | `get_jfr` (`custom_pairs`) |
+| IPC/hardware counters | `get_pmu` (aggregate + per-thread) |
 | Producer→consumer wakeup latency | `get_handoffs` |
+| Syscall count/latency | `get_syscalls` |
 | Custom probe definitions/counts | `get_custom_probes` |
 | Custom probe stacks | `get_custom_probe_stacks` |
 | Custom probe argument histogram | `get_custom_probe_histograms` |
@@ -135,7 +174,7 @@ handoffs, io_uring histograms/outlier aggregates, c2c, and method count.
 | PSI pressure | `get_psi` |
 | Method metadata | `get_methods` |
 | Cache-line contention | `get_c2c_hotspots`, `capture_c2c` |
-| Compare two runs | `diff_sessions` |
+| Compare two runs | `diff_sessions` (CPU, off-CPU, futex, handoffs, custom JFR pairs, c2c) |
 | Raw table access | `query_sql` (read-only, 200 rows, 2 s) |
 
 ## 7. Interpret
@@ -152,12 +191,41 @@ handoffs, io_uring histograms/outlier aggregates, c2c, and method count.
   `java_method` resolved from the JIT log. If the address is not live JIT code
   (or the agent was not used), `java_method` is `null` and the native
   `[JIT] tid` symbol remains; counts are never reduced by the mapping.
-- `get_jfr` exposes four Java views: `execution_samples` (self/inclusive
-  methods), `allocation_samples` (sampled weight by class/stack/thread),
-  `monitor_enter` (contended-monitor duration), and `virtual_thread_pinned`
-  (pinned duration/reason/carrier). `available:false` with a reason means the
-  event was absent or below its `profile.jfc` threshold, not zero cost.
-  Allocation `weight_bytes` is a sampled estimate, not exact bytes.
+  `mapping`/`mapping_offset` are a best-effort `/proc/<pid>/maps` resolution of
+  the cacheline (for example `/dev/shm/ring` + offset); `null` means unresolved,
+  not absent contention.
+- `get_pmu.threads` and `top_threads` split the same real counters by tid;
+  `get_pmu` aggregate values remain available for cross-checking. Null
+  per-thread counters mean unavailable, not zero.
+- `get_syscalls` reports the built-in syscall profile. It only sees real
+  syscalls: a vDSO `clock_gettime` does not appear. `orphan_ends` are exits
+  whose enter was missed; they are diagnostic, not fabricated latency.
+- `get_jfr` exposes the standard Java views: `execution_samples`
+  (self/inclusive methods), `allocation_samples` (sampled weight by
+  class/stack/thread), `monitor_enter` (contended-monitor duration),
+  `virtual_thread_pinned` (pinned duration/reason/carrier), `heap`
+  (live memory/GC and old-object leak suspects), plus `custom_events` for
+  arbitrary event types requested with `jfr_events`/`--jfr-event`, and
+  `custom_pairs` for configured start/end residence. `available:false` with a
+  reason means the event was absent or below its `profile.jfc` threshold, not
+  zero cost. Allocation `weight_bytes` is a sampled estimate, not exact bytes.
+- `heap.memory_series` and `heap.gc_series` are bounded timelines (up to 256
+  points each), so a capture shows whether usage is climbing, sawtoothing, or
+  dropping after GC. `series_truncated` is explicit when older points were
+  dropped. The CLI `summarize` prints the last five points.
+- `heap.old_object_samples` is a sampled leak-suspect view. `object_size` is
+  shallow size, not retained size; the tool does not force a heap dump. Heap
+  memory `last` values in a multi-JVM aggregate are parse-order dependent; use
+  `per_jvm` for per-process detail.
+- `custom_events.event_types` is schema-free: per event it reports
+  `event_count`, field types, bounded scalar top values, and integer
+  min/max/sum. It is a bounded discovery aggregate, not a full event log; the
+  target must load the event class before `JFR.start`.
+- `custom_pairs.pairs.<name>` reports matched pairs, unmatched starts/ends,
+  missing keys/timestamps, overwrites, in-flight overflows, a log2 latency
+  histogram, p50/p99/avg/max, and the slowest 10 pairs with their key values.
+  The default timestamp is JFR `startTime`; use `timestamp_field` only when the
+  field is a comparable epoch/numeric value on both sides.
 - Multi-JVM `methods` rows can collide on `jmethodID`; folded stack text is
   always resolved per process.
 
