@@ -18,26 +18,26 @@ curl -fLO https://github.com/davidtos/JProf/releases/latest/download/jprof-0.8.0
 gh release download v0.8.0 -R davidtos/JProf --pattern 'jprof-0.8.0-*'
 ```
 
-The published `v0.8.0` asset was built on Fedora 45 and its `BUILD-INFO` records
-`glibc_floor=GLIBC_2.39` (`portable_build=no`), so use it only on a host at or
-above that floor; rebuild on bookworm for older hosts.
+Every bundle records its toolchain in `BUILD-INFO`.  The published `v0.8.0`
+asset is the portable bookworm build (`glibc_floor=GLIBC_2.34`,
+`portable_build=yes`), which covers Debian 12, Ubuntu 22.04+, Fedora 36+ and
+RHEL 9.
 
-To build one from source, use the portable build (Debian bookworm, glibc 2.34
-floor; needs podman + kernel BTF).  This covers Debian 12, Ubuntu 22.04+,
-Fedora 36+ and RHEL 9:
+To rebuild it from source (Debian bookworm; needs podman + kernel BTF and
+network access inside the container):
 
 ```sh
-bash scripts/build-portable.sh
-bash scripts/package-release.sh
+bash scripts/build-portable-bundle.sh
 # dist/jprof-0.8.0-x86_64-linux.tar.gz
 # dist/jprof-0.8.0-x86_64-linux.tar.gz.sha256
 ```
 
-`package-release.sh` prefers `target-bookworm/release/jprof` when it exists and
-falls back to `target/release/jprof` (glibc 2.38+).  Use
-`JPROF_CLI_SRC=...` to choose explicitly.  Every bundle records its floor in
-`BUILD-INFO`; treat `portable_build=no` as "not for an unknown host", and
-rebuild on bookworm before publishing.
+The script stages `git archive HEAD` (so the host toolchain and target dir are
+not exposed to the container), builds the CLI and the JVMTI agent inside the
+container, and packages both.  `scripts/build-portable.sh` remains the
+CLI-only helper; `package-release.sh` prefers `target-bookworm/release/jprof`
+and falls back to `target/release/jprof` (glibc 2.38+).  Treat
+`portable_build=no` as "not for an unknown host".
 
 The bundle contains:
 
