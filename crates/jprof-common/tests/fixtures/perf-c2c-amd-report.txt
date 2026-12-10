@@ -1,0 +1,86 @@
+=================================================
+            Trace Event Information              
+=================================================
+  Total records                     :      24076
+  Locked Load/Store Operations      :          0
+  Load Operations                   :       8008
+  Loads - uncacheable               :          0
+  Loads - IO                        :          0
+  Loads - Miss                      :          0
+  Loads - no mapping                :          0
+  Load Fill Buffer Hit              :          0
+  Load L1D hit                      :       6497
+  Load L2D hit                      :          0
+  Load LLC hit                      :       1511
+  Load Local HITM                   :       1511
+  Load Remote HITM                  :       1511
+  Load Remote HIT                   :          0
+  Load Local DRAM                   :          0
+  Load Remote DRAM                  :          0
+  Load MESI State Exclusive         :          0
+  Load MESI State Shared            :          0
+  Load LLC Misses                   :       1511
+  Load access blocked by data       :          0
+  Load access blocked by address    :          0
+  Load HIT Local Peer               :          0
+  Load HIT Remote Peer              :          0
+  LLC Misses to Local DRAM          :        0.0%
+  LLC Misses to Remote DRAM         :        0.0%
+  LLC Misses to Remote cache (HIT)  :        0.0%
+  LLC Misses to Remote cache (HITM) :      100.0%
+  Store Operations                  :         10
+  Store - uncacheable               :          0
+  Store - no mapping                :          3
+  Store L1D Hit                     :          6
+  Store L1D Miss                    :          0
+  Store No available memory level   :          0
+  No Page Map Rejects               :         11
+  Unable to parse data source       :      16058
+
+=================================================
+    Global Shared Cache Line Event Information   
+=================================================
+  Total Shared Cache Lines          :          1
+  Load HITs on shared lines         :       8004
+  Fill Buffer Hits on shared lines  :          0
+  L1D hits on shared lines          :       6493
+  L2D hits on shared lines          :          0
+  LLC hits on shared lines          :       1511
+  Load hits on peer cache or nodes  :          0
+  Locked Access on shared lines     :          0
+  Blocked Access on shared lines    :          0
+  Store HITs on shared lines        :          0
+  Store L1D hits on shared lines    :          0
+  Store No available memory level   :          0
+  Total Merged records              :       3022
+
+=================================================
+                 c2c details                     
+=================================================
+  Events                            : ibs_op//
+  Cachelines sort on                : Total HITMs
+  Cacheline data grouping           : offset,pid,tid,iaddr,dso
+
+=================================================
+           Shared Data Cache Line Table          
+=================================================
+#
+#        ----------- Cacheline ----------      Tot  ------- Load Hitm -------    Total    Total    Total  --------- Stores --------  ----- Core Load Hit -----  - LLC Load Hit --  - RMT Load Hit --  --- Load Dram ----
+# Index             Address  Node  PA cnt     Hitm    Total  LclHitm  RmtHitm  records    Loads   Stores    L1Hit   L1Miss      N/A       FB       L1       L2    LclHit  LclHitm    RmtHit  RmtHitm       Lcl       Rmt
+# .....  ..................  ....  ......  .......  .......  .......  .......  .......  .......  .......  .......  .......  .......  .......  .......  .......  ........  .......  ........  .......  ........  ........
+#
+      0            0x403040     0    7988  100.00%     3022     1511     1511     9515     9515        0        0        0        0        0     6493        0         0     1511         0     1511         0         0
+
+=================================================
+      Shared Cache Line Distribution Pareto      
+=================================================
+#
+#        ----- HITM -----  ------- Store Refs ------  --------- Data address ---------                                                ---------- cycles ----------    Total       cpu               Shared      
+#   Num  RmtHitm  LclHitm   L1 Hit  L1 Miss      N/A              Offset  Node  PA cnt      Pid              Tid        Code address  rmt hitm  lcl hitm      load  records       cnt      Symbol   Object  Node
+# .....  .......  .......  .......  .......  .......  ..................  ....  ......  .......  ...............  ..................  ........  ........  ........  .......  ........  ..........  .......  ....
+#
+  ----------------------------------------------------------------------
+      0     1511     1511        0        0        0            0x403040
+  ----------------------------------------------------------------------
+          50.43%   50.43%    0.00%    0.00%    0.00%                0x20     0       1       12       14:fsbench            0x401280       496         0         0     4760         1  [.] worker  fsbench   0
+          49.57%   49.57%    0.00%    0.00%    0.00%                0x28     0       1       12       15:fsbench            0x401280       483         0         0     4755         1  [.] worker  fsbench   0

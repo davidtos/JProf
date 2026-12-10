@@ -1,0 +1,63 @@
+[Unit]
+Description=jprof privileged collector daemon
+Documentation=file:/usr/local/share/doc/jprof/DEPLOYMENT.md
+After=network.target
+# The daemon is useless without kernel BTF (libbpf CO-RE skeletons).
+ConditionPathExists=/sys/kernel/btf/vmlinux
+
+[Service]
+Type=simple
+User=jprof
+Group=jprof
+
+# Runtime socket and persistent session database.  systemd creates and owns
+# both and keeps them writable under ProtectSystem=full.
+RuntimeDirectory=jprof
+RuntimeDirectoryMode=0750
+StateDirectory=jprof
+StateDirectoryMode=0750
+UMask=0007
+
+# --socket-group/--socket-mode make the listener usable by unprivileged MCP
+# clients in the jprof group: /run/jprof/daemon.sock is jprof:jprof 0660.
+ExecStart=/usr/local/bin/jprof daemon \
+    --socket /run/jprof/daemon.sock \
+    --db /var/lib/jprof/sessions.db \
+    --socket-group jprof \
+    --socket-mode 0660
+
+Restart=on-failure
+RestartSec=2s
+TimeoutStopSec=15s
+
+# BPF maps, perf events and process-wide stack reads.
+# AmbientCapabilities is the recommended alternative to running as root:
+# the daemon starts as the unprivileged jprof user and keeps only these caps.
+AmbientCapabilities=CAP_BPF CAP_PERFMON CAP_SYS_PTRACE
+CapabilityBoundingSet=CAP_BPF CAP_PERFMON CAP_SYS_PTRACE
+
+# Keep the capability set after exec and never gain more.
+NoNewPrivileges=yes
+
+# Hardening that is compatible with eBPF, perf, JVMTI and JFR:
+# - ProtectSystem=full leaves /tmp writable; the JVMTI agent writes
+#   /tmp/jprof-<pid>.jitbin and `jfr` needs a writable temp dir.
+# - PrivateTmp must stay off, otherwise the daemon cannot see the target JVM's
+#   /tmp/jprof-<pid>.jitbin in the host /tmp.
+# - No MemoryDenyWriteExecute / SystemCallFilter: BPF/profiling syscalls and
+#   libbpf/JVM attach paths would be blocked or made brittle.
+ProtectSystem=full
+ProtectHome=read-only
+PrivateTmp=no
+PrivateDevices=no
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictRealtime=yes
+LockPersonality=yes
+
+LimitNOFILE=65536
+LimitMEMLOCK=infinity
+
+[Install]
+WantedBy=multi-user.target

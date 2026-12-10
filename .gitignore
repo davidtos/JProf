@@ -1,0 +1,17 @@
+/target/
+/target-bookworm/
+/.toolchain/
+/dist/
+/agent-jvmti/build/
+/baremetal-report/
+/bench-java/juring/results/
+/bench-java/blind/results/
+/host-tests/
+/hotspot-*.jfr
+
+*.jitbin
+*.db
+*.db-shm
+*.db-wal
+/bench-java/*.class
+/bench-java/jfr-*.jfr

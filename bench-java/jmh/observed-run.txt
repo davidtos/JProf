@@ -1,0 +1,71 @@
+# JMH demo observed run (QEMU TCG, -smp 4, 2026-12-09)
+# Extracted verbatim from .toolchain/vm/console-jmh.log (final passing run).
+
+GUEST-KERNEL: 7.3.6-300.fc45.x86_64
+GUEST-CAPS: CapEff:	000001ffffffffff
+GUEST-JAVA: openjdk version "25.0.5.1" 2026-11-17 LTS
+GUEST-BTF: -r--r--r--    1 root     root       7030257 Dec  9 11:43 /sys/kernel/btf/vmlinux
+GUEST-FUTEX-EVENTS: enter=1 exit=1
+GUEST-DAEMON-PID: 204
+
+JMH-RESULTS-TABLE:
+workload                  JMH ops/s   cpu_total_ms    futex_waits     futex_ms        gc_ms
+baseline              811485.308338      10855.711           1123    33737.928        0.000
+falseSharing          568541.965440      10925.852           1133    31810.390        0.000
+lockContention         77784.920778       6052.104          54541    50456.231       68.555
+allocation             93540.417822      10799.599           1866    50471.430      520.738
+JMH-COMPARE: baseline_cpu_ms=10855.711 falseSharing_cpu_ms=10925.852 lock_cpu_ms=6052.104 alloc_cpu_ms=10799.599 baseline_gc_ms=0.000 alloc_gc_ms=520.738 alloc_safepoint_ms=40.326
+JMH-EVIDENCE: fs_threads=2 fs_samples=339 futex_waits=54541 baseline_futex_waits=1123 futex_markers=ReentrantLock,AbstractQueuedSynchronizer,LockSupport.park,Unsafe.park,Parker::park
+
+MCP-CONFIGURE[baseline]: PASS pid=212 pids=[212] sample_hz=499 futex=true
+MCP-CAPTURE[baseline]: PASS session=9e264ef3-15ea-4fac-9c3a-f4881d8cdacf duration_ms=6981.0 cpu_samples=5417 off_cpu_waits=2533 futex_count=1123 dropped_events=0
+MCP-OVERVIEW[baseline]: cpu_samples=5417 cpu_total_ms=10855.711 offcpu_ms=37931.298 futex_count=1123 futex_total_ms=33737.928 jfr_available=true jfr_gc_count=0 jfr_gc_total_ms=0.000 jfr_safepoint_count=5 jfr_safepoint_total_ms=2.955 pmu_available=false
+MCP-JFR[baseline]: PASS available=true gc_count=0 gc_total_ms=0.000 safepoint_count=5 safepoint_total_ms=2.955
+MCP-PROBE[baseline]: PASS session=9e264ef3-15ea-4fac-9c3a-f4881d8cdacf out=/work/jmh-baseline.json
+MCP-CONFIGURE[falseSharing]: PASS pid=499 pids=[499] sample_hz=499 futex=true
+MCP-CAPTURE[falseSharing]: PASS session=c01e6245-b2de-41de-b2ff-22057df48234 duration_ms=6729.1 cpu_samples=5452 off_cpu_waits=2532 futex_count=1133 dropped_events=0
+MCP-OVERVIEW[falseSharing]: cpu_samples=5452 cpu_total_ms=10925.852 offcpu_ms=35982.439 futex_count=1133 futex_total_ms=31810.390 jfr_available=true jfr_gc_count=0 jfr_gc_total_ms=0.000 jfr_safepoint_count=5 jfr_safepoint_total_ms=3.644 pmu_available=false
+MCP-EXPECT[falseSharing]: PASS substr=JmhBench.falseSharing matching_lines=88 matching_rows=88 matching_samples=339 matching_threads=2 min_threads=2
+MCP-JFR[falseSharing]: PASS available=true gc_count=0 gc_total_ms=0.000 safepoint_count=5 safepoint_total_ms=3.644
+MCP-DIFF[falseSharing]: PASS kind=cpu baseline=9e264ef3-15ea-4fac-9c3a-f4881d8cdacf candidate=c01e6245-b2de-41de-b2ff-22057df48234 positive_stacks=4 negative_stacks=1 baseline_samples=5417 candidate_samples=5452 cpu_total_ms_delta=70.140
+MCP-DIFF[falseSharing]: PASS kind=futex baseline=9e264ef3-15ea-4fac-9c3a-f4881d8cdacf candidate=c01e6245-b2de-41de-b2ff-22057df48234 positive_stacks=1 negative_stacks=1 baseline_samples=1123 candidate_samples=1133 cpu_total_ms_delta=70.140
+MCP-PROBE[falseSharing]: PASS session=c01e6245-b2de-41de-b2ff-22057df48234 out=/work/jmh-falseSharing.json
+MCP-CONFIGURE[lockContention]: PASS pid=801 pids=[801] sample_hz=499 futex=true
+MCP-CAPTURE[lockContention]: PASS session=d8b58ce5-0388-4c32-9fb9-3acda2fdceec duration_ms=6833.5 cpu_samples=3020 off_cpu_waits=56225 futex_count=54541 dropped_events=0
+MCP-OVERVIEW[lockContention]: cpu_samples=3020 cpu_total_ms=6052.104 offcpu_ms=55046.692 futex_count=54541 futex_total_ms=50456.231 jfr_available=true jfr_gc_count=1 jfr_gc_total_ms=68.555 jfr_safepoint_count=6 jfr_safepoint_total_ms=2.191 pmu_available=false
+MCP-JFR[lockContention]: PASS available=true gc_count=1 gc_total_ms=68.555 safepoint_count=6 safepoint_total_ms=2.191
+MCP-DIFF[lockContention]: PASS kind=cpu baseline=9e264ef3-15ea-4fac-9c3a-f4881d8cdacf candidate=d8b58ce5-0388-4c32-9fb9-3acda2fdceec positive_stacks=10 negative_stacks=1 baseline_samples=5417 candidate_samples=3020 cpu_total_ms_delta=-4803.607
+MCP-DIFF[lockContention]: PASS kind=futex baseline=9e264ef3-15ea-4fac-9c3a-f4881d8cdacf candidate=d8b58ce5-0388-4c32-9fb9-3acda2fdceec positive_stacks=3 negative_stacks=6 baseline_samples=1123 candidate_samples=54541 cpu_total_ms_delta=-4803.607
+MCP-PROBE[lockContention]: PASS session=d8b58ce5-0388-4c32-9fb9-3acda2fdceec out=/work/jmh-lockContention.json
+MCP-CONFIGURE[allocation]: PASS pid=1099 pids=[1099] sample_hz=499 futex=true
+MCP-CAPTURE[allocation]: PASS session=1ef534d8-c4f4-4ec3-9387-2ca54948c552 duration_ms=6825.8 cpu_samples=5389 off_cpu_waits=3126 futex_count=1866 dropped_events=0
+MCP-OVERVIEW[allocation]: cpu_samples=5389 cpu_total_ms=10799.599 offcpu_ms=55289.744 futex_count=1866 futex_total_ms=50471.430 jfr_available=true jfr_gc_count=43 jfr_gc_total_ms=520.738 jfr_safepoint_count=48 jfr_safepoint_total_ms=40.326 pmu_available=false
+MCP-EXPECT[allocation]: PASS substr=JmhBench.allocation matching_lines=282 matching_rows=282 matching_samples=4486 matching_threads=2 min_threads=0
+MCP-JFR[allocation]: PASS available=true gc_count=43 gc_total_ms=520.738 safepoint_count=48 safepoint_total_ms=40.326
+MCP-DIFF[allocation]: PASS kind=cpu baseline=9e264ef3-15ea-4fac-9c3a-f4881d8cdacf candidate=1ef534d8-c4f4-4ec3-9387-2ca54948c552 positive_stacks=1 negative_stacks=1 baseline_samples=5417 candidate_samples=5389 cpu_total_ms_delta=-56.112
+MCP-DIFF[allocation]: PASS kind=futex baseline=9e264ef3-15ea-4fac-9c3a-f4881d8cdacf candidate=1ef534d8-c4f4-4ec3-9387-2ca54948c552 positive_stacks=10 negative_stacks=2 baseline_samples=1123 candidate_samples=1866 cpu_total_ms_delta=-56.112
+MCP-PROBE[allocation]: PASS session=1ef534d8-c4f4-4ec3-9387-2ca54948c552 out=/work/jmh-allocation.json
+
+MCP-FUTEX-SITE[lockContention]: thread=tid-961 waits=8471 total_ms=2576.496 
+MCP-FUTEX-SITE[lockContention]: thread=tid-960 waits=8469 total_ms=2573.290 
+MCP-FUTEX-SITE[lockContention]: thread=tid-962 waits=8466 total_ms=2574.552 
+MCP-FUTEX-SITE[lockContention]: thread=tid-963 waits=8460 total_ms=2574.333 
+
+bench.JmhBench.lockContention(JmhBench.java:136)[inlined];java.util.concurrent.locks.ReentrantLock.lock(ReentrantLock.java:323)[inlined];java.util.concurrent.locks.ReentrantLock$Sync.lock(ReentrantLock.java:154)[inlined];java.util.concurrent.locks.AbstractQueuedSynchronizer.acquire(AbstractQueuedSynchronizer.java:1030)[inlined];java.util.concurrent.locks.AbstractQueuedSynchronizer.acquire(AbstractQueuedSynchronizer.java:790);java.util.concurrent.locks.LockSupport.park(LockSupport.java:223)[inlined];jdk.internal.misc.Unsafe.park(Unsafe.java);Unsafe_Park(libjvm.so);Parker::park(bool, long)(libjvm.so)
+
+MCP-PMU[baseline]: available=false reason=hardware PMU counters unavailable: branch_misses: perf_event_open(branch-misses, tid=212) failed: No such file or directory (os error 2); cycles: perf_event_open(cycles, tid=212) failed: No such file or directory (os error 2); instructions: perf_event_open(instructions, tid=212) failed: No such file or directory (os error 2); llc_misses: perf_event_open(LLC-load-misses, tid=212) failed: No such file or directory (os error 2) (perf_event_paranoid=Some(-1), virtualization=hypervisor)
+MCP-C2C[baseline]: captured=false available=null reason=no c2c capture recorded for this session
+
+ASSERT[mcp]: PASS initialize/tools/capture on every workload
+ASSERT[baseline]: PASS capture + overview + cpu stacks
+ASSERT[falseSharing]: PASS CPU stacks contain JmhBench.falseSharing on both group threads
+ASSERT[falseSharing]: PASS diff_sessions baseline->falseSharing has positive CPU stacks
+ASSERT[lockContention]: PASS futex waits > 0 with ReentrantLock/LockSupport/Parker markers
+ASSERT[lockContention]: PASS futex waits exceed baseline and show the ReentrantLock lock site
+ASSERT[lockContention]: PASS diff_sessions baseline->lockContention has positive futex stacks
+ASSERT[allocation]: PASS JFR GC pause totals > 0 and exceed baseline
+ASSERT[allocation]: PASS diff_sessions baseline->allocation has positive CPU stacks
+ASSERT[allocation]: PASS overview reports JFR GC/safepoint data for the allocation run
+ASSERT[pmu]: PASS overview reports an explicit PMU availability/reason (no fabricated IPC)
+GUEST-JMH-DEMO-GATE: OK
+JMH-DEMO: PASS

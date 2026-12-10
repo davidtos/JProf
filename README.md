@@ -1,0 +1,511 @@
+# jprof
+
+`jprof` is a Linux profiler for JVM and mixed Java/native workloads. It combines
+JVMTI Java stacks (including `[inlined]` frames), eBPF CPU/off-CPU sampling,
+futex waits, `io_uring` and block-I/O latency, PSI, hardware PMU counters, JFR
+samples and `perf c2c` cache-line contention in **one SQLite session**, then
+exposes that session through an **MCP server** so an AI agent can query it.
+
+It is built for the loop: **run a benchmark → capture → read evidence → change
+code → rebuild → compare sessions**.
+
+- Java stacks are resolved through a JVMTI agent, so JIT frames and inlined
+  methods are visible.
+- Kernel and user stacks are sampled together; off-CPU time is tracked with
+  `sched_switch`.
+- io_uring outliers are joined to the Java submission path; block latency is
+  stitched when the kernel exposes a link.
+- Sessions are ordinary SQLite, so they can be copied, diffed and queried later.
+- The MCP server has 17 typed tools; it is a profiling API, **not** a code
+  editor. An AI agent edits code with its own shell/editor tools.
+
+The full development log, measurement evidence and design notes are in
+[REFERENCE.md](REFERENCE.md). The normative data contracts are in
+[SPEC.md](SPEC.md).
+
+---
+
+## What you get
+
+| Signal | How |
+|---|---|
+| CPU stacks | per-CPU `PERF_COUNT_SW_CPU_CLOCK` + eBPF stack maps |
+| Off-CPU / blocked time | `sched_switch` / `sched_wakeup` |
+| Java methods and inlines | JVMTI agent logs `METHOD_LOAD`/`METHOD_ENTER`/inline PC maps |
+| futex contention | `sys_enter_futex` / `sys_exit_futex` with stacks |
+| io_uring latency | submit/queue-async/complete tracepoints, in-kernel log2 histograms |
+| Block I/O latency | `block_rq_issue` / `block_rq_complete` stitching |
+| PSI | `/proc/pressure/{cpu,memory,io}` deltas |
+| PMU / IPC | real `perf_event_open` cycles, instructions, branch misses, LLC where supported |
+| JFR | bounded `jcmd` sidecar: GC, safepoints, execution samples, JEP 520 timing |
+| Cache-line contention | bounded `perf c2c` capture (PEBS/IBS/SPE where available) |
+| Multi-process handoff | producer wakeup → consumer switch latency |
+| Cache-line false sharing | per-cacheline HITM rows with pid/tid/symbol |
+
+Unavailable data is stored as SQL `NULL` with a concrete reason. It is never
+replaced by zero or guessed values.
+
+---
+
+## Requirements
+
+### Runtime (benchmark machine)
+
+- Linux with BTF (`/sys/kernel/btf/vmlinux`) and tracefs.
+- Kernel 5.8+ for `CAP_BPF`/`CAP_PERFMON`; older kernels need root/CAP_SYS_ADMIN.
+- `CAP_BPF`, `CAP_PERFMON`, `CAP_SYS_PTRACE` for live capture. The systemd unit
+  grants them as ambient capabilities; root also works.
+- A JDK **21+**; JDK 25 is needed for JFR method timing (JEP 520).
+- `perf` for the optional `perf c2c` path.
+- `io_uring` enabled (`kernel.io_uring_disabled=0`).
+- Runtime libraries seen by `ldd`: `libelf`, `zlib`, `libzstd`, `libstdc++`.
+
+### Build (development machine)
+
+- Rust **1.89+** (the lockfile's dependencies require it) and Cargo.
+- JDK 21+ with JVMTI headers (`$JAVA_HOME/include/jvmti.h`).
+- `clang` with BPF support, `cmake` 3.20+, `bpftool`, `pkg-config`.
+- `libelf`/`zlib`/`libzstd` development headers.
+- `perf` for c2c; optional.
+
+Distro examples:
+
+```sh
+# Fedora / RHEL
+sudo dnf install gcc gcc-c++ clang llvm cmake bpftool \
+  elfutils-libelf-devel zlib-devel libzstd-devel pkgconf-pkg-config perf
+
+# Debian / Ubuntu (bpftool may be in linux-tools-* instead)
+sudo apt-get install build-essential clang llvm cmake bpftool \
+  libelf-dev zlib1g-dev libzstd-dev pkg-config linux-perf
+```
+
+Install Rust with rustup if the distro version is older than 1.89:
+
+```sh
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+```
+
+---
+
+## Quick start: benchmark host from a bundle
+
+On the machine that has the JVM and the benchmark, no Rust toolchain is needed
+if you already have a bundle. Build one on the development machine:
+
+```sh
+bash scripts/build-portable.sh     # glibc 2.34 floor, Debian bookworm container
+bash scripts/package-release.sh    # dist/jprof-<version>-<arch>-linux.tar.gz
+```
+
+Copy it to the benchmark host:
+
+```sh
+scp dist/jprof-0.1.0-x86_64-linux.tar.gz bench-host:
+ssh bench-host
+
+sha256sum -c jprof-0.1.0-x86_64-linux.tar.gz.sha256
+tar xzf jprof-0.1.0-x86_64-linux.tar.gz
+cd jprof-0.1.0-x86_64-linux
+bash scripts/host-preflight.sh
+sudo ./install.sh --service-user "$USER"
+```
+
+`--service-user "$USER"` is important: the daemon must run as the same user as
+the benchmark JVM to read `/tmp/jprof-<pid>.jitbin` and to attach `jcmd`/JFR.
+The installer adds that user to the `jprof` group for socket access and keeps
+only `CAP_BPF`, `CAP_PERFMON`, `CAP_SYS_PTRACE` as ambient capabilities.
+
+A new SSH session is needed after the group change.
+
+If the host has no systemd, install manually:
+
+```sh
+sudo install -m 0755 bin/jprof /usr/local/bin/jprof
+sudo install -D -m 0644 lib/jprof/libjprof_agent.so \
+  /usr/local/lib/jprof/libjprof_agent.so
+sudo setcap cap_bpf,cap_perfmon,cap_sys_ptrace+ep /usr/local/bin/jprof
+
+jprof daemon --socket /run/user/$(id -u)/jprof.sock \
+  --db "$HOME/.local/share/jprof/sessions.db" --socket-group "$(id -gn)"
+```
+
+See [docs/REMOTE.md](docs/REMOTE.md) for the complete remote workflow.
+
+---
+
+## Build from source
+
+```sh
+git clone https://github.com/davidtos/JProf.git
+cd JProf
+
+cargo build --release -p jprof-cli
+
+cmake -S agent-jvmti -B agent-jvmti/build -DCMAKE_BUILD_TYPE=Release
+cmake --build agent-jvmti/build --parallel
+```
+
+Artifacts:
+
+- `target/release/jprof`
+- `agent-jvmti/build/libjprof_agent.so`
+
+`jprof-bpf` generates `vmlinux.h` from the running kernel's BTF and compiles
+CO-RE programs with `bpftool` and `clang`. Override them with `JPROF_BTF`,
+`JPROF_BPFTOOL` and `JPROF_CLANG` if needed. For the widest glibc compatibility,
+use `scripts/build-portable.sh` instead of the host `cargo build`; it builds in
+a Debian bookworm container and needs `/sys/kernel/btf/vmlinux`.
+
+---
+
+## Install as a service
+
+From a source checkout after building:
+
+```sh
+sudo scripts/install-systemd.sh --no-build --service-user "$USER"
+```
+
+Or install a bundle:
+
+```sh
+sudo ./install.sh --service-user "$USER"
+```
+
+What gets installed:
+
+| Path | Purpose |
+|---|---|
+| `/usr/local/bin/jprof` | CLI, daemon and MCP server |
+| `/usr/local/lib/jprof/libjprof_agent.so` | JVMTI agent |
+| `/etc/systemd/system/jprof-daemon.service` | daemon unit |
+| `/usr/lib/sysusers.d/jprof.conf` | `jprof` group/user |
+| `/usr/lib/tmpfiles.d/jprof.conf` | `/run/jprof`, `/var/lib/jprof` |
+| `/run/jprof/daemon.sock` | socket, `jprof:jprof` `0660` |
+| `/var/lib/jprof/sessions.db` | SQLite store |
+
+Check the service:
+
+```sh
+systemctl status jprof-daemon.service
+systemctl show jprof-daemon.service -p AmbientCapabilities
+stat -c '%A %U:%G %n' /run/jprof/daemon.sock
+```
+
+If the benchmark JDK is not in the system PATH, point the service at it:
+
+```sh
+sudo systemctl edit jprof-daemon.service
+# [Service]
+# Environment=JAVA_HOME=/opt/jdk-25
+# Environment=PATH=/opt/jdk-25/bin:/usr/local/bin:/usr/bin:/bin
+sudo systemctl restart jprof-daemon.service
+```
+
+---
+
+## Verify the host
+
+`jprof doctor` is a real preflight, not a checklist. It probes
+`perf_event_open`, `perf c2c`, `io_uring_setup(2)`, tracefs, BTF, tracepoints,
+sysctls, effective capabilities, the JVM/agent and path writability.
+
+```sh
+jprof doctor --socket /run/jprof/daemon.sock \
+  --db /var/lib/jprof/sessions.db \
+  --agent /usr/local/lib/jprof/libjprof_agent.so
+```
+
+The human report ends with `DOCTOR: PASS|WARN|FAIL`; `--json` emits one object.
+Run it as root or with file capabilities for a meaningful capability result;
+when run as an ordinary user against a systemd service, the `capabilities`
+check describes that process, not the daemon.
+
+For a full local smoke test:
+
+```sh
+bash scripts/baremetal-check.sh
+cat baremetal-report/baremetal-summary.txt
+# final line: BAREMETAL: PASS|WARN|FAIL
+```
+
+A verified Fedora/AMD host run produced `BAREMETAL: PASS` with real IPC, JFR,
+futex, c2c HITM rows and `dropped_events=0`. The only warning was
+`llc_misses=NULL` because AMD does not expose per-thread LLC events.
+
+Run the test suite:
+
+```sh
+cargo test --workspace
+```
+
+---
+
+## Run a JVM under jprof
+
+Start the target with all four flags:
+
+```sh
+java -XX:+PreserveFramePointer \
+     -XX:+UnlockDiagnosticVMOptions \
+     -XX:+DebugNonSafepoints \
+     -agentpath:/usr/local/lib/jprof/libjprof_agent.so \
+     -jar your-app.jar
+```
+
+The agent writes `/tmp/jprof-<pid>.jitbin`; the daemon must share the host
+`/tmp` (the unit deliberately has `PrivateTmp=no`).
+
+For full Java stacks through FFM/io_uring submit paths, add Java-boundary
+breakpoints:
+
+```sh
+-agentpath:/usr/local/lib/jprof/libjprof_agent.so=break=com.example.Native.submit\;com.example.Native.enter
+```
+
+This is opt-in and adds overhead; omit it when you need the lowest possible
+benchmark distortion.
+
+A direct CLI capture (requires caps/root):
+
+```sh
+jprof record --pid <pid> --duration 10 --db /tmp/jprof.db \
+  --label baseline --jfr --uring --block-io
+
+jprof summarize --db /tmp/jprof.db --session <session-id>
+jprof c2c --pid <pid> --duration 5 --db /tmp/jprof.db
+```
+
+`record` produces one session; `summarize` prints folded stacks and per-channel
+counters. Without caps, use the daemon/MCP path below.
+
+---
+
+## Use from an AI agent (MCP)
+
+The MCP server is stdio and talks to the daemon over a Unix socket. On the
+benchmark host, configure the agent with the **local** server:
+
+```json
+{
+  "mcpServers": {
+    "jprof": {
+      "command": "/usr/local/bin/jprof",
+      "args": ["mcp", "--socket", "/run/jprof/daemon.sock"]
+    }
+  }
+}
+```
+
+The exact config file depends on the agent (Claude Code, Codex, Cursor, etc.);
+the command and args are the same. The agent's user must be in the `jprof`
+group and able to connect to the socket.
+
+For an agent on a **different** workstation, use SSH stdio instead:
+
+```json
+{
+  "mcpServers": {
+    "jprof-bench": {
+      "command": "ssh",
+      "args": [
+        "-T", "-o", "BatchMode=yes",
+        "bench-host",
+        "/usr/local/bin/jprof", "mcp",
+        "--socket", "/run/jprof/daemon.sock"
+      ]
+    }
+  }
+}
+```
+
+See [docs/REMOTE.md](docs/REMOTE.md) for both workflows and offline DB analysis.
+
+### The AI's actual loop
+
+`jprof`'s MCP is read-only with respect to source. The AI uses its normal shell
+and edit tools for code changes:
+
+1. **Shell:** build and launch the benchmark with `-agentpath`.
+2. **Shell:** read the benchmark PID.
+3. **MCP:** `configure_probes(pid, enable_uring=true, enable_block_io=true,
+   enable_futex=true, enable_jfr=true)`.
+4. **MCP:** `capture_window(duration_sec=10..30, label="before")`.
+5. **MCP:** `get_overview`, `get_uring_outliers`, `get_folded_stacks`,
+   `get_c2c_hotspots`, `get_pmu`, `get_jfr`.
+6. **Agent edit tools:** change the code.
+7. Rebuild, rerun, `capture_window(label="after")`, then
+   `diff_sessions(baseline_id, candidate_id)`.
+
+`capture_window` profiles an already-running PID; it does not launch the JVM.
+Agents should use the MCP/daemon rather than direct `jprof record` unless the
+binary has file capabilities or they are root.
+
+Project-specific agent instructions live in [AGENTS.md](AGENTS.md) and the DSH
+skill at [.dsh/skills/jprof/SKILL.md](.dsh/skills/jprof/SKILL.md).
+
+---
+
+## MCP tools (17)
+
+Capture:
+
+- `configure_probes(pid?|pids?|pgid?, sample_hz?, tids?, enable_offcpu?,
+  enable_uring?, enable_block_io?, enable_futex?, uring_min_latency_us?)`
+- `capture_window(duration_sec, pid?, label?, auto_c2c?, enable_jfr?,
+  jfr_methods?)`
+- `capture_c2c(pid?|pids?|pgid?, duration_sec?, session_id?)`
+- `diff_sessions(baseline_id, candidate_id, kind?, min_delta_pct?)`
+
+Inspect:
+
+- `list_sessions(limit?, offset?, label?)`
+- `get_session_details(session_id)` — start here for a new session
+- `get_overview(session_id)`
+- `get_folded_stacks(session_id, kind?, thread_filter?, frame_prefix?, min_pct?)`
+- `get_pmu(session_id)`
+- `get_jfr(session_id)`
+- `get_handoffs(session_id)`
+- `get_psi(session_id)`
+- `get_methods(session_id, limit?)`
+- `get_uring_outliers(session_id, limit?, offset?)`
+- `get_outlier_stacks(session_id, limit?)`
+- `get_c2c_hotspots(session_id, limit?)`
+- `query_sql(session_id, sql)` — read-only single SELECT/WITH, max 200 rows
+
+Session data is bounded and paged so a 100k-outlier run can be explored without
+returning megabytes per call.
+
+---
+
+## Measurement semantics
+
+- Every timestamp is `CLOCK_MONOTONIC` (`bpf_ktime_get_ns`, `clock_gettime`,
+  `mono_now_ns`).
+- Aggregation happens in BPF maps; only latency-gated outliers are emitted
+  individually.
+- `dropped_events` counts lost records only. Missing stacks are tracked
+  separately.
+- `NULL` means unavailable or unstitched, never zero:
+  - `llc_misses=NULL` on AMD (no per-thread LLC event);
+  - `block_latency_ns=NULL` when the block request was issued by an io-wq or
+    filesystem kworker and cannot be linked to the io_uring request;
+  - `available:false` with a `reason` when PMU/c2c/JFR cannot run.
+- PMU counters are scaled by `time_enabled/time_running`, like `perf stat`.
+- Partial PMU support keeps the working counters real and NULs only the
+  missing one.
+
+---
+
+## Examples
+
+### JUring
+
+```sh
+java --enable-native-access=ALL-UNNAMED \
+  -Xms4g -Xmx4g \
+  -XX:+PreserveFramePointer -XX:+UnlockDiagnosticVMOptions \
+  -XX:+DebugNonSafepoints \
+  -agentpath:/usr/local/lib/jprof/libjprof_agent.so=break=com.davidvlijmincx.lio.api.JUring.submitAndWaitForBatchResult\;com.davidvlijmincx.lio.api.IoUringDispatcher.enter \
+  -cp JUring/target/classes:bench/juring/out \
+  bench.juring.JUringFileBench \
+  --workload randread --file /mnt/nvme/juring.dat --size 1073741824 \
+  --bs 4096 --qd 64 --threads 1 --seconds 120 --readonly
+```
+
+Then capture with `enable_uring=true, enable_block_io=true`; inspect
+`get_uring_outliers` and `get_overview.io_uring`. On btrfs, block latency is
+usually `NULL`; on ext4/XFS/NVMe it may be stitched. The Java stacks are still
+fully attributed through the `break=` path.
+
+### False sharing
+
+```sh
+javac -d /tmp/classes bench-java/FalseSharingBench.java
+java -XX:+PreserveFramePointer -XX:+UnlockDiagnosticVMOptions \
+  -XX:+DebugNonSafepoints \
+  -agentpath:/usr/local/lib/jprof/libjprof_agent.so \
+  -cp /tmp/classes FalseSharingBench 30
+```
+
+Run `jprof c2c --pid <pid> --duration 5 --db /tmp/jprof.db`, then
+`get_c2c_hotspots`. A real host run identified the same cache line on two
+worker tids with 359/325 local+remote HITM.
+
+---
+
+## Known limitations
+
+- **AMD LLC misses:** `LLC-load-misses` is not exposed per thread. `l3_misses`
+  is CCX-wide uncore and cannot be attributed to one PID. c2c works through IBS.
+- **Block latency:** block requests issued by filesystem/io-wq kworkers have no
+  pointer back to the io_uring request, so their `block_latency_ns` is `NULL`.
+  This is deliberately not estimated.
+- **c2c symbols:** `perf c2c` reports JIT addresses as `[JIT] tid`; cacheline,
+  tid and HITM counts are exact, but mapping the address to a Java method needs
+  a separate JVMTI/perf-map pass.
+- **VMs:** QEMU TCG and many guests expose no usable PMU/c2c events. `doctor`
+  reports the concrete reason instead of fake data.
+- **JFR:** the daemon user must match the JVM user for `jcmd` attach; use
+  `--service-user "$USER"`.
+- **Portability:** the portable bundle requires glibc 2.34+. For older hosts,
+  rebuild on that host or in an older-glibc container.
+
+---
+
+## Troubleshooting
+
+| Symptom | Check |
+|---|---|
+| `BPF_PROG_LOAD: Operation not permitted` | Run via the systemd daemon, or root, or `setcap` on `jprof`; check `doctor` capabilities |
+| `perf_event_open: Permission denied` | `CAP_PERFMON`/`kernel.perf_event_paranoid` |
+| `socket permission denied` | user in `jprof` group; re-login/new SSH session |
+| `jcmd not found` / JFR unavailable | set `JAVA_HOME`/`JPROF_JCMD` for the daemon; daemon user must match JVM user |
+| no Java frames / `[unknown]` | start with `-XX:+PreserveFramePointer -XX:+UnlockDiagnosticVMOptions -XX:+DebugNonSafepoints -agentpath:...`; add `break=` for FFM |
+| `llc_misses=NULL` | AMD limitation; use c2c |
+| `block_latency_ns=NULL` | block issue occurred in a kworker/btrfs; documented limit |
+| `perf c2c unavailable` | CPU/VM lacks PEBS/IBS/SPE; read the reason |
+| `GLIBC_2.34 not found` | bundle too new for host; rebuild on host or use an older-glibc build |
+| zero samples | wrong PID, target exited, or the daemon cannot read `/proc/<pid>` |
+
+---
+
+## Repository layout
+
+```text
+crates/jprof-common/      data model, SQLite, PMU/JFR/PSI/uring/handoff/c2c
+crates/jprof-bpf/         eBPF C + libbpf-rs collector
+crates/jprof-symbolizer/  JVMTI log parser, inlines, blazesym native/kernel
+crates/jprof-daemon/      privileged JSON-RPC daemon and queries
+crates/jprof-mcp/         MCP stdio server (17 tools)
+crates/jprof-cli/         `jprof` CLI, doctor, record, c2c, diff
+agent-jvmti/              C++ JVMTI agent
+scripts/                  build, gate, bundle, install, preflight
+packaging/                systemd unit, sysusers, tmpfiles
+bench-java/               InlineBench, JUring, JMH, false-sharing, blind test
+docs/                     USAGE, DEPLOYMENT, REMOTE, detailed reference
+SPEC.md                   normative data contracts
+REFERENCE.md              full development log and measurement evidence
+```
+
+---
+
+## Documentation
+
+- [docs/USAGE.md](docs/USAGE.md) — short setup and MCP usage.
+- [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) — systemd, caps, SELinux/AppArmor,
+  upgrade/uninstall, bare-metal checklist.
+- [docs/REMOTE.md](docs/REMOTE.md) — portable bundle, remote MCP over SSH,
+  offline DB analysis, JUring on another machine.
+- [REFERENCE.md](REFERENCE.md) — full design, gates and observed evidence.
+- [SPEC.md](SPEC.md) — schemas, rules and data contracts.
+- [AGENTS.md](AGENTS.md) — cross-agent entry point.
+- [.dsh/skills/jprof/SKILL.md](.dsh/skills/jprof/SKILL.md) — DSH skill.
+
+## Status
+
+Phases 0–4 are implemented and tested. The live gates pass in root QEMU/KVM;
+a real Fedora/AMD host run after `setcap` produced `BAREMETAL: PASS` with real
+IPC, c2c HITM, JFR, futex, 17 MCP tools and `dropped_events=0`. The workspace
+test suite currently passes 173 tests.

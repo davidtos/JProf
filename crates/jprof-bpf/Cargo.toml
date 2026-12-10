@@ -1,0 +1,18 @@
+[package]
+name = "jprof-bpf"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+build = "build.rs"
+
+[dependencies]
+anyhow.workspace = true
+libbpf-rs.workspace = true
+libc.workspace = true
+jprof-common = { path = "../jprof-common" }
+jprof-symbolizer = { path = "../jprof-symbolizer" }
+
+[build-dependencies]
+anyhow.workspace = true
+libbpf-cargo.workspace = true

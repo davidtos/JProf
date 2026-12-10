@@ -1,0 +1,305 @@
+//! SQLite session store: connection setup and the canonical schema.
+//!
+//! Every session lives in one SQLite database (WAL mode).  The schema below is
+//! the data contract from SPEC.md §4.3 and must not drift silently.
+
+use std::path::Path;
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use rusqlite::Connection;
+
+/// Full session-store schema (SPEC.md §4.3).
+///
+/// `IF NOT EXISTS` makes `jprof env` idempotent: pointing it at an existing
+/// session database must not destroy previous sessions.
+pub const SCHEMA_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS sessions (
+    id TEXT PRIMARY KEY,
+    pid INTEGER NOT NULL,
+    label TEXT,
+    start_mono_ns INTEGER NOT NULL,
+    end_mono_ns INTEGER,
+    start_wall_iso TEXT NOT NULL,
+    config_json TEXT NOT NULL,
+    dropped_events INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS env_snapshot (
+    session_id TEXT PRIMARY KEY REFERENCES sessions(id),
+    kernel_release TEXT NOT NULL,
+    cpu_topology_json TEXT NOT NULL,
+    block_devices_json TEXT NOT NULL,
+    cgroup_limits_json TEXT NOT NULL,
+    jvm_flags_text TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS methods (
+    session_id TEXT NOT NULL REFERENCES sessions(id),
+    method_id INTEGER NOT NULL,
+    class_name TEXT NOT NULL,
+    method_name TEXT NOT NULL,
+    signature TEXT NOT NULL,
+    source_file TEXT,
+    PRIMARY KEY (session_id, method_id)
+);
+
+CREATE TABLE IF NOT EXISTS folded_stacks (
+    session_id TEXT NOT NULL REFERENCES sessions(id),
+    kind TEXT NOT NULL,           -- 'cpu' | 'off_cpu' | 'syscall' | 'futex'
+    tid INTEGER NOT NULL,
+    thread_name TEXT NOT NULL,
+    stack_text TEXT NOT NULL,     -- semicolon-delimited frames bottom->top
+    sample_count INTEGER NOT NULL,
+    total_ns INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_folded_lookup ON folded_stacks(session_id, kind, tid);
+
+CREATE TABLE IF NOT EXISTS psi_samples (
+    session_id TEXT NOT NULL REFERENCES sessions(id),
+    ts_mono_ns INTEGER NOT NULL,
+    resource TEXT NOT NULL,       -- 'cpu' | 'memory' | 'io'
+    some_avg10 REAL NOT NULL,
+    full_avg10 REAL,
+    some_total_us INTEGER NOT NULL,
+    full_total_us INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS uring_histograms (
+    session_id TEXT NOT NULL REFERENCES sessions(id),
+    opcode INTEGER NOT NULL,
+    bucket_us INTEGER NOT NULL,   -- log2 upper bound in microseconds
+    count INTEGER NOT NULL,
+    async_worker_count INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS uring_outliers (
+    session_id TEXT NOT NULL REFERENCES sessions(id),
+    submit_ts_ns INTEGER NOT NULL,
+    complete_ts_ns INTEGER NOT NULL,
+    latency_ns INTEGER NOT NULL,
+    opcode INTEGER NOT NULL,
+    user_data INTEGER NOT NULL,
+    submit_tid INTEGER NOT NULL,
+    went_async_wq INTEGER NOT NULL,
+    block_latency_ns INTEGER,
+    submit_stack_text TEXT,
+    submit_stack_source TEXT,     -- 'jvmti-entry' | 'bpf-ffm-unwind' | NULL
+    res INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_uring_outliers_lat
+    ON uring_outliers(session_id, latency_ns DESC, submit_ts_ns ASC);
+
+CREATE TABLE IF NOT EXISTS handoff_latency (
+    session_id TEXT NOT NULL REFERENCES sessions(id),
+    producer_tgid INTEGER NOT NULL,
+    consumer_tgid INTEGER NOT NULL,
+    producer_tid INTEGER NOT NULL,
+    consumer_tid INTEGER NOT NULL,
+    count INTEGER NOT NULL,
+    total_ns INTEGER NOT NULL,
+    max_ns INTEGER NOT NULL,
+    histogram_json TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_handoff_session ON handoff_latency(session_id);
+
+CREATE TABLE IF NOT EXISTS pmu_windows (
+    session_id TEXT NOT NULL REFERENCES sessions(id),
+    cycles INTEGER,
+    instructions INTEGER,
+    llc_misses INTEGER,
+    branch_misses INTEGER,
+    ipc REAL
+);
+
+-- Cache-line contention / false-sharing hotspots from `perf c2c`.
+-- `loads`/`stores` are nullable: perf's Pareto table has no per-site load and
+-- store counts, so rows for a cacheline shared by several access sites store
+-- NULL instead of guessing.  `source` records how the row was derived.
+CREATE TABLE IF NOT EXISTS c2c_hotspots (
+    session_id TEXT NOT NULL REFERENCES sessions(id),
+    cacheline INTEGER NOT NULL,
+    pid INTEGER,
+    tid INTEGER,
+    symbol TEXT,
+    module TEXT,
+    local_hitm INTEGER NOT NULL,
+    remote_hitm INTEGER NOT NULL,
+    loads INTEGER,
+    stores INTEGER,
+    source TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_c2c_hotspots_hitm
+    ON c2c_hotspots(session_id, remote_hitm DESC, local_hitm DESC);
+"#;
+
+/// Open (creating if needed) a session database, enforce WAL + NORMAL, and
+/// ensure the schema exists.
+pub fn open_db(path: &Path) -> Result<Connection> {
+    if path != Path::new(":memory:") {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).with_context(|| {
+                    format!("creating session database directory {}", parent.display())
+                })?;
+            }
+        }
+    }
+
+    let conn = Connection::open(path)
+        .with_context(|| format!("opening session database {}", path.display()))?;
+    conn.busy_timeout(Duration::from_secs(5))
+        .context("setting SQLite busy timeout")?;
+    conn.pragma_update(None, "journal_mode", "WAL")
+        .context("enabling SQLite WAL mode")?;
+    conn.pragma_update(None, "synchronous", "NORMAL")
+        .context("setting SQLite synchronous=NORMAL")?;
+    conn.pragma_update(None, "foreign_keys", "ON")
+        .context("enabling SQLite foreign keys")?;
+    init_schema(&conn)?;
+    Ok(conn)
+}
+
+/// Create every table/index in [`SCHEMA_SQL`] if absent.
+///
+/// `CREATE TABLE IF NOT EXISTS` cannot add a column to an existing database,
+/// so additive columns are upgraded explicitly here.
+pub fn init_schema(conn: &Connection) -> Result<()> {
+    conn.execute_batch(SCHEMA_SQL)
+        .context("initializing jprof session schema")?;
+    ensure_column(conn, "uring_outliers", "submit_stack_source", "TEXT")?;
+    Ok(())
+}
+
+/// Add `column` to `table` when the column is missing.  This is the SQLite
+/// equivalent of an additive migration and runs on every open.
+fn ensure_column(conn: &Connection, table: &str, column: &str, column_type: &str) -> Result<()> {
+    let mut stmt = conn
+        .prepare(&format!("PRAGMA table_info({table})"))
+        .with_context(|| format!("preparing PRAGMA table_info({table})"))?;
+    let columns = stmt
+        .query_map([], |row| row.get::<_, String>(1))
+        .with_context(|| format!("reading PRAGMA table_info({table})"))?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .with_context(|| format!("collecting columns of {table}"))?;
+    if columns.iter().any(|existing| existing == column) {
+        return Ok(());
+    }
+    conn.execute(
+        &format!("ALTER TABLE {table} ADD COLUMN {column} {column_type}"),
+        [],
+    )
+    .with_context(|| format!("adding column {table}.{column}"))?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn schema_upgrades_an_existing_database_with_c2c_table() {
+        let conn = Connection::open_in_memory().unwrap();
+        // Simulate a database created before the c2c extension existed.
+        conn.execute_batch(
+            "CREATE TABLE sessions (
+                 id TEXT PRIMARY KEY,
+                 pid INTEGER NOT NULL,
+                 label TEXT,
+                 start_mono_ns INTEGER NOT NULL,
+                 end_mono_ns INTEGER,
+                 start_wall_iso TEXT NOT NULL,
+                 config_json TEXT NOT NULL,
+                 dropped_events INTEGER NOT NULL DEFAULT 0
+             );",
+        )
+        .unwrap();
+        init_schema(&conn).unwrap();
+        let found: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='c2c_hotspots'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(found, 1);
+        let index: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_c2c_hotspots_hitm'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(index, 1);
+    }
+
+    #[test]
+    fn schema_upgrades_an_existing_database_with_uring_submit_stack_source() {
+        let conn = Connection::open_in_memory().unwrap();
+        // Simulate a database created before METHOD_ENTER attribution existed.
+        conn.execute_batch(
+            "CREATE TABLE uring_outliers (
+                 session_id TEXT NOT NULL,
+                 submit_ts_ns INTEGER NOT NULL,
+                 complete_ts_ns INTEGER NOT NULL,
+                 latency_ns INTEGER NOT NULL,
+                 opcode INTEGER NOT NULL,
+                 user_data INTEGER NOT NULL,
+                 submit_tid INTEGER NOT NULL,
+                 went_async_wq INTEGER NOT NULL,
+                 block_latency_ns INTEGER,
+                 submit_stack_text TEXT,
+                 res INTEGER NOT NULL
+             );",
+        )
+        .unwrap();
+        init_schema(&conn).unwrap();
+        let mut stmt = conn.prepare("PRAGMA table_info(uring_outliers)").unwrap();
+        let columns: Vec<String> = stmt
+            .query_map([], |row| row.get(1))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(
+            columns.iter().any(|column| column == "submit_stack_source"),
+            "submit_stack_source missing after upgrade: {columns:?}"
+        );
+        // The upgrade is idempotent.
+        init_schema(&conn).unwrap();
+    }
+
+    #[test]
+    fn schema_creates_all_tables() {
+        let conn = Connection::open_in_memory().unwrap();
+        init_schema(&conn).unwrap();
+        let mut stmt = conn
+            .prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")
+            .unwrap();
+        let tables: Vec<String> = stmt
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        for expected in [
+            "c2c_hotspots",
+            "env_snapshot",
+            "folded_stacks",
+            "handoff_latency",
+            "methods",
+            "pmu_windows",
+            "psi_samples",
+            "sessions",
+            "uring_histograms",
+            "uring_outliers",
+        ] {
+            assert!(
+                tables.iter().any(|t| t == expected),
+                "missing table {expected}; got {tables:?}"
+            );
+        }
+    }
+}

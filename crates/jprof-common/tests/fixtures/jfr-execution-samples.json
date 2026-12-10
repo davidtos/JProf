@@ -1,0 +1,1830 @@
+{
+  "recording": {
+    "events": [
+      {
+        "type": "jdk.ExecutionSample",
+        "values": {
+          "startTime": "2026-12-09T21:05:36.329910079+01:00",
+          "sampledThread": {
+            "osName": "main",
+            "osThreadId": 400053,
+            "javaName": "main",
+            "javaThreadId": 3,
+            "group": {
+              "parent": {
+                "parent": null,
+                "name": "system"
+              },
+              "name": "main"
+            },
+            "virtual": false
+          },
+          "stackTrace": {
+            "truncated": false,
+            "frames": [
+              {
+                "method": {
+                  "type": {
+                    "classLoader": {
+                      "type": {
+                        "classLoader": {
+                          "type": null,
+                          "name": "bootstrap"
+                        },
+                        "name": "jdk/internal/loader/ClassLoaders$AppClassLoader",
+                        "package": {
+                          "name": "jdk/internal/loader",
+                          "module": {
+                            "name": "java.base",
+                            "version": "25.0.5.1",
+                            "location": "jrt:/java.base",
+                            "classLoader": {
+                              "type": null,
+                              "name": "bootstrap"
+                            }
+                          },
+                          "exported": true
+                        },
+                        "modifiers": 10,
+                        "hidden": false
+                      },
+                      "name": "app"
+                    },
+                    "name": "ExecBench",
+                    "package": null,
+                    "modifiers": 1,
+                    "hidden": false
+                  },
+                  "name": "chainB",
+                  "descriptor": "(I)V",
+                  "modifiers": 8,
+                  "hidden": false
+                },
+                "lineNumber": 4,
+                "bytecodeIndex": 21,
+                "type": "JIT compiled"
+              },
+              {
+                "method": {
+                  "type": {
+                    "classLoader": {
+                      "type": {
+                        "classLoader": {
+                          "type": null,
+                          "name": "bootstrap"
+                        },
+                        "name": "jdk/internal/loader/ClassLoaders$AppClassLoader",
+                        "package": {
+                          "name": "jdk/internal/loader",
+                          "module": {
+                            "name": "java.base",
+                            "version": "25.0.5.1",
+                            "location": "jrt:/java.base",
+                            "classLoader": {
+                              "type": null,
+                              "name": "bootstrap"
+                            }
+                          },
+                          "exported": true
+                        },
+                        "modifiers": 10,
+                        "hidden": false
+                      },
+                      "name": "app"
+                    },
+                    "name": "ExecBench",
+                    "package": null,
+                    "modifiers": 1,
+                    "hidden": false
+                  },
+                  "name": "nested",
+                  "descriptor": "(I)V",
+                  "modifiers": 8,
+                  "hidden": false
+                },
+                "lineNumber": 5,
+                "bytecodeIndex": 5,
+                "type": "JIT compiled"
+              },
+              {
+                "method": {
+                  "type": {
+                    "classLoader": {
+                      "type": {
+                        "classLoader": {
+                          "type": null,
+                          "name": "bootstrap"
+                        },
+                        "name": "jdk/internal/loader/ClassLoaders$AppClassLoader",
+                        "package": {
+                          "name": "jdk/internal/loader",
+                          "module": {
+                            "name": "java.base",
+                            "version": "25.0.5.1",
+                            "location": "jrt:/java.base",
+                            "classLoader": {
+                              "type": null,
+                              "name": "bootstrap"
+                            }
+                          },
+                          "exported": true
+                        },
+                        "modifiers": 10,
+                        "hidden": false
+                      },
+                      "name": "app"
+                    },
+                    "name": "ExecBench",
+                    "package": null,
+                    "modifiers": 1,
+                    "hidden": false
+                  },
+                  "name": "main",
+                  "descriptor": "([Ljava/lang/String;)V",
+                  "modifiers": 9,
+                  "hidden": false
+                },
+                "lineNumber": 9,
+                "bytecodeIndex": 21,
+                "type": "Interpreted"
+              }
+            ]
+          },
+          "state": "STATE_RUNNABLE"
+        }
+      },
+      {
+        "type": "jdk.ExecutionSample",
+        "values": {
+          "startTime": "2026-12-09T21:05:36.339992259+01:00",
+          "sampledThread": {
+            "osName": "main",
+            "osThreadId": 400053,
+            "javaName": "main",
+            "javaThreadId": 3,
+            "group": {
+              "parent": {
+                "parent": null,
+                "name": "system"
+              },
+              "name": "main"
+            },
+            "virtual": false
+          },
+          "stackTrace": {
+            "truncated": false,
+            "frames": [
+              {
+                "method": {
+                  "type": {
+                    "classLoader": {
+                      "type": {
+                        "classLoader": {
+                          "type": null,
+                          "name": "bootstrap"
+                        },
+                        "name": "jdk/internal/loader/ClassLoaders$AppClassLoader",
+                        "package": {
+                          "name": "jdk/internal/loader",
+                          "module": {
+                            "name": "java.base",
+                            "version": "25.0.5.1",
+                            "location": "jrt:/java.base",
+                            "classLoader": {
+                              "type": null,
+                              "name": "bootstrap"
+                            }
+                          },
+                          "exported": true
+                        },
+                        "modifiers": 10,
+                        "hidden": false
+                      },
+                      "name": "app"
+                    },
+                    "name": "ExecBench",
+                    "package": null,
+                    "modifiers": 1,
+                    "hidden": false
+                  },
+                  "name": "chainA",
+                  "descriptor": "(I)V",
+                  "modifiers": 8,
+                  "hidden": false
+                },
+                "lineNumber": 3,
+                "bytecodeIndex": 20,
+                "type": "JIT compiled"
+              },
+              {
+                "method": {
+                  "type": {
+                    "classLoader": {
+                      "type": {
+                        "classLoader": {
+                          "type": null,
+                          "name": "bootstrap"
+                        },
+                        "name": "jdk/internal/loader/ClassLoaders$AppClassLoader",
+                        "package": {
+                          "name": "jdk/internal/loader",
+                          "module": {
+                            "name": "java.base",
+                            "version": "25.0.5.1",
+                            "location": "jrt:/java.base",
+                            "classLoader": {
+                              "type": null,
+                              "name": "bootstrap"
+                            }
+                          },
+                          "exported": true
+                        },
+                        "modifiers": 10,
+                        "hidden": false
+                      },
+                      "name": "app"
+                    },
+                    "name": "ExecBench",
+                    "package": null,
+                    "modifiers": 1,
+                    "hidden": false
+                  },
+                  "name": "nested",
+                  "descriptor": "(I)V",
+                  "modifiers": 8,
+                  "hidden": false
+                },
+                "lineNumber": 5,
+                "bytecodeIndex": 1,
+                "type": "JIT compiled"
+              },
+              {
+                "method": {
+                  "type": {
+                    "classLoader": {
+                      "type": {
+                        "classLoader": {
+                          "type": null,
+                          "name": "bootstrap"
+                        },
+                        "name": "jdk/internal/loader/ClassLoaders$AppClassLoader",
+                        "package": {
+                          "name": "jdk/internal/loader",
+                          "module": {
+                            "name": "java.base",
+                            "version": "25.0.5.1",
+                            "location": "jrt:/java.base",
+                            "classLoader": {
+                              "type": null,
+                              "name": "bootstrap"
+                            }
+                          },
+                          "exported": true
+                        },
+                        "modifiers": 10,
+                        "hidden": false
+                      },
+                      "name": "app"
+                    },
+                    "name": "ExecBench",
+                    "package": null,
+                    "modifiers": 1,
+                    "hidden": false
+                  },
+                  "name": "main",
+                  "descriptor": "([Ljava/lang/String;)V",
+                  "modifiers": 9,
+                  "hidden": false
+                },
+                "lineNumber": 9,
+                "bytecodeIndex": 21,
+                "type": "Interpreted"
+              }
+            ]
+          },
+          "state": "STATE_RUNNABLE"
+        }
+      },
+      {
+        "type": "jdk.ExecutionSample",
+        "values": {
+          "startTime": "2026-12-09T21:05:36.350077443+01:00",
+          "sampledThread": {
+            "osName": "main",
+            "osThreadId": 400053,
+            "javaName": "main",
+            "javaThreadId": 3,
+            "group": {
+              "parent": {
+                "parent": null,
+                "name": "system"
+              },
+              "name": "main"
+            },
+            "virtual": false
+          },
+          "stackTrace": {
+            "truncated": false,
+            "frames": [
+              {
+                "method": {
+                  "type": {
+                    "classLoader": {
+                      "type": {
+                        "classLoader": {
+                          "type": null,
+                          "name": "bootstrap"
+                        },
+                        "name": "jdk/internal/loader/ClassLoaders$AppClassLoader",
+                        "package": {
+                          "name": "jdk/internal/loader",
+                          "module": {
+                            "name": "java.base",
+                            "version": "25.0.5.1",
+                            "location": "jrt:/java.base",
+                            "classLoader": {
+                              "type": null,
+                              "name": "bootstrap"
+                            }
+                          },
+                          "exported": true
+                        },
+                        "modifiers": 10,
+                        "hidden": false
+                      },
+                      "name": "app"
+                    },
+                    "name": "ExecBench",
+                    "package": null,
+                    "modifiers": 1,
+                    "hidden": false
+                  },
+                  "name": "chainB",
+                  "descriptor": "(I)V",
+                  "modifiers": 8,
+                  "hidden": false
+                },
+                "lineNumber": 4,
+                "bytecodeIndex": 21,
+                "type": "JIT compiled"
+              },
+              {
+                "method": {
+                  "type": {
+                    "classLoader": {
+                      "type": {
+                        "classLoader": {
+                          "type": null,
+                          "name": "bootstrap"
+                        },
+                        "name": "jdk/internal/loader/ClassLoaders$AppClassLoader",
+                        "package": {
+                          "name": "jdk/internal/loader",
+                          "module": {
+                            "name": "java.base",
+                            "version": "25.0.5.1",
+                            "location": "jrt:/java.base",
+                            "classLoader": {
+                              "type": null,
+                              "name": "bootstrap"
+                            }
+                          },
+                          "exported": true
+                        },
+                        "modifiers": 10,
+                        "hidden": false
+                      },
+                      "name": "app"
+                    },
+                    "name": "ExecBench",
+                    "package": null,
+                    "modifiers": 1,
+                    "hidden": false
+                  },
+                  "name": "nested",
+                  "descriptor": "(I)V",
+                  "modifiers": 8,
+                  "hidden": false
+                },
+                "lineNumber": 5,
+                "bytecodeIndex": 5,
+                "type": "JIT compiled"
+              },
+              {
+                "method": {
+                  "type": {
+                    "classLoader": {
+                      "type": {
+                        "classLoader": {
+                          "type": null,
+                          "name": "bootstrap"
+                        },
+                        "name": "jdk/internal/loader/ClassLoaders$AppClassLoader",
+                        "package": {
+                          "name": "jdk/internal/loader",
+                          "module": {
+                            "name": "java.base",
+                            "version": "25.0.5.1",
+                            "location": "jrt:/java.base",
+                            "classLoader": {
+                              "type": null,
+                              "name": "bootstrap"
+                            }
+                          },
+                          "exported": true
+                        },
+                        "modifiers": 10,
+                        "hidden": false
+                      },
+                      "name": "app"
+                    },
+                    "name": "ExecBench",
+                    "package": null,
+                    "modifiers": 1,
+                    "hidden": false
+                  },
+                  "name": "main",
+                  "descriptor": "([Ljava/lang/String;)V",
+                  "modifiers": 9,
+                  "hidden": false
+                },
+                "lineNumber": 9,
+                "bytecodeIndex": 21,
+                "type": "Interpreted"
+              }
+            ]
+          },
+          "state": "STATE_RUNNABLE"
+        }
+      },
+      {
+        "type": "jdk.ExecutionSample",
+        "values": {
+          "startTime": "2026-12-09T21:05:36.390543058+01:00",
+          "sampledThread": {
+            "osName": "main",
+            "osThreadId": 400053,
+            "javaName": "main",
+            "javaThreadId": 3,
+            "group": {
+              "parent": {
+                "parent": null,
+                "name": "system"
+              },
+              "name": "main"
+            },
+            "virtual": false
+          },
+          "stackTrace": {
+            "truncated": false,
+            "frames": [
+              {
+                "method": {
+                  "type": {
+                    "classLoader": {
+                      "type": {
+                        "classLoader": {
+                          "type": null,
+                          "name": "bootstrap"
+                        },
+                        "name": "jdk/internal/loader/ClassLoaders$AppClassLoader",
+                        "package": {
+                          "name": "jdk/internal/loader",
+                          "module": {
+                            "name": "java.base",
+                            "version": "25.0.5.1",
+                            "location": "jrt:/java.base",
+                            "classLoader": {
+                              "type": null,
+                              "name": "bootstrap"
+                            }
+                          },
+                          "exported": true
+                        },
+                        "modifiers": 10,
+                        "hidden": false
+                      },
+                      "name": "app"
+                    },
+                    "name": "ExecBench",
+                    "package": null,
+                    "modifiers": 1,
+                    "hidden": false
+                  },
+                  "name": "chainA",
+                  "descriptor": "(I)V",
+                  "modifiers": 8,
+                  "hidden": false
+                },
+                "lineNumber": 3,
+                "bytecodeIndex": 20,
+                "type": "Inlined"
+              },
+              {
+                "method": {
+                  "type": {
+                    "classLoader": {
+                      "type": {
+                        "classLoader": {
+                          "type": null,
+                          "name": "bootstrap"
+                        },
+                        "name": "jdk/internal/loader/ClassLoaders$AppClassLoader",
+                        "package": {
+                          "name": "jdk/internal/loader",
+                          "module": {
+                            "name": "java.base",
+                            "version": "25.0.5.1",
+                            "location": "jrt:/java.base",
+                            "classLoader": {
+                              "type": null,
+                              "name": "bootstrap"
+                            }
+                          },
+                          "exported": true
+                        },
+                        "modifiers": 10,
+                        "hidden": false
+                      },
+                      "name": "app"
+                    },
+                    "name": "ExecBench",
+                    "package": null,
+                    "modifiers": 1,
+                    "hidden": false
+                  },
+                  "name": "nested",
+                  "descriptor": "(I)V",
+                  "modifiers": 8,
+                  "hidden": false
+                },
+                "lineNumber": 5,
+                "bytecodeIndex": 1,
+                "type": "JIT compiled"
+              },
+              {
+                "method": {
+                  "type": {
+                    "classLoader": {
+                      "type": {
+                        "classLoader": {
+                          "type": null,
+                          "name": "bootstrap"
+                        },
+                        "name": "jdk/internal/loader/ClassLoaders$AppClassLoader",
+                        "package": {
+                          "name": "jdk/internal/loader",
+                          "module": {
+                            "name": "java.base",
+                            "version": "25.0.5.1",
+                            "location": "jrt:/java.base",
+                            "classLoader": {
+                              "type": null,
+                              "name": "bootstrap"
+                            }
+                          },
+                          "exported": true
+                        },
+                        "modifiers": 10,
+                        "hidden": false
+                      },
+                      "name": "app"
+                    },
+                    "name": "ExecBench",
+                    "package": null,
+                    "modifiers": 1,
+                    "hidden": false
+                  },
+                  "name": "main",
+                  "descriptor": "([Ljava/lang/String;)V",
+                  "modifiers": 9,
+                  "hidden": false
+                },
+                "lineNumber": 9,
+                "bytecodeIndex": 21,
+                "type": "Interpreted"
+              }
+            ]
+          },
+          "state": "STATE_RUNNABLE"
+        }
+      },
+      {
+        "type": "jdk.ExecutionSample",
+        "values": {
+          "startTime": "2026-12-09T21:05:36.461932204+01:00",
+          "sampledThread": {
+            "osName": "main",
+            "osThreadId": 400053,
+            "javaName": "main",
+            "javaThreadId": 3,
+            "group": {
+              "parent": {
+                "parent": null,
+                "name": "system"
+              },
+              "name": "main"
+            },
+            "virtual": false
+          },
+          "stackTrace": {
+            "truncated": false,
+            "frames": [
+              {
+                "method": {
+                  "type": {
+                    "classLoader": {
+                      "type": {
+                        "classLoader": {
+                          "type": null,
+                          "name": "bootstrap"
+                        },
+                        "name": "jdk/internal/loader/ClassLoaders$AppClassLoader",
+                        "package": {
+                          "name": "jdk/internal/loader",
+                          "module": {
+                            "name": "java.base",
+                            "version": "25.0.5.1",
+                            "location": "jrt:/java.base",
+                            "classLoader": {
+                              "type": null,
+                              "name": "bootstrap"
+                            }
+                          },
+                          "exported": true
+                        },
+                        "modifiers": 10,
+                        "hidden": false
+                      },
+                      "name": "app"
+                    },
+                    "name": "ExecBench",
+                    "package": null,
+                    "modifiers": 1,
+                    "hidden": false
+                  },
+                  "name": "chainB",
+                  "descriptor": "(I)V",
+                  "modifiers": 8,
+                  "hidden": false
+                },
+                "lineNumber": 4,
+                "bytecodeIndex": 21,
+                "type": "Inlined"
+              },
+              {
+                "method": {
+                  "type": {
+                    "classLoader": {
+                      "type": {
+                        "classLoader": {
+                          "type": null,
+                          "name": "bootstrap"
+                        },
+                        "name": "jdk/internal/loader/ClassLoaders$AppClassLoader",
+                        "package": {
+                          "name": "jdk/internal/loader",
+                          "module": {
+                            "name": "java.base",
+                            "version": "25.0.5.1",
+                            "location": "jrt:/java.base",
+                            "classLoader": {
+                              "type": null,
+                              "name": "bootstrap"
+                            }
+                          },
+                          "exported": true
+                        },
+                        "modifiers": 10,
+                        "hidden": false
+                      },
+                      "name": "app"
+                    },
+                    "name": "ExecBench",
+                    "package": null,
+                    "modifiers": 1,
+                    "hidden": false
+                  },
+                  "name": "nested",
+                  "descriptor": "(I)V",
+                  "modifiers": 8,
+                  "hidden": false
+                },
+                "lineNumber": 5,
+                "bytecodeIndex": 5,
+                "type": "JIT compiled"
+              },
+              {
+                "method": {
+                  "type": {
+                    "classLoader": {
+                      "type": {
+                        "classLoader": {
+                          "type": null,
+                          "name": "bootstrap"
+                        },
+                        "name": "jdk/internal/loader/ClassLoaders$AppClassLoader",
+                        "package": {
+                          "name": "jdk/internal/loader",
+                          "module": {
+                            "name": "java.base",
+                            "version": "25.0.5.1",
+                            "location": "jrt:/java.base",
+                            "classLoader": {
+                              "type": null,
+                              "name": "bootstrap"
+                            }
+                          },
+                          "exported": true
+                        },
+                        "modifiers": 10,
+                        "hidden": false
+                      },
+                      "name": "app"
+                    },
+                    "name": "ExecBench",
+                    "package": null,
+                    "modifiers": 1,
+                    "hidden": false
+                  },
+                  "name": "main",
+                  "descriptor": "([Ljava/lang/String;)V",
+                  "modifiers": 9,
+                  "hidden": false
+                },
+                "lineNumber": 9,
+                "bytecodeIndex": 21,
+                "type": "Interpreted"
+              }
+            ]
+          },
+          "state": "STATE_RUNNABLE"
+        }
+      },
+      {
+        "type": "jdk.ExecutionSample",
+        "values": {
+          "startTime": "2026-12-09T21:05:36.594115666+01:00",
+          "sampledThread": {
+            "osName": "main",
+            "osThreadId": 400053,
+            "javaName": "main",
+            "javaThreadId": 3,
+            "group": {
+              "parent": {
+                "parent": null,
+                "name": "system"
+              },
+              "name": "main"
+            },
+            "virtual": false
+          },
+          "stackTrace": {
+            "truncated": false,
+            "frames": [
+              {
+                "method": {
+                  "type": {
+                    "classLoader": {
+                      "type": {
+                        "classLoader": {
+                          "type": null,
+                          "name": "bootstrap"
+                        },
+                        "name": "jdk/internal/loader/ClassLoaders$AppClassLoader",
+                        "package": {
+                          "name": "jdk/internal/loader",
+                          "module": {
+                            "name": "java.base",
+                            "version": "25.0.5.1",
+                            "location": "jrt:/java.base",
+                            "classLoader": {
+                              "type": null,
+                              "name": "bootstrap"
+                            }
+                          },
+                          "exported": true
+                        },
+                        "modifiers": 10,
+                        "hidden": false
+                      },
+                      "name": "app"
+                    },
+                    "name": "ExecBench",
+                    "package": null,
+                    "modifiers": 1,
+                    "hidden": false
+                  },
+                  "name": "chainB",
+                  "descriptor": "(I)V",
+                  "modifiers": 8,
+                  "hidden": false
+                },
+                "lineNumber": 4,
+                "bytecodeIndex": 21,
+                "type": "Inlined"
+              },
+              {
+                "method": {
+                  "type": {
+                    "classLoader": {
+                      "type": {
+                        "classLoader": {
+                          "type": null,
+                          "name": "bootstrap"
+                        },
+                        "name": "jdk/internal/loader/ClassLoaders$AppClassLoader",
+                        "package": {
+                          "name": "jdk/internal/loader",
+                          "module": {
+                            "name": "java.base",
+                            "version": "25.0.5.1",
+                            "location": "jrt:/java.base",
+                            "classLoader": {
+                              "type": null,
+                              "name": "bootstrap"
+                            }
+                          },
+                          "exported": true
+                        },
+                        "modifiers": 10,
+                        "hidden": false
+                      },
+                      "name": "app"
+                    },
+                    "name": "ExecBench",
+                    "package": null,
+                    "modifiers": 1,
+                    "hidden": false
+                  },
+                  "name": "nested",
+                  "descriptor": "(I)V",
+                  "modifiers": 8,
+                  "hidden": false
+                },
+                "lineNumber": 5,
+                "bytecodeIndex": 5,
+                "type": "JIT compiled"
+              },
+              {
+                "method": {
+                  "type": {
+                    "classLoader": {
+                      "type": {
+                        "classLoader": {
+                          "type": null,
+                          "name": "bootstrap"
+                        },
+                        "name": "jdk/internal/loader/ClassLoaders$AppClassLoader",
+                        "package": {
+                          "name": "jdk/internal/loader",
+                          "module": {
+                            "name": "java.base",
+                            "version": "25.0.5.1",
+                            "location": "jrt:/java.base",
+                            "classLoader": {
+                              "type": null,
+                              "name": "bootstrap"
+                            }
+                          },
+                          "exported": true
+                        },
+                        "modifiers": 10,
+                        "hidden": false
+                      },
+                      "name": "app"
+                    },
+                    "name": "ExecBench",
+                    "package": null,
+                    "modifiers": 1,
+                    "hidden": false
+                  },
+                  "name": "main",
+                  "descriptor": "([Ljava/lang/String;)V",
+                  "modifiers": 9,
+                  "hidden": false
+                },
+                "lineNumber": 9,
+                "bytecodeIndex": 21,
+                "type": "Interpreted"
+              }
+            ]
+          },
+          "state": "STATE_RUNNABLE"
+        }
+      },
+      {
+        "type": "jdk.ExecutionSample",
+        "values": {
+          "startTime": "2026-12-09T21:05:36.856656825+01:00",
+          "sampledThread": {
+            "osName": "main",
+            "osThreadId": 400053,
+            "javaName": "main",
+            "javaThreadId": 3,
+            "group": {
+              "parent": {
+                "parent": null,
+                "name": "system"
+              },
+              "name": "main"
+            },
+            "virtual": false
+          },
+          "stackTrace": {
+            "truncated": false,
+            "frames": [
+              {
+                "method": {
+                  "type": {
+                    "classLoader": {
+                      "type": {
+                        "classLoader": {
+                          "type": null,
+                          "name": "bootstrap"
+                        },
+                        "name": "jdk/internal/loader/ClassLoaders$AppClassLoader",
+                        "package": {
+                          "name": "jdk/internal/loader",
+                          "module": {
+                            "name": "java.base",
+                            "version": "25.0.5.1",
+                            "location": "jrt:/java.base",
+                            "classLoader": {
+                              "type": null,
+                              "name": "bootstrap"
+                            }
+                          },
+                          "exported": true
+                        },
+                        "modifiers": 10,
+                        "hidden": false
+                      },
+                      "name": "app"
+                    },
+                    "name": "ExecBench",
+                    "package": null,
+                    "modifiers": 1,
+                    "hidden": false
+                  },
+                  "name": "chainA",
+                  "descriptor": "(I)V",
+                  "modifiers": 8,
+                  "hidden": false
+                },
+                "lineNumber": 3,
+                "bytecodeIndex": 20,
+                "type": "JIT compiled"
+              },
+              {
+                "method": {
+                  "type": {
+                    "classLoader": {
+                      "type": {
+                        "classLoader": {
+                          "type": null,
+                          "name": "bootstrap"
+                        },
+                        "name": "jdk/internal/loader/ClassLoaders$AppClassLoader",
+                        "package": {
+                          "name": "jdk/internal/loader",
+                          "module": {
+                            "name": "java.base",
+                            "version": "25.0.5.1",
+                            "location": "jrt:/java.base",
+                            "classLoader": {
+                              "type": null,
+                              "name": "bootstrap"
+                            }
+                          },
+                          "exported": true
+                        },
+                        "modifiers": 10,
+                        "hidden": false
+                      },
+                      "name": "app"
+                    },
+                    "name": "ExecBench",
+                    "package": null,
+                    "modifiers": 1,
+                    "hidden": false
+                  },
+                  "name": "nested",
+                  "descriptor": "(I)V",
+                  "modifiers": 8,
+                  "hidden": false
+                },
+                "lineNumber": 5,
+                "bytecodeIndex": 1,
+                "type": "Inlined"
+              },
+              {
+                "method": {
+                  "type": {
+                    "classLoader": {
+                      "type": {
+                        "classLoader": {
+                          "type": null,
+                          "name": "bootstrap"
+                        },
+                        "name": "jdk/internal/loader/ClassLoaders$AppClassLoader",
+                        "package": {
+                          "name": "jdk/internal/loader",
+                          "module": {
+                            "name": "java.base",
+                            "version": "25.0.5.1",
+                            "location": "jrt:/java.base",
+                            "classLoader": {
+                              "type": null,
+                              "name": "bootstrap"
+                            }
+                          },
+                          "exported": true
+                        },
+                        "modifiers": 10,
+                        "hidden": false
+                      },
+                      "name": "app"
+                    },
+                    "name": "ExecBench",
+                    "package": null,
+                    "modifiers": 1,
+                    "hidden": false
+                  },
+                  "name": "main",
+                  "descriptor": "([Ljava/lang/String;)V",
+                  "modifiers": 9,
+                  "hidden": false
+                },
+                "lineNumber": 9,
+                "bytecodeIndex": 21,
+                "type": "JIT compiled"
+              }
+            ]
+          },
+          "state": "STATE_RUNNABLE"
+        }
+      },
+      {
+        "type": "jdk.ExecutionSample",
+        "values": {
+          "startTime": "2026-12-09T21:05:37.271888179+01:00",
+          "sampledThread": {
+            "osName": "main",
+            "osThreadId": 400053,
+            "javaName": "main",
+            "javaThreadId": 3,
+            "group": {
+              "parent": {
+                "parent": null,
+                "name": "system"
+              },
+              "name": "main"
+            },
+            "virtual": false
+          },
+          "stackTrace": {
+            "truncated": false,
+            "frames": [
+              {
+                "method": {
+                  "type": {
+                    "classLoader": {
+                      "type": {
+                        "classLoader": {
+                          "type": null,
+                          "name": "bootstrap"
+                        },
+                        "name": "jdk/internal/loader/ClassLoaders$AppClassLoader",
+                        "package": {
+                          "name": "jdk/internal/loader",
+                          "module": {
+                            "name": "java.base",
+                            "version": "25.0.5.1",
+                            "location": "jrt:/java.base",
+                            "classLoader": {
+                              "type": null,
+                              "name": "bootstrap"
+                            }
+                          },
+                          "exported": true
+                        },
+                        "modifiers": 10,
+                        "hidden": false
+                      },
+                      "name": "app"
+                    },
+                    "name": "ExecBench",
+                    "package": null,
+                    "modifiers": 1,
+                    "hidden": false
+                  },
+                  "name": "chainB",
+                  "descriptor": "(I)V",
+                  "modifiers": 8,
+                  "hidden": false
+                },
+                "lineNumber": 4,
+                "bytecodeIndex": 21,
+                "type": "Inlined"
+              },
+              {
+                "method": {
+                  "type": {
+                    "classLoader": {
+                      "type": {
+                        "classLoader": {
+                          "type": null,
+                          "name": "bootstrap"
+                        },
+                        "name": "jdk/internal/loader/ClassLoaders$AppClassLoader",
+                        "package": {
+                          "name": "jdk/internal/loader",
+                          "module": {
+                            "name": "java.base",
+                            "version": "25.0.5.1",
+                            "location": "jrt:/java.base",
+                            "classLoader": {
+                              "type": null,
+                              "name": "bootstrap"
+                            }
+                          },
+                          "exported": true
+                        },
+                        "modifiers": 10,
+                        "hidden": false
+                      },
+                      "name": "app"
+                    },
+                    "name": "ExecBench",
+                    "package": null,
+                    "modifiers": 1,
+                    "hidden": false
+                  },
+                  "name": "nested",
+                  "descriptor": "(I)V",
+                  "modifiers": 8,
+                  "hidden": false
+                },
+                "lineNumber": 5,
+                "bytecodeIndex": 5,
+                "type": "Inlined"
+              },
+              {
+                "method": {
+                  "type": {
+                    "classLoader": {
+                      "type": {
+                        "classLoader": {
+                          "type": null,
+                          "name": "bootstrap"
+                        },
+                        "name": "jdk/internal/loader/ClassLoaders$AppClassLoader",
+                        "package": {
+                          "name": "jdk/internal/loader",
+                          "module": {
+                            "name": "java.base",
+                            "version": "25.0.5.1",
+                            "location": "jrt:/java.base",
+                            "classLoader": {
+                              "type": null,
+                              "name": "bootstrap"
+                            }
+                          },
+                          "exported": true
+                        },
+                        "modifiers": 10,
+                        "hidden": false
+                      },
+                      "name": "app"
+                    },
+                    "name": "ExecBench",
+                    "package": null,
+                    "modifiers": 1,
+                    "hidden": false
+                  },
+                  "name": "main",
+                  "descriptor": "([Ljava/lang/String;)V",
+                  "modifiers": 9,
+                  "hidden": false
+                },
+                "lineNumber": 9,
+                "bytecodeIndex": 21,
+                "type": "JIT compiled"
+              }
+            ]
+          },
+          "state": "STATE_RUNNABLE"
+        }
+      },
+      {
+        "type": "jdk.ExecutionSample",
+        "values": {
+          "startTime": "2026-12-09T21:05:37.677521294+01:00",
+          "sampledThread": {
+            "osName": "main",
+            "osThreadId": 400053,
+            "javaName": "main",
+            "javaThreadId": 3,
+            "group": {
+              "parent": {
+                "parent": null,
+                "name": "system"
+              },
+              "name": "main"
+            },
+            "virtual": false
+          },
+          "stackTrace": {
+            "truncated": false,
+            "frames": [
+              {
+                "method": {
+                  "type": {
+                    "classLoader": {
+                      "type": {
+                        "classLoader": {
+                          "type": null,
+                          "name": "bootstrap"
+                        },
+                        "name": "jdk/internal/loader/ClassLoaders$AppClassLoader",
+                        "package": {
+                          "name": "jdk/internal/loader",
+                          "module": {
+                            "name": "java.base",
+                            "version": "25.0.5.1",
+                            "location": "jrt:/java.base",
+                            "classLoader": {
+                              "type": null,
+                              "name": "bootstrap"
+                            }
+                          },
+                          "exported": true
+                        },
+                        "modifiers": 10,
+                        "hidden": false
+                      },
+                      "name": "app"
+                    },
+                    "name": "ExecBench",
+                    "package": null,
+                    "modifiers": 1,
+                    "hidden": false
+                  },
+                  "name": "chainA",
+                  "descriptor": "(I)V",
+                  "modifiers": 8,
+                  "hidden": false
+                },
+                "lineNumber": 3,
+                "bytecodeIndex": 20,
+                "type": "Inlined"
+              },
+              {
+                "method": {
+                  "type": {
+                    "classLoader": {
+                      "type": {
+                        "classLoader": {
+                          "type": null,
+                          "name": "bootstrap"
+                        },
+                        "name": "jdk/internal/loader/ClassLoaders$AppClassLoader",
+                        "package": {
+                          "name": "jdk/internal/loader",
+                          "module": {
+                            "name": "java.base",
+                            "version": "25.0.5.1",
+                            "location": "jrt:/java.base",
+                            "classLoader": {
+                              "type": null,
+                              "name": "bootstrap"
+                            }
+                          },
+                          "exported": true
+                        },
+                        "modifiers": 10,
+                        "hidden": false
+                      },
+                      "name": "app"
+                    },
+                    "name": "ExecBench",
+                    "package": null,
+                    "modifiers": 1,
+                    "hidden": false
+                  },
+                  "name": "nested",
+                  "descriptor": "(I)V",
+                  "modifiers": 8,
+                  "hidden": false
+                },
+                "lineNumber": 5,
+                "bytecodeIndex": 1,
+                "type": "Inlined"
+              },
+              {
+                "method": {
+                  "type": {
+                    "classLoader": {
+                      "type": {
+                        "classLoader": {
+                          "type": null,
+                          "name": "bootstrap"
+                        },
+                        "name": "jdk/internal/loader/ClassLoaders$AppClassLoader",
+                        "package": {
+                          "name": "jdk/internal/loader",
+                          "module": {
+                            "name": "java.base",
+                            "version": "25.0.5.1",
+                            "location": "jrt:/java.base",
+                            "classLoader": {
+                              "type": null,
+                              "name": "bootstrap"
+                            }
+                          },
+                          "exported": true
+                        },
+                        "modifiers": 10,
+                        "hidden": false
+                      },
+                      "name": "app"
+                    },
+                    "name": "ExecBench",
+                    "package": null,
+                    "modifiers": 1,
+                    "hidden": false
+                  },
+                  "name": "main",
+                  "descriptor": "([Ljava/lang/String;)V",
+                  "modifiers": 9,
+                  "hidden": false
+                },
+                "lineNumber": 9,
+                "bytecodeIndex": 21,
+                "type": "JIT compiled"
+              }
+            ]
+          },
+          "state": "STATE_RUNNABLE"
+        }
+      },
+      {
+        "type": "jdk.ExecutionSample",
+        "values": {
+          "startTime": "2026-12-09T21:05:38.083230048+01:00",
+          "sampledThread": {
+            "osName": "main",
+            "osThreadId": 400053,
+            "javaName": "main",
+            "javaThreadId": 3,
+            "group": {
+              "parent": {
+                "parent": null,
+                "name": "system"
+              },
+              "name": "main"
+            },
+            "virtual": false
+          },
+          "stackTrace": {
+            "truncated": false,
+            "frames": [
+              {
+                "method": {
+                  "type": {
+                    "classLoader": {
+                      "type": {
+                        "classLoader": {
+                          "type": null,
+                          "name": "bootstrap"
+                        },
+                        "name": "jdk/internal/loader/ClassLoaders$AppClassLoader",
+                        "package": {
+                          "name": "jdk/internal/loader",
+                          "module": {
+                            "name": "java.base",
+                            "version": "25.0.5.1",
+                            "location": "jrt:/java.base",
+                            "classLoader": {
+                              "type": null,
+                              "name": "bootstrap"
+                            }
+                          },
+                          "exported": true
+                        },
+                        "modifiers": 10,
+                        "hidden": false
+                      },
+                      "name": "app"
+                    },
+                    "name": "ExecBench",
+                    "package": null,
+                    "modifiers": 1,
+                    "hidden": false
+                  },
+                  "name": "chainB",
+                  "descriptor": "(I)V",
+                  "modifiers": 8,
+                  "hidden": false
+                },
+                "lineNumber": 4,
+                "bytecodeIndex": 21,
+                "type": "Inlined"
+              },
+              {
+                "method": {
+                  "type": {
+                    "classLoader": {
+                      "type": {
+                        "classLoader": {
+                          "type": null,
+                          "name": "bootstrap"
+                        },
+                        "name": "jdk/internal/loader/ClassLoaders$AppClassLoader",
+                        "package": {
+                          "name": "jdk/internal/loader",
+                          "module": {
+                            "name": "java.base",
+                            "version": "25.0.5.1",
+                            "location": "jrt:/java.base",
+                            "classLoader": {
+                              "type": null,
+                              "name": "bootstrap"
+                            }
+                          },
+                          "exported": true
+                        },
+                        "modifiers": 10,
+                        "hidden": false
+                      },
+                      "name": "app"
+                    },
+                    "name": "ExecBench",
+                    "package": null,
+                    "modifiers": 1,
+                    "hidden": false
+                  },
+                  "name": "nested",
+                  "descriptor": "(I)V",
+                  "modifiers": 8,
+                  "hidden": false
+                },
+                "lineNumber": 5,
+                "bytecodeIndex": 5,
+                "type": "Inlined"
+              },
+              {
+                "method": {
+                  "type": {
+                    "classLoader": {
+                      "type": {
+                        "classLoader": {
+                          "type": null,
+                          "name": "bootstrap"
+                        },
+                        "name": "jdk/internal/loader/ClassLoaders$AppClassLoader",
+                        "package": {
+                          "name": "jdk/internal/loader",
+                          "module": {
+                            "name": "java.base",
+                            "version": "25.0.5.1",
+                            "location": "jrt:/java.base",
+                            "classLoader": {
+                              "type": null,
+                              "name": "bootstrap"
+                            }
+                          },
+                          "exported": true
+                        },
+                        "modifiers": 10,
+                        "hidden": false
+                      },
+                      "name": "app"
+                    },
+                    "name": "ExecBench",
+                    "package": null,
+                    "modifiers": 1,
+                    "hidden": false
+                  },
+                  "name": "main",
+                  "descriptor": "([Ljava/lang/String;)V",
+                  "modifiers": 9,
+                  "hidden": false
+                },
+                "lineNumber": 9,
+                "bytecodeIndex": 21,
+                "type": "JIT compiled"
+              }
+            ]
+          },
+          "state": "STATE_RUNNABLE"
+        }
+      },
+      {
+        "type": "jdk.ExecutionSample",
+        "values": {
+          "startTime": "2026-12-09T21:05:38.895391245+01:00",
+          "sampledThread": {
+            "osName": "main",
+            "osThreadId": 400053,
+            "javaName": "main",
+            "javaThreadId": 3,
+            "group": {
+              "parent": {
+                "parent": null,
+                "name": "system"
+              },
+              "name": "main"
+            },
+            "virtual": false
+          },
+          "stackTrace": {
+            "truncated": false,
+            "frames": [
+              {
+                "method": {
+                  "type": {
+                    "classLoader": {
+                      "type": {
+                        "classLoader": {
+                          "type": null,
+                          "name": "bootstrap"
+                        },
+                        "name": "jdk/internal/loader/ClassLoaders$AppClassLoader",
+                        "package": {
+                          "name": "jdk/internal/loader",
+                          "module": {
+                            "name": "java.base",
+                            "version": "25.0.5.1",
+                            "location": "jrt:/java.base",
+                            "classLoader": {
+                              "type": null,
+                              "name": "bootstrap"
+                            }
+                          },
+                          "exported": true
+                        },
+                        "modifiers": 10,
+                        "hidden": false
+                      },
+                      "name": "app"
+                    },
+                    "name": "ExecBench",
+                    "package": null,
+                    "modifiers": 1,
+                    "hidden": false
+                  },
+                  "name": "chainB",
+                  "descriptor": "(I)V",
+                  "modifiers": 8,
+                  "hidden": false
+                },
+                "lineNumber": 4,
+                "bytecodeIndex": 21,
+                "type": "Inlined"
+              },
+              {
+                "method": {
+                  "type": {
+                    "classLoader": {
+                      "type": {
+                        "classLoader": {
+                          "type": null,
+                          "name": "bootstrap"
+                        },
+                        "name": "jdk/internal/loader/ClassLoaders$AppClassLoader",
+                        "package": {
+                          "name": "jdk/internal/loader",
+                          "module": {
+                            "name": "java.base",
+                            "version": "25.0.5.1",
+                            "location": "jrt:/java.base",
+                            "classLoader": {
+                              "type": null,
+                              "name": "bootstrap"
+                            }
+                          },
+                          "exported": true
+                        },
+                        "modifiers": 10,
+                        "hidden": false
+                      },
+                      "name": "app"
+                    },
+                    "name": "ExecBench",
+                    "package": null,
+                    "modifiers": 1,
+                    "hidden": false
+                  },
+                  "name": "nested",
+                  "descriptor": "(I)V",
+                  "modifiers": 8,
+                  "hidden": false
+                },
+                "lineNumber": 5,
+                "bytecodeIndex": 5,
+                "type": "Inlined"
+              },
+              {
+                "method": {
+                  "type": {
+                    "classLoader": {
+                      "type": {
+                        "classLoader": {
+                          "type": null,
+                          "name": "bootstrap"
+                        },
+                        "name": "jdk/internal/loader/ClassLoaders$AppClassLoader",
+                        "package": {
+                          "name": "jdk/internal/loader",
+                          "module": {
+                            "name": "java.base",
+                            "version": "25.0.5.1",
+                            "location": "jrt:/java.base",
+                            "classLoader": {
+                              "type": null,
+                              "name": "bootstrap"
+                            }
+                          },
+                          "exported": true
+                        },
+                        "modifiers": 10,
+                        "hidden": false
+                      },
+                      "name": "app"
+                    },
+                    "name": "ExecBench",
+                    "package": null,
+                    "modifiers": 1,
+                    "hidden": false
+                  },
+                  "name": "main",
+                  "descriptor": "([Ljava/lang/String;)V",
+                  "modifiers": 9,
+                  "hidden": false
+                },
+                "lineNumber": 9,
+                "bytecodeIndex": 21,
+                "type": "JIT compiled"
+              }
+            ]
+          },
+          "state": "STATE_RUNNABLE"
+        }
+      },
+      {
+        "type": "jdk.ExecutionSample",
+        "values": {
+          "startTime": "2026-12-09T21:05:39.705992849+01:00",
+          "sampledThread": {
+            "osName": "main",
+            "osThreadId": 400053,
+            "javaName": "main",
+            "javaThreadId": 3,
+            "group": {
+              "parent": {
+                "parent": null,
+                "name": "system"
+              },
+              "name": "main"
+            },
+            "virtual": false
+          },
+          "stackTrace": {
+            "truncated": false,
+            "frames": [
+              {
+                "method": {
+                  "type": {
+                    "classLoader": {
+                      "type": {
+                        "classLoader": {
+                          "type": null,
+                          "name": "bootstrap"
+                        },
+                        "name": "jdk/internal/loader/ClassLoaders$AppClassLoader",
+                        "package": {
+                          "name": "jdk/internal/loader",
+                          "module": {
+                            "name": "java.base",
+                            "version": "25.0.5.1",
+                            "location": "jrt:/java.base",
+                            "classLoader": {
+                              "type": null,
+                              "name": "bootstrap"
+                            }
+                          },
+                          "exported": true
+                        },
+                        "modifiers": 10,
+                        "hidden": false
+                      },
+                      "name": "app"
+                    },
+                    "name": "ExecBench",
+                    "package": null,
+                    "modifiers": 1,
+                    "hidden": false
+                  },
+                  "name": "chainB",
+                  "descriptor": "(I)V",
+                  "modifiers": 8,
+                  "hidden": false
+                },
+                "lineNumber": 4,
+                "bytecodeIndex": 21,
+                "type": "Inlined"
+              },
+              {
+                "method": {
+                  "type": {
+                    "classLoader": {
+                      "type": {
+                        "classLoader": {
+                          "type": null,
+                          "name": "bootstrap"
+                        },
+                        "name": "jdk/internal/loader/ClassLoaders$AppClassLoader",
+                        "package": {
+                          "name": "jdk/internal/loader",
+                          "module": {
+                            "name": "java.base",
+                            "version": "25.0.5.1",
+                            "location": "jrt:/java.base",
+                            "classLoader": {
+                              "type": null,
+                              "name": "bootstrap"
+                            }
+                          },
+                          "exported": true
+                        },
+                        "modifiers": 10,
+                        "hidden": false
+                      },
+                      "name": "app"
+                    },
+                    "name": "ExecBench",
+                    "package": null,
+                    "modifiers": 1,
+                    "hidden": false
+                  },
+                  "name": "nested",
+                  "descriptor": "(I)V",
+                  "modifiers": 8,
+                  "hidden": false
+                },
+                "lineNumber": 5,
+                "bytecodeIndex": 5,
+                "type": "Inlined"
+              },
+              {
+                "method": {
+                  "type": {
+                    "classLoader": {
+                      "type": {
+                        "classLoader": {
+                          "type": null,
+                          "name": "bootstrap"
+                        },
+                        "name": "jdk/internal/loader/ClassLoaders$AppClassLoader",
+                        "package": {
+                          "name": "jdk/internal/loader",
+                          "module": {
+                            "name": "java.base",
+                            "version": "25.0.5.1",
+                            "location": "jrt:/java.base",
+                            "classLoader": {
+                              "type": null,
+                              "name": "bootstrap"
+                            }
+                          },
+                          "exported": true
+                        },
+                        "modifiers": 10,
+                        "hidden": false
+                      },
+                      "name": "app"
+                    },
+                    "name": "ExecBench",
+                    "package": null,
+                    "modifiers": 1,
+                    "hidden": false
+                  },
+                  "name": "main",
+                  "descriptor": "([Ljava/lang/String;)V",
+                  "modifiers": 9,
+                  "hidden": false
+                },
+                "lineNumber": 9,
+                "bytecodeIndex": 21,
+                "type": "JIT compiled"
+              }
+            ]
+          },
+          "state": "STATE_RUNNABLE"
+        }
+      }
+    ]
+  }
+}

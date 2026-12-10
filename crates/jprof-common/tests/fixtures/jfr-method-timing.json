@@ -1,0 +1,100 @@
+{
+  "recording": {
+    "events": [
+      {
+        "type": "jdk.MethodTiming",
+        "values": {
+          "startTime": "2026-12-09T10:36:19.999323275+01:00",
+          "method": {
+            "type": {
+              "classLoader": {
+                "type": {
+                  "classLoader": {
+                    "type": null,
+                    "name": "bootstrap"
+                  },
+                  "name": "jdk/internal/loader/ClassLoaders$AppClassLoader",
+                  "package": {
+                    "name": "jdk/internal/loader",
+                    "module": {
+                      "name": "java.base",
+                      "version": "25.0.5.1",
+                      "location": "jrt:/java.base",
+                      "classLoader": {
+                        "type": null,
+                        "name": "bootstrap"
+                      }
+                    },
+                    "exported": true
+                  },
+                  "modifiers": 10,
+                  "hidden": false
+                },
+                "name": "app"
+              },
+              "name": "InlineBench",
+              "package": null,
+              "modifiers": 17,
+              "hidden": false
+            },
+            "name": "chainJ",
+            "descriptor": "(J)J",
+            "modifiers": 8,
+            "hidden": false
+          },
+          "invocations": 692857,
+          "minimum": "PT0.000000838S",
+          "average": "PT0.000001119S",
+          "maximum": "PT0.000127323S"
+        }
+      },
+      {
+        "type": "jdk.MethodTiming",
+        "values": {
+          "startTime": "2026-12-09T10:36:19.999323275+01:00",
+          "method": {
+            "type": {
+              "classLoader": {
+                "type": {
+                  "classLoader": {
+                    "type": null,
+                    "name": "bootstrap"
+                  },
+                  "name": "jdk/internal/loader/ClassLoaders$AppClassLoader",
+                  "package": {
+                    "name": "jdk/internal/loader",
+                    "module": {
+                      "name": "java.base",
+                      "version": "25.0.5.1",
+                      "location": "jrt:/java.base",
+                      "classLoader": {
+                        "type": null,
+                        "name": "bootstrap"
+                      }
+                    },
+                    "exported": true
+                  },
+                  "modifiers": 10,
+                  "hidden": false
+                },
+                "name": "app"
+              },
+              "name": "InlineBench",
+              "package": null,
+              "modifiers": 17,
+              "hidden": false
+            },
+            "name": "chainA",
+            "descriptor": "(J)J",
+            "modifiers": 8,
+            "hidden": false
+          },
+          "invocations": 692869,
+          "minimum": "PT0.000002793S",
+          "average": "PT0.000003385S",
+          "maximum": "PT0.005707276S"
+        }
+      }
+    ]
+  }
+}

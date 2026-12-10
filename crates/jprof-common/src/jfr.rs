@@ -1,0 +1,2151 @@
+//! Optional JFR (Java Flight Recorder) sidecar capture.
+//!
+//! The capture is bounded: every recording is started with a safety `duration`
+//! slightly longer than the BPF window, and every `jcmd`/`jfr` invocation is
+//! run under a hard timeout and killed on expiry.  The temporary `.jfc` and
+//! `.jfr` files live in a private temporary directory and are removed after
+//! the summary has been parsed.
+//!
+//! # Formats verified on disk (JDK 25.0.5.1, before writing this parser)
+//!
+//! ```text
+//! jcmd <pid> JFR.start name=<n> settings=profile +jdk.SafepointEnd#enabled=true \
+//!     +jdk.ExecutionSample#enabled=true +jdk.ExecutionSample#period=10ms \
+//!     duration=10s filename=<f>
+//! jcmd <pid> JFR.start ... method-timing='Class::method;Class2::method2'
+//! jcmd <pid> JFR.stop name=<n> filename=<f>
+//! jfr print --json --events jdk.GCPhasePause,jdk.SafepointBegin,jdk.SafepointEnd,jdk.ExecutionSample <f>
+//! jfr print --json --events jdk.MethodTiming <f>
+//! ```
+//!
+//! The JSON envelope is `{"recording":{"events":[{"type":...,"values":{...}}]}}`.
+//! `jdk.GCPhasePause` and `jdk.SafepointBegin`/`jdk.SafepointEnd` carry
+//! `startTime` and an ISO-8601 `duration` such as `PT0.000082414S`.  JEP 520
+//! (`jdk.MethodTiming`, JDK 25+) events are emitted at chunk end, so the
+//! recording is stopped after the capture window (rather than only dumped) to
+//! guarantee they are written.  A custom `.jfc` generated from `profile.jfc`
+//! enables `jdk.SafepointEnd`, which `profile.jfc` leaves disabled.
+//!
+//! # Java execution sampling (`jdk.ExecutionSample`)
+//!
+//! The installed JDK 25.0.5.1 `profile.jfc` enables `jdk.ExecutionSample` with
+//! `period = 10 ms`; the inline `+jdk.ExecutionSample#period=10ms` setting is
+//! passed explicitly so the period is part of the capture configuration (and
+//! is verified in `jfr print --json --events jdk.ActiveSetting`).  Each event
+//! carries `sampledThread`, `state` (`STATE_RUNNABLE`, ...), and a
+//! `stackTrace.frames` array ordered **innermost first**.  A frame looks like
+//! `{"method":{"type":{"name":"java/io/FileInputStream"},"name":"readBytes"},
+//! "lineNumber":-1,"bytecodeIndex":0,"type":"Native"}`; class names use `/`
+//! separators and are normalized to `.`.  `type` is one of `JIT compiled`,
+//! `Interpreted`, `Inlined`, or `Native`.  A missing/null `method` or a
+//! negative `lineNumber` is handled without inventing a frame: unknown frames
+//! become `[unknown]`, native frames get `[native]`, and inlined frames get
+//! `[inlined]`.
+//!
+//! Aggregation is capped to [`MAX_JFR_EXECUTION_EVENTS`] parsed events and
+//! [`MAX_JFR_EXECUTION_TOP`] methods/stacks per capture, so an 8 s window at
+//! 10 ms is a bounded ~1 MiB of JSON rather than an unbounded sample dump.
+//!
+//! # Never fabricate pause totals
+//!
+//! If `jcmd`/`jfr` is missing, a target is not an attachable JVM, the JDK is
+//! older than 25 when method timing was requested, or the recording cannot be
+//! parsed, the corresponding block reports `available: false` with the exact
+//! reason and the totals remain zero/NULL.  Method timing is capped at
+//! [`MAX_JFR_METHODS`] filters per capture.  If execution sampling returns no
+//! events, `execution_samples.available` is false with the concrete reason;
+//! no sample counts are synthesized.
+
+use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use crate::clock::mono_now_ns;
+
+/// JEP 520 on-demand method timing is capped at five filters per capture.
+pub const MAX_JFR_METHODS: usize = 5;
+
+/// Java execution-sampling period requested from `profile.jfc` on every
+/// capture.  Verified on JDK 25.0.5.1: `profile.jfc` already sets
+/// `jdk.ExecutionSample#period = 10 ms`, and the inline setting is accepted by
+/// `jcmd JFR.start`.
+pub const JFR_EXECUTION_PERIOD: &str = "10ms";
+
+/// Hard cap on parsed `jdk.ExecutionSample` events per capture.  A 60 s
+/// window at 10 ms is 6000 events, so this only bounds a pathological JDK or a
+/// settings change; the cap keeps `jfr print` JSON parsing and aggregation
+/// memory bounded.
+pub const MAX_JFR_EXECUTION_EVENTS: u64 = 20_000;
+
+/// Maximum number of method/stack/thread rows emitted in the execution-sample
+/// aggregate.  Full per-event stacks are never persisted.
+pub const MAX_JFR_EXECUTION_TOP: usize = 20;
+
+/// Safety margin added to the requested recording duration.  The recording is
+/// stopped explicitly when the capture window ends; this only prevents an
+/// orphaned recording if the profiler dies mid-window.  The margin must cover
+/// the time `jcmd JFR.start` takes to return after the recording actually
+/// begins: on a QEMU TCG guest that command can take several seconds, and a
+/// 5 s margin together with a ~7 s BPF window overran the 10 s recording,
+/// auto-stopping it and leaving a zero-byte dump.
+const JFR_DURATION_MARGIN_SECS: u64 = 30;
+
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Counters for one JFR event category, grouped by `values.name` when present.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JfrPauseStats {
+    pub count: u64,
+    pub total_ns: u64,
+    pub max_ns: u64,
+    pub by_name: BTreeMap<String, JfrPauseNameStats>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JfrPauseNameStats {
+    pub count: u64,
+    pub total_ns: u64,
+    pub max_ns: u64,
+}
+
+impl JfrPauseStats {
+    fn record(&mut self, name: Option<&str>, duration_ns: u64) {
+        self.count += 1;
+        self.total_ns = self.total_ns.saturating_add(duration_ns);
+        self.max_ns = self.max_ns.max(duration_ns);
+        if let Some(name) = name {
+            let entry = self.by_name.entry(name.to_string()).or_default();
+            entry.count += 1;
+            entry.total_ns = entry.total_ns.saturating_add(duration_ns);
+            entry.max_ns = entry.max_ns.max(duration_ns);
+        }
+    }
+
+    fn merge(&mut self, other: &JfrPauseStats) {
+        self.count += other.count;
+        self.total_ns = self.total_ns.saturating_add(other.total_ns);
+        self.max_ns = self.max_ns.max(other.max_ns);
+        for (name, stats) in &other.by_name {
+            let entry = self.by_name.entry(name.clone()).or_default();
+            entry.count += stats.count;
+            entry.total_ns = entry.total_ns.saturating_add(stats.total_ns);
+            entry.max_ns = entry.max_ns.max(stats.max_ns);
+        }
+    }
+
+    pub fn to_json(&self) -> Value {
+        json!({
+            "count": self.count,
+            "total_ns": self.total_ns,
+            "total_ms": self.total_ns as f64 / 1_000_000.0,
+            "max_ns": self.max_ns,
+            "max_ms": self.max_ns as f64 / 1_000_000.0,
+            "by_name": self.by_name,
+        })
+    }
+}
+
+/// One JEP 520 `jdk.MethodTiming` method aggregate.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JfrMethodTiming {
+    pub method: String,
+    pub invocations: u64,
+    pub min_ns: Option<u64>,
+    pub avg_ns: Option<u64>,
+    pub max_ns: Option<u64>,
+}
+
+impl JfrMethodTiming {
+    fn merge(&mut self, other: &JfrMethodTiming) {
+        let total_invocations = self.invocations.saturating_add(other.invocations);
+        let combined_avg = match (self.avg_ns, other.avg_ns) {
+            (Some(a), Some(b)) if total_invocations > 0 => Some(
+                ((u128::from(a) * u128::from(self.invocations)
+                    + u128::from(b) * u128::from(other.invocations))
+                    / u128::from(total_invocations)) as u64,
+            ),
+            (Some(a), Some(_)) => Some(a),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        self.invocations = total_invocations;
+        self.min_ns = match (self.min_ns, other.min_ns) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        self.max_ns = match (self.max_ns, other.max_ns) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        self.avg_ns = combined_avg;
+    }
+
+    pub fn to_json(&self) -> Value {
+        json!({
+            "method": self.method,
+            "invocations": self.invocations,
+            "min_ns": self.min_ns,
+            "avg_ns": self.avg_ns,
+            "max_ns": self.max_ns,
+            "min_ms": self.min_ns.map(|ns| ns as f64 / 1_000_000.0),
+            "avg_ms": self.avg_ns.map(|ns| ns as f64 / 1_000_000.0),
+            "max_ms": self.max_ns.map(|ns| ns as f64 / 1_000_000.0),
+        })
+    }
+}
+
+/// One Java method observed in `jdk.ExecutionSample` stack traces.
+///
+/// `samples` counts *self* samples (the method was the innermost frame) and
+/// `inclusive_samples` counts every sample whose stack contained the method.
+/// The two views are both retained because a JUring submission thread is often
+/// sampled in `JUring.submitAndWaitForBatchResult` (self) while the FFM
+/// `DowncallStub`/dispatcher frames only appear inclusively.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JfrExecutionMethod {
+    pub method: String,
+    pub class_name: String,
+    pub method_name: String,
+    pub line: Option<u32>,
+    pub samples: u64,
+    pub inclusive_samples: u64,
+    pub native_samples: u64,
+    #[serde(default)]
+    pub line_counts: BTreeMap<u32, u64>,
+}
+
+impl JfrExecutionMethod {
+    fn new(class_name: &str, method_name: &str) -> Self {
+        Self {
+            method: format!("{class_name}.{method_name}"),
+            class_name: class_name.to_string(),
+            method_name: method_name.to_string(),
+            line: None,
+            samples: 0,
+            inclusive_samples: 0,
+            native_samples: 0,
+            line_counts: BTreeMap::new(),
+        }
+    }
+
+    fn representative_line(&self) -> Option<u32> {
+        self.line
+    }
+
+    fn refresh_line(&mut self) {
+        self.line = self
+            .line_counts
+            .iter()
+            .max_by(|(line_a, count_a), (line_b, count_b)| {
+                count_a.cmp(count_b).then(line_b.cmp(line_a))
+            })
+            .map(|(line, _)| *line);
+    }
+
+    fn merge(&mut self, other: &JfrExecutionMethod) {
+        self.samples = self.samples.saturating_add(other.samples);
+        self.inclusive_samples = self
+            .inclusive_samples
+            .saturating_add(other.inclusive_samples);
+        self.native_samples = self.native_samples.saturating_add(other.native_samples);
+        for (line, count) in &other.line_counts {
+            *self.line_counts.entry(*line).or_insert(0) += count;
+        }
+        self.refresh_line();
+    }
+
+    fn to_json(&self, total_samples: u64) -> Value {
+        let line = self.representative_line();
+        json!({
+            "method": self.method,
+            "class": self.class_name,
+            "method_name": self.method_name,
+            "line": line,
+            "samples": self.samples,
+            "inclusive_samples": self.inclusive_samples,
+            "native_samples": self.native_samples,
+            "pct": pct(self.samples, total_samples),
+            "inclusive_pct": pct(self.inclusive_samples, total_samples),
+        })
+    }
+}
+
+/// Aggregated `jdk.ExecutionSample` data for one JVM (or the union across
+/// JVMs).  Only the bounded top lists are serialized by [`Self::to_json`];
+/// the maps are kept in memory so multi-PID captures merge exactly before the
+/// top-N is selected.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JfrExecutionSummary {
+    pub event_count: u64,
+    #[serde(default)]
+    pub methods: BTreeMap<String, JfrExecutionMethod>,
+    #[serde(default)]
+    pub stacks: BTreeMap<String, u64>,
+    #[serde(default)]
+    pub threads: BTreeMap<String, u64>,
+    #[serde(default)]
+    pub states: BTreeMap<String, u64>,
+    pub native_frames: u64,
+    pub unknown_frames: u64,
+    pub inlined_frames: u64,
+    pub truncated_stacks: u64,
+    pub empty_stacks: u64,
+    pub unknown_self_samples: u64,
+    pub events_truncated: bool,
+}
+
+impl JfrExecutionSummary {
+    fn merge(&mut self, other: &JfrExecutionSummary) {
+        self.event_count = self.event_count.saturating_add(other.event_count);
+        for (method, stats) in &other.methods {
+            self.methods
+                .entry(method.clone())
+                .and_modify(|existing| existing.merge(stats))
+                .or_insert_with(|| stats.clone());
+        }
+        merge_counts(&mut self.stacks, &other.stacks);
+        merge_counts(&mut self.threads, &other.threads);
+        merge_counts(&mut self.states, &other.states);
+        self.native_frames = self.native_frames.saturating_add(other.native_frames);
+        self.unknown_frames = self.unknown_frames.saturating_add(other.unknown_frames);
+        self.inlined_frames = self.inlined_frames.saturating_add(other.inlined_frames);
+        self.truncated_stacks = self.truncated_stacks.saturating_add(other.truncated_stacks);
+        self.empty_stacks = self.empty_stacks.saturating_add(other.empty_stacks);
+        self.unknown_self_samples = self
+            .unknown_self_samples
+            .saturating_add(other.unknown_self_samples);
+        self.events_truncated |= other.events_truncated;
+    }
+
+    fn record_event(&mut self, values: &Value) {
+        self.event_count += 1;
+
+        let thread = sampled_thread_name(values);
+        *self.threads.entry(thread).or_insert(0) += 1;
+        let state = values
+            .get("state")
+            .and_then(Value::as_str)
+            .unwrap_or("<unknown>")
+            .to_string();
+        *self.states.entry(state).or_insert(0) += 1;
+
+        let stack = match values.get("stackTrace") {
+            Some(stack) if stack.is_object() => stack,
+            _ => {
+                self.empty_stacks += 1;
+                return;
+            }
+        };
+        if stack
+            .get("truncated")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            self.truncated_stacks += 1;
+        }
+        let Some(frames) = stack.get("frames").and_then(Value::as_array) else {
+            self.empty_stacks += 1;
+            return;
+        };
+        if frames.is_empty() {
+            self.empty_stacks += 1;
+            return;
+        }
+
+        let mut stack_parts = Vec::with_capacity(frames.len());
+        let mut self_method: Option<String> = None;
+        let mut seen_methods: std::collections::BTreeSet<String> =
+            std::collections::BTreeSet::new();
+        for (index, frame) in frames.iter().enumerate() {
+            let frame_type = frame.get("type").and_then(Value::as_str);
+            let line = frame
+                .get("lineNumber")
+                .and_then(Value::as_i64)
+                .filter(|line| *line >= 0)
+                .and_then(|line| u32::try_from(line).ok());
+            match execution_frame_method(frame) {
+                Some((class_name, method_name)) => {
+                    let class_name = normalize_class_name(&class_name);
+                    let is_native = frame_type == Some("Native");
+                    let is_inlined = frame_type == Some("Inlined");
+                    if is_native {
+                        self.native_frames += 1;
+                    }
+                    if is_inlined {
+                        self.inlined_frames += 1;
+                    }
+                    let method = format!("{class_name}.{method_name}");
+                    // Inclusive time is per *sample*, not per frame: recursive
+                    // or repeated frames must not push the percentage above
+                    // 100% of the sampled events.
+                    let first_in_stack = seen_methods.insert(method.clone());
+                    let entry = self
+                        .methods
+                        .entry(method.clone())
+                        .or_insert_with(|| JfrExecutionMethod::new(&class_name, &method_name));
+                    if first_in_stack {
+                        entry.inclusive_samples += 1;
+                        if is_native {
+                            entry.native_samples += 1;
+                        }
+                    }
+                    if let Some(line) = line {
+                        *entry.line_counts.entry(line).or_insert(0) += 1;
+                        entry.refresh_line();
+                    }
+                    if index == 0 {
+                        self_method = Some(method);
+                    }
+                    stack_parts.push(format_execution_frame(
+                        &class_name,
+                        &method_name,
+                        line,
+                        frame_type,
+                    ));
+                }
+                None => {
+                    self.unknown_frames += 1;
+                    if index == 0 {
+                        self.unknown_self_samples += 1;
+                    }
+                    stack_parts.push("[unknown]".to_string());
+                }
+            }
+        }
+        if let Some(method) = self_method.and_then(|method| self.methods.get_mut(&method)) {
+            method.samples += 1;
+        }
+        // JFR frames are innermost-first; jprof folded stacks are stored
+        // root-first, so reverse before joining to keep both views comparable.
+        stack_parts.reverse();
+        *self.stacks.entry(stack_parts.join(";")).or_insert(0) += 1;
+    }
+
+    /// Stable, bounded JSON shape for `sessions.config_json.jfr` and
+    /// `get_overview`.
+    pub fn to_json(&self) -> Value {
+        let total = self.event_count;
+        let mut by_self: Vec<&JfrExecutionMethod> = self.methods.values().collect();
+        by_self.sort_by(|a, b| {
+            b.samples
+                .cmp(&a.samples)
+                .then(b.inclusive_samples.cmp(&a.inclusive_samples))
+                .then(a.method.cmp(&b.method))
+        });
+        let top_methods: Vec<Value> = by_self
+            .iter()
+            .take(MAX_JFR_EXECUTION_TOP)
+            .map(|method| method.to_json(total))
+            .collect();
+
+        let mut by_inclusive: Vec<&JfrExecutionMethod> = self.methods.values().collect();
+        by_inclusive.sort_by(|a, b| {
+            b.inclusive_samples
+                .cmp(&a.inclusive_samples)
+                .then(b.samples.cmp(&a.samples))
+                .then(a.method.cmp(&b.method))
+        });
+        let top_inclusive_methods: Vec<Value> = by_inclusive
+            .iter()
+            .take(MAX_JFR_EXECUTION_TOP)
+            .map(|method| method.to_json(total))
+            .collect();
+
+        let mut stacks: Vec<(&String, &u64)> = self.stacks.iter().collect();
+        stacks.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
+        let top_stacks: Vec<Value> = stacks
+            .iter()
+            .take(MAX_JFR_EXECUTION_TOP)
+            .map(|(stack, samples)| {
+                json!({
+                    "stack": stack,
+                    "samples": samples,
+                    "pct": pct(**samples, total),
+                })
+            })
+            .collect();
+
+        let mut threads: Vec<(&String, &u64)> = self.threads.iter().collect();
+        threads.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
+        let top_threads: Vec<Value> = threads
+            .iter()
+            .take(MAX_JFR_EXECUTION_TOP)
+            .map(|(thread, samples)| {
+                json!({
+                    "thread": thread,
+                    "samples": samples,
+                    "pct": pct(**samples, total),
+                })
+            })
+            .collect();
+
+        json!({
+            "available": self.event_count > 0,
+            "sample_count": self.event_count,
+            "event_count": self.event_count,
+            "top_methods": top_methods,
+            "top_inclusive_methods": top_inclusive_methods,
+            "top_stacks": top_stacks,
+            "top_threads": top_threads,
+            "state_counts": self.states,
+            "native_frames": self.native_frames,
+            "unknown_frames": self.unknown_frames,
+            "unknown_self_samples": self.unknown_self_samples,
+            "inlined_frames": self.inlined_frames,
+            "truncated_stacks": self.truncated_stacks,
+            "empty_stacks": self.empty_stacks,
+            "events_truncated": self.events_truncated,
+            "max_events": MAX_JFR_EXECUTION_EVENTS,
+            "max_top_rows": MAX_JFR_EXECUTION_TOP,
+            "period": JFR_EXECUTION_PERIOD,
+            "top_methods_note": "samples = innermost-frame (self) samples; inclusive_samples = samples containing the method anywhere in the stack",
+        })
+    }
+}
+
+fn pct(value: u64, total: u64) -> f64 {
+    if total == 0 {
+        0.0
+    } else {
+        value as f64 * 100.0 / total as f64
+    }
+}
+
+fn merge_counts(target: &mut BTreeMap<String, u64>, other: &BTreeMap<String, u64>) {
+    for (key, count) in other {
+        let entry = target.entry(key.clone()).or_insert(0);
+        *entry = entry.saturating_add(*count);
+    }
+}
+
+fn sampled_thread_name(values: &Value) -> String {
+    let Some(thread) = values.get("sampledThread") else {
+        return "<unknown>".to_string();
+    };
+    let java_name = thread.get("javaName").and_then(Value::as_str);
+    let os_name = thread.get("osName").and_then(Value::as_str);
+    java_name
+        .or(os_name)
+        .filter(|name| !name.is_empty())
+        .unwrap_or("<unknown>")
+        .to_string()
+}
+
+/// `class` and `method` names from a JFR stack frame.  A frame with a null
+/// method (or a method without a declaring class) is unknown, not a fabricated
+/// Java frame.
+fn execution_frame_method(frame: &Value) -> Option<(String, String)> {
+    let method = frame.get("method")?;
+    if method.is_null() {
+        return None;
+    }
+    let class_name = method
+        .get("type")
+        .and_then(|class| class.get("name"))
+        .and_then(Value::as_str)?;
+    let method_name = method.get("name").and_then(Value::as_str)?;
+    if class_name.is_empty() || method_name.is_empty() {
+        return None;
+    }
+    Some((class_name.to_string(), method_name.to_string()))
+}
+
+fn normalize_class_name(class_name: &str) -> String {
+    class_name.replace('/', ".")
+}
+
+fn format_execution_frame(
+    class_name: &str,
+    method_name: &str,
+    line: Option<u32>,
+    frame_type: Option<&str>,
+) -> String {
+    let mut text = format!("{class_name}.{method_name}");
+    if let Some(line) = line {
+        text.push_str(&format!(":{line}"));
+    }
+    match frame_type {
+        Some("Inlined") => text.push_str("[inlined]"),
+        Some("Native") => text.push_str("[native]"),
+        _ => {}
+    }
+    text
+}
+
+/// Parsed JFR summary for one target JVM (or the union across JVMs).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JfrSummary {
+    pub gc_phase_pause: JfrPauseStats,
+    pub safepoint_begin: JfrPauseStats,
+    pub safepoint_end: JfrPauseStats,
+    pub method_timing: Vec<JfrMethodTiming>,
+    #[serde(default)]
+    pub execution: JfrExecutionSummary,
+}
+
+impl JfrSummary {
+    fn merge(&mut self, other: &JfrSummary) {
+        self.gc_phase_pause.merge(&other.gc_phase_pause);
+        self.safepoint_begin.merge(&other.safepoint_begin);
+        self.safepoint_end.merge(&other.safepoint_end);
+        self.execution.merge(&other.execution);
+        for method in &other.method_timing {
+            if let Some(existing) = self
+                .method_timing
+                .iter_mut()
+                .find(|existing| existing.method == method.method)
+            {
+                existing.merge(method);
+            } else {
+                self.method_timing.push(method.clone());
+            }
+        }
+        self.method_timing.sort_by(|a, b| {
+            b.invocations
+                .cmp(&a.invocations)
+                .then(a.method.cmp(&b.method))
+        });
+    }
+
+    /// Safepoint pause time.  `jdk.SafepointBegin.duration` spans the whole
+    /// safepoint; `jdk.SafepointEnd` is reported separately and is not added
+    /// (that would double count).
+    pub fn safepoint_pause_total_ns(&self) -> u64 {
+        self.safepoint_begin.total_ns
+    }
+
+    pub fn to_json(&self) -> Value {
+        json!({
+            "gc_phase_pause": self.gc_phase_pause.to_json(),
+            "safepoint": {
+                "begin": self.safepoint_begin.to_json(),
+                "end": self.safepoint_end.to_json(),
+                "pause_total_ns": self.safepoint_pause_total_ns(),
+                "pause_total_ms": self.safepoint_pause_total_ns() as f64 / 1_000_000.0,
+                "pause_source": "sum(jdk.SafepointBegin.duration); jdk.SafepointEnd is reported separately and not added",
+            },
+            "method_timing": self.method_timing.iter().map(JfrMethodTiming::to_json).collect::<Vec<_>>(),
+            "execution_samples": self.execution.to_json(),
+        })
+    }
+}
+
+/// One successfully captured target JVM.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JfrPidCapture {
+    pub pid: u32,
+    pub jdk_major: Option<u32>,
+    pub file_bytes: u64,
+    pub summary: JfrSummary,
+}
+
+/// One target that was skipped, with the exact reason.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JfrSkipped {
+    pub pid: u32,
+    pub reason: String,
+}
+
+/// Result of one optional JFR sidecar capture.
+#[derive(Debug, Clone)]
+pub struct JfrCapture {
+    pub enabled: bool,
+    pub available: bool,
+    pub reason: String,
+    pub jcmd_path: Option<String>,
+    pub jfr_path: Option<String>,
+    pub target_pids: Vec<u32>,
+    pub captured_pids: Vec<u32>,
+    pub skipped: Vec<JfrSkipped>,
+    pub per_jvm: Vec<JfrPidCapture>,
+    pub summary: JfrSummary,
+    pub duration_ms: f64,
+    pub method_timing_requested: Vec<String>,
+    pub method_timing_available: bool,
+    pub method_timing_reason: Option<String>,
+    pub execution_available: bool,
+    pub execution_reason: Option<String>,
+    pub execution_period: String,
+    pub execution_settings: Vec<String>,
+    pub jdk_versions: BTreeMap<u32, u32>,
+}
+
+impl JfrCapture {
+    /// JFR was not requested for this session.
+    pub fn not_requested(target_pids: &[u32]) -> Self {
+        Self {
+            enabled: false,
+            available: false,
+            reason: "JFR capture was not enabled for this session (pass enable_jfr=true / --jfr)"
+                .to_string(),
+            jcmd_path: None,
+            jfr_path: None,
+            target_pids: target_pids.to_vec(),
+            captured_pids: Vec::new(),
+            skipped: Vec::new(),
+            per_jvm: Vec::new(),
+            summary: JfrSummary::default(),
+            duration_ms: 0.0,
+            method_timing_requested: Vec::new(),
+            method_timing_available: false,
+            method_timing_reason: Some("not requested".to_string()),
+            execution_available: false,
+            execution_reason: Some(
+                "JFR capture was not enabled for this session; Java execution samples need \
+                 enable_jfr=true / --jfr"
+                    .to_string(),
+            ),
+            execution_period: JFR_EXECUTION_PERIOD.to_string(),
+            execution_settings: Vec::new(),
+            jdk_versions: BTreeMap::new(),
+        }
+    }
+
+    /// JFR could not be captured; the reason is always concrete.
+    pub fn unavailable(reason: impl Into<String>, target_pids: &[u32], methods: &[String]) -> Self {
+        let reason = reason.into();
+        Self {
+            enabled: true,
+            available: false,
+            reason: reason.clone(),
+            jcmd_path: None,
+            jfr_path: None,
+            target_pids: target_pids.to_vec(),
+            captured_pids: Vec::new(),
+            skipped: target_pids
+                .iter()
+                .map(|pid| JfrSkipped {
+                    pid: *pid,
+                    reason: "JFR capture was not attempted".to_string(),
+                })
+                .collect(),
+            per_jvm: Vec::new(),
+            summary: JfrSummary::default(),
+            duration_ms: 0.0,
+            method_timing_requested: methods.to_vec(),
+            method_timing_available: false,
+            method_timing_reason: Some("JFR capture was unavailable".to_string()),
+            execution_available: false,
+            execution_reason: Some(format!(
+                "JFR capture was unavailable, so no jdk.ExecutionSample events could be parsed: \
+                 {}",
+                reason
+            )),
+            execution_period: JFR_EXECUTION_PERIOD.to_string(),
+            execution_settings: Vec::new(),
+            jdk_versions: BTreeMap::new(),
+        }
+    }
+
+    /// Stable JSON shape stored in `sessions.config_json.jfr` and returned by
+    /// `get_overview`.
+    pub fn to_json(&self) -> Value {
+        let execution = self.summary.execution.to_json();
+        let mut execution_obj = execution.as_object().cloned().unwrap_or_default();
+        execution_obj.insert(
+            "available".to_string(),
+            Value::Bool(self.execution_available),
+        );
+        execution_obj.insert(
+            "reason".to_string(),
+            self.execution_reason
+                .clone()
+                .map(Value::String)
+                .unwrap_or(Value::Null),
+        );
+        execution_obj.insert(
+            "period".to_string(),
+            Value::String(self.execution_period.clone()),
+        );
+        execution_obj.insert("settings".to_string(), json!(self.execution_settings));
+        let execution = Value::Object(execution_obj);
+        // Convenience aliases: the same arrays are reachable as
+        // `jfr.execution_samples.top_methods` and `jfr.top_methods`.
+        let top_methods = execution.get("top_methods").cloned().unwrap_or(Value::Null);
+        let top_stacks = execution.get("top_stacks").cloned().unwrap_or(Value::Null);
+
+        json!({
+            "location": "sessions.config_json.jfr",
+            "enabled": self.enabled,
+            "available": self.available,
+            "reason": self.reason,
+            "jcmd_path": self.jcmd_path,
+            "jfr_path": self.jfr_path,
+            "target_pids": self.target_pids,
+            "captured_pids": self.captured_pids,
+            "skipped": self.skipped,
+            "duration_ms": self.duration_ms,
+            "jdk_versions": self.jdk_versions,
+            "gc_phase_pause": self.summary.gc_phase_pause.to_json(),
+            "safepoint": {
+                "begin": self.summary.safepoint_begin.to_json(),
+                "end": self.summary.safepoint_end.to_json(),
+                "pause_total_ns": self.summary.safepoint_pause_total_ns(),
+                "pause_total_ms": self.summary.safepoint_pause_total_ns() as f64 / 1_000_000.0,
+                "pause_source": "sum(jdk.SafepointBegin.duration); jdk.SafepointEnd is reported separately and not added",
+            },
+            "method_timing": {
+                "available": self.method_timing_available,
+                "reason": self.method_timing_reason,
+                "max_methods": MAX_JFR_METHODS,
+                "requested": self.method_timing_requested,
+                "methods": self.summary.method_timing.iter().map(JfrMethodTiming::to_json).collect::<Vec<_>>(),
+            },
+            "execution_samples": execution,
+            "top_methods": top_methods,
+            "top_stacks": top_stacks,
+            "per_jvm": self.per_jvm.iter().map(|jvm| json!({
+                "pid": jvm.pid,
+                "jdk_major": jvm.jdk_major,
+                "file_bytes": jvm.file_bytes,
+                "gc_phase_pause": jvm.summary.gc_phase_pause.to_json(),
+                "safepoint_begin": jvm.summary.safepoint_begin.to_json(),
+                "safepoint_end": jvm.summary.safepoint_end.to_json(),
+                "execution_samples": jvm.summary.execution.to_json(),
+            })).collect::<Vec<_>>(),
+        })
+    }
+}
+
+/// Active JFR recordings for one capture window.  Call [`JfrSession::finish`]
+/// after the window; dropping without finishing only removes temp files.
+pub struct JfrSession {
+    start_ns: i64,
+    window_duration: Duration,
+    methods: Vec<String>,
+    workdir: Option<PathBuf>,
+    jcmd: Option<PathBuf>,
+    jfr: Option<PathBuf>,
+    recordings: Vec<Recording>,
+    skipped: Vec<JfrSkipped>,
+    target_pids: Vec<u32>,
+    jdk_versions: BTreeMap<u32, u32>,
+    method_timing_available: bool,
+    method_timing_reason: Option<String>,
+    execution_period: String,
+    execution_setting_fallback: Option<String>,
+    failure: Option<String>,
+}
+
+struct Recording {
+    pid: u32,
+    name: String,
+    file: PathBuf,
+    jdk_major: Option<u32>,
+    method_timing: bool,
+}
+
+impl JfrSession {
+    /// Start optional JFR recordings for every target JVM.  This never
+    /// returns an error: discovery / attach problems are reported through the
+    /// [`JfrCapture`] returned by [`finish`].
+    pub fn start(target_pids: &[u32], duration: Duration, methods: &[String]) -> Self {
+        match Self::try_start(target_pids, duration, methods) {
+            Ok(session) => session,
+            Err(err) => Self {
+                start_ns: mono_now_ns(),
+                window_duration: duration,
+                methods: methods.to_vec(),
+                workdir: None,
+                jcmd: None,
+                jfr: None,
+                recordings: Vec::new(),
+                skipped: target_pids
+                    .iter()
+                    .map(|pid| JfrSkipped {
+                        pid: *pid,
+                        reason: format!("{err:#}"),
+                    })
+                    .collect(),
+                target_pids: target_pids.to_vec(),
+                jdk_versions: BTreeMap::new(),
+                method_timing_available: false,
+                method_timing_reason: Some(format!("{err:#}")),
+                execution_period: JFR_EXECUTION_PERIOD.to_string(),
+                execution_setting_fallback: Some(format!("{err:#}")),
+                failure: Some(format!("{err:#}")),
+            },
+        }
+    }
+
+    fn try_start(target_pids: &[u32], duration: Duration, methods: &[String]) -> Result<Self> {
+        if target_pids.is_empty() {
+            bail!("no target pids for JFR capture");
+        }
+        if methods.len() > MAX_JFR_METHODS {
+            bail!(
+                "JFR method timing is capped at {MAX_JFR_METHODS} methods per capture; got {}",
+                methods.len()
+            );
+        }
+        for method in methods {
+            if method.trim().is_empty() || method.contains(';') {
+                bail!(
+                    "invalid JFR method filter {method:?}: each filter must be non-empty and \
+                     must not contain ';' (filters are joined with ';')"
+                );
+            }
+        }
+
+        let start_ns = mono_now_ns();
+        let workdir = temp_workdir()?;
+        let jcmd = find_tool("jcmd", "JPROF_JCMD", target_pids);
+        let jfr = find_tool("jfr", "JPROF_JFR", target_pids);
+        let Some(jcmd) = jcmd else {
+            bail!(
+                "jcmd was not found (set JPROF_JCMD, JAVA_HOME, PATH, or run against a JDK \
+                 installation)"
+            );
+        };
+        let Some(jfr) = jfr else {
+            bail!("jfr was not found next to jcmd / in PATH / JAVA_HOME (set JPROF_JFR)");
+        };
+
+        let safety_secs = duration
+            .as_secs()
+            .saturating_add(JFR_DURATION_MARGIN_SECS)
+            .max(2);
+        let mut recordings = Vec::new();
+        let mut skipped = Vec::new();
+        let mut jdk_versions = BTreeMap::new();
+        let mut method_timing_available = !methods.is_empty();
+        let mut method_timing_reason: Option<String> = if methods.is_empty() {
+            Some("no JFR method filters were requested".to_string())
+        } else {
+            None
+        };
+        // The profile.jfc default on JDK 25 is already 10 ms; the inline
+        // setting makes the period explicit and is verified in the recording's
+        // jdk.ActiveSetting events.  If an older/patched JDK rejects it, the
+        // recording is retried with the profile default and the exact reason is
+        // recorded instead of failing the whole capture.
+        let mut execution_period = JFR_EXECUTION_PERIOD.to_string();
+        let mut execution_setting_fallback: Option<String> = None;
+
+        for pid in target_pids {
+            if !Path::new(&format!("/proc/{pid}")).exists() {
+                skipped.push(JfrSkipped {
+                    pid: *pid,
+                    reason: format!("process {pid} does not exist"),
+                });
+                continue;
+            }
+
+            let version = run_bounded(
+                &jcmd,
+                &[pid.to_string(), "VM.version".to_string()],
+                Duration::from_secs(10),
+                &workdir,
+                "version",
+            )?;
+            let version_text = format!("{}\n{}", version.stdout, version.stderr);
+            let Some(jdk_major) = parse_jdk_major(&version_text) else {
+                skipped.push(JfrSkipped {
+                    pid: *pid,
+                    reason: format!(
+                        "not an attachable JVM: jcmd VM.version failed ({}): {}",
+                        version.status,
+                        first_detail(&version.stderr)
+                            .unwrap_or_else(|| "<no diagnostic>".to_string())
+                    ),
+                });
+                continue;
+            };
+            jdk_versions.insert(*pid, jdk_major);
+
+            let name = format!("jprof-{pid}-{}", mono_now_ns());
+            let file = workdir.join(format!("pid-{pid}.jfr"));
+            let mut args = vec![
+                pid.to_string(),
+                "JFR.start".to_string(),
+                format!("name={name}"),
+                // `profile` leaves jdk.SafepointEnd disabled; the inline
+                // event setting enables it without a generated .jfc file.
+                "settings=profile".to_string(),
+                "+jdk.SafepointEnd#enabled=true".to_string(),
+                "+jdk.ExecutionSample#enabled=true".to_string(),
+                format!("+jdk.ExecutionSample#period={JFR_EXECUTION_PERIOD}"),
+                format!("duration={safety_secs}s"),
+                format!("filename={}", file.display()),
+            ];
+            let mut use_method_timing = false;
+            if !methods.is_empty() {
+                if jdk_major >= 25 {
+                    args.push(format!("method-timing={}", methods.join(";")));
+                    use_method_timing = true;
+                } else {
+                    method_timing_available = false;
+                    method_timing_reason = Some(format!(
+                        "target JDK {jdk_major} < 25; JEP 520 jdk.MethodTiming requires JDK 25+"
+                    ));
+                }
+            }
+
+            let mut start = run_bounded(&jcmd, &args, Duration::from_secs(60), &workdir, "start")?;
+            if !start.success && use_method_timing {
+                // Guarded fallback: retry without the JEP 520 option and
+                // report exactly why method timing is unavailable.
+                method_timing_available = false;
+                method_timing_reason = Some(format!(
+                    "jcmd JFR.start rejected method-timing: {}",
+                    first_detail(&start.stderr)
+                        .or_else(|| first_detail(&start.stdout))
+                        .unwrap_or_else(|| start.status.clone())
+                ));
+                args.retain(|arg| !arg.starts_with("method-timing="));
+                use_method_timing = false;
+                start = run_bounded(
+                    &jcmd,
+                    &args,
+                    Duration::from_secs(60),
+                    &workdir,
+                    "start-retry",
+                )?;
+            }
+            if !start.success
+                && args
+                    .iter()
+                    .any(|arg| arg.starts_with("+jdk.ExecutionSample#"))
+            {
+                // Do not lose GC/safepoint data just because a JDK rejects the
+                // execution-sampling setting.  profile.jfc still enables
+                // jdk.ExecutionSample at its default 10 ms.
+                let detail = first_detail(&start.stderr)
+                    .or_else(|| first_detail(&start.stdout))
+                    .unwrap_or_else(|| start.status.clone());
+                execution_setting_fallback = Some(format!(
+                    "jcmd JFR.start rejected the explicit execution-sample settings ({detail}); \
+                     retried with profile.jfc defaults (jdk.ExecutionSample period = 10 ms)"
+                ));
+                execution_period = "profile.jfc default (10 ms)".to_string();
+                args.retain(|arg| !arg.starts_with("+jdk.ExecutionSample#"));
+                start = run_bounded(
+                    &jcmd,
+                    &args,
+                    Duration::from_secs(60),
+                    &workdir,
+                    "start-retry-exec",
+                )?;
+            }
+            if !start.success {
+                skipped.push(JfrSkipped {
+                    pid: *pid,
+                    reason: format!(
+                        "jcmd JFR.start failed ({}): {}",
+                        start.status,
+                        first_detail(&start.stderr)
+                            .or_else(|| first_detail(&start.stdout))
+                            .unwrap_or_else(|| "<no diagnostic>".to_string())
+                    ),
+                });
+                continue;
+            }
+
+            eprintln!(
+                "jprof jfr: started recording {name} for pid {pid} (jdk={jdk_major}, \
+                 method_timing={use_method_timing}, safety={safety_secs}s, file={})",
+                file.display()
+            );
+            recordings.push(Recording {
+                pid: *pid,
+                name,
+                file,
+                jdk_major: Some(jdk_major),
+                method_timing: use_method_timing,
+            });
+        }
+
+        Ok(Self {
+            start_ns,
+            window_duration: duration,
+            methods: methods.to_vec(),
+            workdir: Some(workdir),
+            jcmd: Some(jcmd),
+            jfr: Some(jfr),
+            recordings,
+            skipped,
+            target_pids: target_pids.to_vec(),
+            jdk_versions,
+            method_timing_available,
+            method_timing_reason,
+            execution_period,
+            execution_setting_fallback,
+            failure: None,
+        })
+    }
+
+    /// Stop the recordings, parse the bounded `.jfr` files, remove all temp
+    /// files, and return the structured summary.
+    pub fn finish(mut self) -> JfrCapture {
+        // The JFR recording covers the capture window; do not include the
+        // (potentially long in TCG) `jfr print` parsing time in this KPI.
+        let duration_ms = self.window_duration.as_secs_f64() * 1_000.0;
+        let _ = self.start_ns;
+        if let Some(reason) = self.failure.take() {
+            let jcmd_path = self.jcmd.as_ref().map(|path| path.display().to_string());
+            let jfr_path = self.jfr.as_ref().map(|path| path.display().to_string());
+            let target_pids = std::mem::take(&mut self.target_pids);
+            let skipped = std::mem::take(&mut self.skipped);
+            let methods = std::mem::take(&mut self.methods);
+            let method_timing_reason = self.method_timing_reason.take();
+            let jdk_versions = std::mem::take(&mut self.jdk_versions);
+            self.cleanup();
+            return JfrCapture {
+                enabled: true,
+                available: false,
+                reason: reason.clone(),
+                jcmd_path,
+                jfr_path,
+                target_pids,
+                captured_pids: Vec::new(),
+                skipped,
+                per_jvm: Vec::new(),
+                summary: JfrSummary::default(),
+                duration_ms,
+                method_timing_requested: methods,
+                method_timing_available: false,
+                method_timing_reason,
+                execution_available: false,
+                execution_reason: Some(format!(
+                    "JFR recording could not be started, so no jdk.ExecutionSample events were \
+                     collected: {reason}"
+                )),
+                execution_period: self.execution_period.clone(),
+                execution_settings: vec![
+                    "+jdk.ExecutionSample#enabled=true".to_string(),
+                    format!("+jdk.ExecutionSample#period={JFR_EXECUTION_PERIOD}"),
+                ],
+                jdk_versions,
+            };
+        }
+
+        let Some(jcmd) = self.jcmd.clone() else {
+            self.cleanup();
+            return JfrCapture::unavailable("jcmd disappeared", &self.target_pids, &self.methods);
+        };
+        let Some(jfr) = self.jfr.clone() else {
+            self.cleanup();
+            return JfrCapture::unavailable("jfr disappeared", &self.target_pids, &self.methods);
+        };
+        let Some(workdir) = self.workdir.clone() else {
+            return JfrCapture::unavailable(
+                "JFR temporary directory was not created",
+                &self.target_pids,
+                &self.methods,
+            );
+        };
+
+        let mut per_jvm = Vec::new();
+        let mut summary = JfrSummary::default();
+        let mut method_timing_reason = self.method_timing_reason.clone();
+        let mut skipped = std::mem::take(&mut self.skipped);
+        let recordings = std::mem::take(&mut self.recordings);
+        let mut stopped: Vec<(Recording, u64)> = Vec::new();
+
+        // Phase 1: stop every recording first.  Parsing `jfr print` can be
+        // slow, and with several target JVMs we must not leave later
+        // recordings running beyond the requested window while earlier files
+        // are parsed.
+        for recording in recordings {
+            let stop = run_bounded(
+                &jcmd,
+                &[
+                    recording.pid.to_string(),
+                    "JFR.stop".to_string(),
+                    format!("name={}", recording.name),
+                    format!("filename={}", recording.file.display()),
+                ],
+                Duration::from_secs(30),
+                &workdir,
+                "stop",
+            );
+            let mut stop_ok = stop.as_ref().map(|result| result.success).unwrap_or(false);
+            if !stop_ok {
+                // The safety duration may have elapsed on a slow/overloaded
+                // guest.  If the auto-stop wrote the file, use it.
+                if recording.file.is_file()
+                    && recording
+                        .file
+                        .metadata()
+                        .map(|meta| meta.len())
+                        .unwrap_or(0)
+                        > 0
+                {
+                    stop_ok = true;
+                } else {
+                    let dump = run_bounded(
+                        &jcmd,
+                        &[
+                            recording.pid.to_string(),
+                            "JFR.dump".to_string(),
+                            format!("name={}", recording.name),
+                            format!("filename={}", recording.file.display()),
+                        ],
+                        Duration::from_secs(30),
+                        &workdir,
+                        "dump",
+                    );
+                    if dump.as_ref().map(|result| result.success).unwrap_or(false)
+                        && recording.file.is_file()
+                    {
+                        stop_ok = true;
+                    }
+                }
+            }
+            if !stop_ok {
+                let reason = stop
+                    .map(|result| {
+                        format!(
+                            "JFR.stop failed ({}): {}",
+                            result.status,
+                            first_detail(&result.stderr)
+                                .or_else(|| first_detail(&result.stdout))
+                                .unwrap_or_else(|| "<no diagnostic>".to_string())
+                        )
+                    })
+                    .unwrap_or_else(|err| format!("JFR.stop failed: {err:#}"));
+                skipped.push(JfrSkipped {
+                    pid: recording.pid,
+                    reason,
+                });
+                continue;
+            }
+
+            // On a slow (TCG) guest the target JVM can finalize the recording
+            // file asynchronously after JFR.stop returns; give it a bounded
+            // moment to flush before declaring the capture empty.
+            let mut waited_ms = 0u64;
+            let mut file_bytes = recording
+                .file
+                .metadata()
+                .map(|meta| meta.len())
+                .unwrap_or(0);
+            while file_bytes == 0 && waited_ms < 5_000 {
+                std::thread::sleep(Duration::from_millis(200));
+                waited_ms += 200;
+                file_bytes = recording
+                    .file
+                    .metadata()
+                    .map(|meta| meta.len())
+                    .unwrap_or(0);
+            }
+            eprintln!(
+                "jprof jfr: stopped pid={} name={} file_bytes={} waited_ms={} file={}",
+                recording.pid,
+                recording.name,
+                file_bytes,
+                waited_ms,
+                recording.file.display()
+            );
+            if file_bytes == 0 {
+                skipped.push(JfrSkipped {
+                    pid: recording.pid,
+                    reason: "JFR recording file is empty after stop".to_string(),
+                });
+                continue;
+            }
+
+            stopped.push((recording, file_bytes));
+        }
+
+        // Phase 2: parse the stopped recordings and clean their files.
+        for (recording, file_bytes) in stopped {
+            let events = run_bounded(
+                &jfr,
+                &[
+                    "print".to_string(),
+                    "--json".to_string(),
+                    "--events".to_string(),
+                    "jdk.GCPhasePause,jdk.SafepointBegin,jdk.SafepointEnd,jdk.ExecutionSample"
+                        .to_string(),
+                    recording.file.display().to_string(),
+                ],
+                Duration::from_secs(60),
+                &workdir,
+                "print",
+            );
+            let events = match events {
+                Ok(result) if result.success => result,
+                Ok(result) => {
+                    skipped.push(JfrSkipped {
+                        pid: recording.pid,
+                        reason: format!(
+                            "jfr print failed ({}): {}",
+                            result.status,
+                            first_detail(&result.stderr)
+                                .or_else(|| first_detail(&result.stdout))
+                                .unwrap_or_else(|| "<no diagnostic>".to_string())
+                        ),
+                    });
+                    continue;
+                }
+                Err(err) => {
+                    skipped.push(JfrSkipped {
+                        pid: recording.pid,
+                        reason: format!("jfr print failed: {err:#}"),
+                    });
+                    continue;
+                }
+            };
+
+            let method_json = if recording.method_timing {
+                let result = run_bounded(
+                    &jfr,
+                    &[
+                        "print".to_string(),
+                        "--json".to_string(),
+                        "--events".to_string(),
+                        "jdk.MethodTiming".to_string(),
+                        recording.file.display().to_string(),
+                    ],
+                    Duration::from_secs(60),
+                    &workdir,
+                    "print-methods",
+                );
+                match result {
+                    Ok(result) if result.success => Some(result.stdout),
+                    Ok(result) => {
+                        method_timing_reason = Some(format!(
+                            "jfr print jdk.MethodTiming failed ({}): {}",
+                            result.status,
+                            first_detail(&result.stderr)
+                                .unwrap_or_else(|| "<no diagnostic>".to_string())
+                        ));
+                        None
+                    }
+                    Err(err) => {
+                        method_timing_reason =
+                            Some(format!("jfr print jdk.MethodTiming failed: {err:#}"));
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+
+            match parse_jfr_summary_with_execution(
+                &events.stdout,
+                method_json.as_deref(),
+                Some(&events.stdout),
+            ) {
+                Ok(parsed) => {
+                    summary.merge(&parsed);
+                    per_jvm.push(JfrPidCapture {
+                        pid: recording.pid,
+                        jdk_major: recording.jdk_major,
+                        file_bytes,
+                        summary: parsed,
+                    });
+                }
+                Err(err) => {
+                    skipped.push(JfrSkipped {
+                        pid: recording.pid,
+                        reason: format!("parsing JFR JSON failed: {err:#}"),
+                    });
+                }
+            }
+        }
+
+        if !self.methods.is_empty() && summary.method_timing.is_empty() && per_jvm.is_empty() {
+            self.method_timing_available = false;
+        }
+        if !self.methods.is_empty()
+            && summary.method_timing.is_empty()
+            && method_timing_reason.is_none()
+        {
+            method_timing_reason = Some(
+                "no jdk.MethodTiming events were emitted; the filtered methods may not have \
+                 been invoked during the window"
+                    .to_string(),
+            );
+        }
+
+        let captured_pids: Vec<u32> = per_jvm.iter().map(|jvm| jvm.pid).collect();
+        let available = !per_jvm.is_empty();
+        let mut reason = if available {
+            format!(
+                "JFR captured {} of {} target JVM(s) over {:.3} ms: gc_phase_pause_events={}, \
+                 safepoint_begin_events={}, safepoint_end_events={}, execution_sample_events={}",
+                per_jvm.len(),
+                self.target_pids.len(),
+                duration_ms,
+                summary.gc_phase_pause.count,
+                summary.safepoint_begin.count,
+                summary.safepoint_end.count,
+                summary.execution.event_count
+            )
+        } else if skipped.is_empty() {
+            "JFR capture produced no target JVM recording (no attachable JVM found)".to_string()
+        } else {
+            format!(
+                "JFR capture failed for every target JVM: {}",
+                skipped
+                    .iter()
+                    .map(|skip| format!("pid {}: {}", skip.pid, skip.reason))
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            )
+        };
+
+        let execution_available = summary.execution.event_count > 0;
+        let mut execution_reason = if execution_available {
+            format!(
+                "parsed {} jdk.ExecutionSample event(s) from {} JVM(s) at {}",
+                summary.execution.event_count,
+                per_jvm.len(),
+                self.execution_period
+            )
+        } else if per_jvm.is_empty() {
+            "no target JVM recording was parsed, so no jdk.ExecutionSample events are available"
+                .to_string()
+        } else {
+            format!(
+                "jfr print returned 0 jdk.ExecutionSample events at {} (jdk.ExecutionSample may \
+                 be disabled or the sampled threads may have been idle/native-only during the \
+                 window); the GC/safepoint channels are unaffected",
+                self.execution_period
+            )
+        };
+        if let Some(fallback) = &self.execution_setting_fallback {
+            execution_reason.push_str("; ");
+            execution_reason.push_str(fallback);
+        }
+        if let Some(fallback) = &self.execution_setting_fallback {
+            reason.push_str("; ");
+            reason.push_str(fallback);
+        }
+
+        let capture = JfrCapture {
+            enabled: true,
+            available,
+            reason,
+            jcmd_path: Some(jcmd.display().to_string()),
+            jfr_path: Some(jfr.display().to_string()),
+            target_pids: self.target_pids.clone(),
+            captured_pids,
+            skipped,
+            per_jvm,
+            summary,
+            duration_ms,
+            method_timing_requested: self.methods.clone(),
+            method_timing_available: self.method_timing_available,
+            method_timing_reason,
+            execution_available,
+            execution_reason: Some(execution_reason),
+            execution_period: self.execution_period.clone(),
+            execution_settings: vec![
+                "+jdk.ExecutionSample#enabled=true".to_string(),
+                format!("+jdk.ExecutionSample#period={JFR_EXECUTION_PERIOD}"),
+            ],
+            jdk_versions: self.jdk_versions.clone(),
+        };
+
+        for recording in &self.recordings {
+            let _ = fs::remove_file(&recording.file);
+        }
+        self.cleanup();
+        capture
+    }
+
+    fn cleanup(&mut self) {
+        if let Some(workdir) = self.workdir.take() {
+            let _ = fs::remove_dir_all(workdir);
+        }
+    }
+}
+
+impl Drop for JfrSession {
+    fn drop(&mut self) {
+        self.cleanup();
+    }
+}
+
+/// Parse an ISO-8601 duration as emitted by `jfr print --json` (for example
+/// `PT0.000082414S`, `PT1M2.5S`, `PT1.5S`).  Returns nanoseconds.
+pub fn parse_iso_duration_ns(value: &str) -> Result<u64> {
+    let value = value.trim();
+    let Some(rest) = value.strip_prefix('P') else {
+        bail!("invalid ISO-8601 duration {value:?}: missing 'P'");
+    };
+    let (date_part, time_part) = match rest.find('T') {
+        Some(index) => (&rest[..index], &rest[index + 1..]),
+        None => (rest, ""),
+    };
+    let mut seconds = 0.0f64;
+    if !date_part.is_empty() {
+        let Some(days) = date_part.strip_suffix('D') else {
+            bail!("invalid ISO-8601 duration {value:?}: unsupported date component");
+        };
+        seconds += days
+            .parse::<f64>()
+            .with_context(|| format!("invalid day count in {value:?}"))?
+            * 86_400.0;
+    }
+    let mut number = String::new();
+    for ch in time_part.chars() {
+        if ch.is_ascii_digit() || ch == '.' {
+            number.push(ch);
+            continue;
+        }
+        if number.is_empty() {
+            bail!("invalid ISO-8601 duration {value:?}: empty component before {ch:?}");
+        }
+        let component: f64 = number
+            .parse()
+            .with_context(|| format!("invalid duration component {number:?} in {value:?}"))?;
+        number.clear();
+        seconds += match ch {
+            'H' => component * 3_600.0,
+            'M' => component * 60.0,
+            'S' => component,
+            other => bail!("invalid ISO-8601 duration {value:?}: unsupported designator {other:?}"),
+        };
+    }
+    if !number.is_empty() {
+        bail!("invalid ISO-8601 duration {value:?}: component without designator");
+    }
+    Ok((seconds * 1_000_000_000.0).round() as u64)
+}
+
+/// Parse the JSON emitted by `jfr print --json` for GC/safepoint events and
+/// (optionally) `jdk.MethodTiming`.  Exposed for fixture-based unit tests.
+pub fn parse_jfr_summary(gc_safepoint_json: &str, method_json: Option<&str>) -> Result<JfrSummary> {
+    parse_jfr_summary_with_execution(gc_safepoint_json, method_json, None)
+}
+
+/// Parse GC/safepoint + method timing and, when supplied, the
+/// `jdk.ExecutionSample` events (which may be in the same `jfr print` output
+/// as the GC events).
+pub fn parse_jfr_summary_with_execution(
+    gc_safepoint_json: &str,
+    method_json: Option<&str>,
+    execution_json: Option<&str>,
+) -> Result<JfrSummary> {
+    let mut summary = JfrSummary::default();
+    for event in jfr_events(gc_safepoint_json)? {
+        let event_type = event
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let values = event.get("values").cloned().unwrap_or(Value::Null);
+        let duration = values
+            .get("duration")
+            .and_then(Value::as_str)
+            .and_then(|value| parse_iso_duration_ns(value).ok())
+            .unwrap_or(0);
+        let name = values.get("name").and_then(Value::as_str);
+        match event_type {
+            "jdk.GCPhasePause" => summary.gc_phase_pause.record(name, duration),
+            "jdk.SafepointBegin" => summary.safepoint_begin.record(name, duration),
+            "jdk.SafepointEnd" => summary.safepoint_end.record(name, duration),
+            // `jfr print --events` returns exactly the requested events; an
+            // unexpected type here is ignored rather than guessed into a KPI.
+            _ => {}
+        }
+    }
+
+    if let Some(method_json) = method_json {
+        if !method_json.trim().is_empty() {
+            for event in jfr_events(method_json)? {
+                if event.get("type").and_then(Value::as_str) != Some("jdk.MethodTiming") {
+                    continue;
+                }
+                let values = event.get("values").cloned().unwrap_or(Value::Null);
+                let Some(method) = values.get("method") else {
+                    continue;
+                };
+                let class_name = method
+                    .get("type")
+                    .and_then(|class| class.get("name"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("<unknown>");
+                let method_name = method
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("<unknown>");
+                let invocations = values
+                    .get("invocations")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let min_ns = values
+                    .get("minimum")
+                    .and_then(Value::as_str)
+                    .and_then(|value| parse_iso_duration_ns(value).ok());
+                let avg_ns = values
+                    .get("average")
+                    .and_then(Value::as_str)
+                    .and_then(|value| parse_iso_duration_ns(value).ok());
+                let max_ns = values
+                    .get("maximum")
+                    .and_then(Value::as_str)
+                    .and_then(|value| parse_iso_duration_ns(value).ok());
+                let entry = JfrMethodTiming {
+                    method: format!("{class_name}::{method_name}"),
+                    invocations,
+                    min_ns,
+                    avg_ns,
+                    max_ns,
+                };
+                if let Some(existing) = summary
+                    .method_timing
+                    .iter_mut()
+                    .find(|existing| existing.method == entry.method)
+                {
+                    existing.merge(&entry);
+                } else {
+                    summary.method_timing.push(entry);
+                }
+            }
+        }
+    }
+    summary.method_timing.sort_by(|a, b| {
+        b.invocations
+            .cmp(&a.invocations)
+            .then(a.method.cmp(&b.method))
+    });
+    if let Some(execution_json) = execution_json {
+        if !execution_json.trim().is_empty() {
+            summary.execution = parse_jfr_execution_samples(execution_json)?;
+        }
+    }
+    Ok(summary)
+}
+
+/// Parse `jdk.ExecutionSample` events from `jfr print --json` output.  The
+/// event type is ignored rather than guessed when it is absent; a frame with a
+/// null/unknown method becomes `[unknown]`, and a native/inlined frame is
+/// annotated rather than discarded.
+pub fn parse_jfr_execution_samples(json: &str) -> Result<JfrExecutionSummary> {
+    let mut summary = JfrExecutionSummary::default();
+    for event in jfr_events(json)? {
+        if event.get("type").and_then(Value::as_str) != Some("jdk.ExecutionSample") {
+            continue;
+        }
+        if summary.event_count >= MAX_JFR_EXECUTION_EVENTS {
+            summary.events_truncated = true;
+            break;
+        }
+        let values = event.get("values").cloned().unwrap_or(Value::Null);
+        summary.record_event(&values);
+    }
+    Ok(summary)
+}
+
+fn jfr_events(json: &str) -> Result<Vec<Value>> {
+    let value: Value = serde_json::from_str(json).context("parsing jfr print --json output")?;
+    let events = value
+        .get("recording")
+        .and_then(|recording| recording.get("events"))
+        .and_then(Value::as_array)
+        .context("jfr print --json output has no recording.events array")?;
+    Ok(events.clone())
+}
+
+/// Parse the major JDK version from `jcmd <pid> VM.version` output.
+pub fn parse_jdk_major(text: &str) -> Option<u32> {
+    for marker in ["version ", "JDK "] {
+        if let Some(index) = text.find(marker) {
+            let rest = &text[index + marker.len()..];
+            let digits: String = rest.chars().take_while(|ch| ch.is_ascii_digit()).collect();
+            if let Ok(value) = digits.parse::<u32>() {
+                return Some(value);
+            }
+        }
+    }
+    None
+}
+
+/// Load the `jfr` block from `sessions.config_json`, if present.
+pub fn jfr_config_from_json(config_json: &str) -> Option<Value> {
+    serde_json::from_str::<Value>(config_json)
+        .ok()
+        .and_then(|value| value.get("jfr").cloned())
+}
+
+fn temp_workdir() -> Result<PathBuf> {
+    let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let path = std::env::temp_dir().join(format!(
+        "jprof-jfr-{}-{}-{}",
+        std::process::id(),
+        mono_now_ns(),
+        counter
+    ));
+    fs::create_dir_all(&path)
+        .with_context(|| format!("creating JFR temporary directory {}", path.display()))?;
+    Ok(path)
+}
+
+fn find_tool(name: &str, env_var: &str, target_pids: &[u32]) -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os(env_var) {
+        let path = PathBuf::from(path);
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    // Prefer the JDK that owns each target process: /proc/<pid>/exe is the
+    // java launcher; jcmd/jfr are its siblings.
+    for pid in target_pids {
+        if let Ok(exe) = fs::read_link(format!("/proc/{pid}/exe")) {
+            if let Some(dir) = exe.parent() {
+                let candidate = dir.join(name);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    if let Some(java_home) = std::env::var_os("JAVA_HOME") {
+        let candidate = PathBuf::from(java_home).join("bin").join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    if let Some(paths) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&paths) {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+struct CommandResult {
+    success: bool,
+    status: String,
+    stdout: String,
+    stderr: String,
+    #[allow(dead_code)]
+    timed_out: bool,
+}
+
+/// Run a command with a hard wall-clock limit.  stdout/stderr are redirected to
+/// files in `workdir` so a large `jfr print --json` output can never deadlock
+/// on a full pipe.
+fn run_bounded(
+    program: &Path,
+    args: &[String],
+    timeout: Duration,
+    workdir: &Path,
+    tag: &str,
+) -> Result<CommandResult> {
+    let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let stdout_path = workdir.join(format!("{tag}-{counter}.out"));
+    let stderr_path = workdir.join(format!("{tag}-{counter}.err"));
+    let stdout_file = File::create(&stdout_path)
+        .with_context(|| format!("creating {}", stdout_path.display()))?;
+    let stderr_file = File::create(&stderr_path)
+        .with_context(|| format!("creating {}", stderr_path.display()))?;
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(stdout_file))
+        .stderr(Stdio::from(stderr_file))
+        .spawn()
+        .with_context(|| format!("spawning {}", program.display()))?;
+    let deadline = Instant::now() + timeout;
+    let mut timed_out = false;
+    let status = loop {
+        match child.try_wait().context("waiting for child process")? {
+            Some(status) => break status,
+            None if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let status = child.wait().context("reaping timed-out child")?;
+                timed_out = true;
+                break status;
+            }
+            None => std::thread::sleep(Duration::from_millis(25)),
+        }
+    };
+    let stdout = fs::read_to_string(&stdout_path).unwrap_or_default();
+    let stderr = fs::read_to_string(&stderr_path).unwrap_or_default();
+    let _ = fs::remove_file(&stdout_path);
+    let _ = fs::remove_file(&stderr_path);
+    Ok(CommandResult {
+        success: status.success() && !timed_out,
+        status: if timed_out {
+            format!("timed out after {timeout:?}")
+        } else {
+            status.to_string()
+        },
+        stdout,
+        stderr,
+        timed_out,
+    })
+}
+
+/// First meaningful diagnostic lines, skipping jcmd's bare `<pid>:` header.
+/// Keeping a few lines (not just the first) is important: `jcmd` prints the
+/// pid header before the Java exception that explains a rejected option.
+fn first_detail(text: &str) -> Option<String> {
+    let mut selected = Vec::new();
+    for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
+        if selected.is_empty()
+            && line
+                .trim_end_matches(':')
+                .chars()
+                .all(|ch| ch.is_ascii_digit())
+        {
+            continue;
+        }
+        selected.push(line.to_string());
+        if selected.len() == 3 {
+            break;
+        }
+    }
+    if selected.is_empty() {
+        return None;
+    }
+    let mut detail = selected.join(" | ");
+    if detail.chars().count() > 1000 {
+        detail = detail.chars().take(1000).collect::<String>();
+        detail.push_str("...");
+    }
+    Some(detail)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn iso_durations_parse_exactly() {
+        assert_eq!(parse_iso_duration_ns("PT0S").unwrap(), 0);
+        assert_eq!(parse_iso_duration_ns("PT0.000082414S").unwrap(), 82_414);
+        assert_eq!(parse_iso_duration_ns("PT1.5S").unwrap(), 1_500_000_000);
+        assert_eq!(parse_iso_duration_ns("PT1M2.5S").unwrap(), 62_500_000_000);
+        assert_eq!(
+            parse_iso_duration_ns("PT1H2M3S").unwrap(),
+            3_723_000_000_000
+        );
+        assert_eq!(parse_iso_duration_ns("P1DT1S").unwrap(), 86_401_000_000_000);
+        assert!(parse_iso_duration_ns("1.5s").is_err());
+        assert!(parse_iso_duration_ns("PTbogusS").is_err());
+    }
+
+    #[test]
+    fn gc_and_safepoint_fixture_parses() {
+        let fixture = include_str!("../tests/fixtures/jfr-gc-safepoint.json");
+        let summary = parse_jfr_summary(fixture, None).unwrap();
+        assert!(summary.gc_phase_pause.count >= 3, "{summary:?}");
+        assert!(summary.gc_phase_pause.total_ns > 0);
+        assert!(summary.gc_phase_pause.by_name.contains_key("GC Pause"));
+        assert!(summary.safepoint_begin.count >= 1);
+        assert!(summary.safepoint_begin.total_ns > 0);
+        assert!(summary.safepoint_end.count >= 1);
+        assert!(summary.safepoint_pause_total_ns() > 0);
+    }
+
+    #[test]
+    fn method_timing_fixture_parses_and_merges() {
+        let fixture = include_str!("../tests/fixtures/jfr-method-timing.json");
+        let summary = parse_jfr_summary("{\"recording\":{\"events\":[]}}", Some(fixture)).unwrap();
+        assert_eq!(summary.method_timing.len(), 2);
+        let chain = summary
+            .method_timing
+            .iter()
+            .find(|method| method.method.contains("chainA"))
+            .expect("chainA timing present");
+        assert!(chain.invocations > 0);
+        assert!(chain.avg_ns.unwrap_or(0) > 0);
+        assert!(chain.min_ns.unwrap_or(0) <= chain.max_ns.unwrap_or(0));
+        assert!(summary
+            .method_timing
+            .iter()
+            .any(|method| method.method.contains("chainJ")));
+    }
+
+    #[test]
+    fn jdk_major_parser_handles_jcmd_vm_version_output() {
+        let text = "42:\nOpenJDK 64-Bit Server VM version 25.0.5.1+2-LTS\nJDK 25.0.5.1\n";
+        assert_eq!(parse_jdk_major(text), Some(25));
+        assert_eq!(
+            parse_jdk_major("OpenJDK 64-Bit Server VM version 21.0.2+13"),
+            Some(21)
+        );
+        assert_eq!(parse_jdk_major("no version here"), None);
+    }
+
+    #[test]
+    fn config_json_exposes_gc_safepoint_and_method_timing() {
+        let mut summary = JfrSummary::default();
+        summary
+            .gc_phase_pause
+            .record(Some("Pause Young"), 1_000_000);
+        summary.safepoint_begin.record(None, 250_000);
+        summary.safepoint_end.record(None, 10_000);
+        summary.method_timing.push(JfrMethodTiming {
+            method: "Bench::work".into(),
+            invocations: 10,
+            min_ns: Some(100),
+            avg_ns: Some(200),
+            max_ns: Some(500),
+        });
+        let capture = JfrCapture {
+            enabled: true,
+            available: true,
+            reason: "captured".into(),
+            jcmd_path: Some("/jdk/bin/jcmd".into()),
+            jfr_path: Some("/jdk/bin/jfr".into()),
+            target_pids: vec![7],
+            captured_pids: vec![7],
+            skipped: Vec::new(),
+            per_jvm: Vec::new(),
+            summary,
+            duration_ms: 1000.0,
+            method_timing_requested: vec!["Bench::work".into()],
+            method_timing_available: true,
+            method_timing_reason: None,
+            execution_available: true,
+            execution_reason: Some("parsed 1 execution sample".into()),
+            execution_period: JFR_EXECUTION_PERIOD.to_string(),
+            execution_settings: vec!["+jdk.ExecutionSample#enabled=true".into()],
+            jdk_versions: BTreeMap::from([(7, 25)]),
+        };
+        let json = capture.to_json();
+        assert_eq!(json["available"], true);
+        assert_eq!(json["gc_phase_pause"]["count"], 1);
+        assert_eq!(json["gc_phase_pause"]["total_ns"], 1_000_000);
+        assert_eq!(json["safepoint"]["begin"]["count"], 1);
+        assert_eq!(json["safepoint"]["end"]["count"], 1);
+        assert_eq!(json["safepoint"]["pause_total_ns"], 250_000);
+        assert_eq!(json["method_timing"]["available"], true);
+        assert_eq!(json["method_timing"]["max_methods"], MAX_JFR_METHODS);
+        assert_eq!(json["method_timing"]["methods"][0]["method"], "Bench::work");
+        assert_eq!(json["jdk_versions"]["7"], 25);
+    }
+
+    #[test]
+    fn not_requested_and_unavailable_are_explicit() {
+        let capture = JfrCapture::not_requested(&[1]);
+        assert!(!capture.enabled);
+        assert!(!capture.available);
+        assert!(capture.reason.contains("not enabled"));
+        let json = capture.to_json();
+        assert!(json["gc_phase_pause"]["count"] == 0);
+        assert_eq!(json["execution_samples"]["available"], false);
+        assert!(json["execution_samples"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("enable_jfr"));
+        assert!(json["top_methods"].as_array().unwrap().is_empty());
+
+        let capture = JfrCapture::unavailable("jcmd not found", &[1], &["A::b".into()]);
+        assert!(capture.enabled);
+        assert!(!capture.available);
+        assert_eq!(capture.reason, "jcmd not found");
+        assert!(!capture.method_timing_available);
+        assert_eq!(capture.method_timing_requested, vec!["A::b"]);
+        let json = capture.to_json();
+        assert_eq!(json["execution_samples"]["available"], false);
+        assert!(json["execution_samples"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("jcmd not found"));
+    }
+
+    #[test]
+    fn method_filter_validation_rejects_more_than_five() {
+        let methods: Vec<String> = (0..6).map(|index| format!("A::m{index}")).collect();
+        let session = JfrSession::start(&[std::process::id()], Duration::from_secs(1), &methods);
+        let capture = session.finish();
+        assert!(!capture.available);
+        assert!(capture.reason.contains("capped at"));
+    }
+
+    #[test]
+    fn execution_sample_fixture_aggregates_methods_and_stacks() {
+        // Real `jfr print --json --events jdk.ExecutionSample` output from
+        // JDK 25.0.5.1, subset of 12 of the 380 events (see fixture header
+        // context in the parser docs).
+        let fixture = include_str!("../tests/fixtures/jfr-execution-samples.json");
+        let summary = parse_jfr_execution_samples(fixture).unwrap();
+        assert_eq!(summary.event_count, 12);
+        assert_eq!(summary.states.get("STATE_RUNNABLE"), Some(&12));
+        assert_eq!(summary.threads.get("main"), Some(&12));
+        assert!(summary.unknown_frames == 0, "{summary:?}");
+        assert!(summary.native_frames == 0);
+        assert!(summary.inlined_frames > 0);
+        assert!(summary
+            .stacks
+            .keys()
+            .any(|stack| stack.contains("[inlined]")));
+
+        let json = summary.to_json();
+        assert_eq!(json["available"], true);
+        assert_eq!(json["event_count"], 12);
+        let top_methods = json["top_methods"].as_array().unwrap();
+        assert_eq!(top_methods[0]["method"], "ExecBench.chainB");
+        assert_eq!(top_methods[0]["samples"], 8);
+        assert_eq!(top_methods[0]["line"], 4);
+        assert_eq!(top_methods[0]["inclusive_samples"], 8);
+        // Inclusive view retains the caller chain even when it is never the
+        // innermost sampled frame.
+        let inclusive = json["top_inclusive_methods"].as_array().unwrap();
+        assert!(inclusive
+            .iter()
+            .any(|method| method["method"] == "ExecBench.nested"
+                && method["samples"] == 0
+                && method["inclusive_samples"] == 12));
+        let top_stacks = json["top_stacks"].as_array().unwrap();
+        assert!(!top_stacks.is_empty());
+        let top_stack = top_stacks[0]["stack"].as_str().unwrap();
+        assert!(top_stack.starts_with("ExecBench.main:9;ExecBench.nested:5"));
+        assert!(top_stack.contains("ExecBench.chainB:4"));
+        assert_eq!(json["max_events"], MAX_JFR_EXECUTION_EVENTS);
+        assert_eq!(json["period"], JFR_EXECUTION_PERIOD);
+    }
+
+    #[test]
+    fn native_and_unknown_execution_frames_are_graceful() {
+        // Deliberately malformed / native-shaped frames: null method, Native
+        // frame with lineNumber -1, Inlined frame, truncated stack, and a
+        // sample with no stackTrace at all.  The parser must not panic or
+        // invent a Java method for the unknown frame.
+        let json = r#"{"recording":{"events":[
+            {"type":"jdk.ExecutionSample","values":{
+                "sampledThread":{"javaName":"worker","osName":"worker","osThreadId":9},
+                "state":"STATE_RUNNABLE",
+                "stackTrace":{"truncated":true,"frames":[
+                    {"method":null,"lineNumber":-1,"bytecodeIndex":0,"type":"Native"},
+                    {"method":{"type":{"name":"java/io/FileInputStream"},"name":"readBytes"},
+                     "lineNumber":-1,"bytecodeIndex":0,"type":"Native"},
+                    {"method":{"type":{"name":"pkg/Cls"},"name":"run"},
+                     "lineNumber":42,"bytecodeIndex":3,"type":"Inlined"}
+                ]}
+            }},
+            {"type":"jdk.ExecutionSample","values":{
+                "sampledThread":{"javaName":"worker"},
+                "state":"STATE_WAITING"
+            }},
+            {"type":"jdk.GCPhasePause","values":{"duration":"PT0.001S","name":"GC Pause"}}
+        ]}}"#;
+        let summary = parse_jfr_execution_samples(json).unwrap();
+        assert_eq!(summary.event_count, 2);
+        assert_eq!(summary.unknown_frames, 1);
+        assert_eq!(summary.unknown_self_samples, 1);
+        assert_eq!(summary.native_frames, 1);
+        assert_eq!(summary.inlined_frames, 1);
+        assert_eq!(summary.truncated_stacks, 1);
+        assert_eq!(summary.empty_stacks, 1);
+        let json = summary.to_json();
+        assert_eq!(json["unknown_frames"], 1);
+        assert_eq!(
+            json["top_methods"][0]["method"],
+            "java.io.FileInputStream.readBytes"
+        );
+        assert_eq!(json["top_methods"][0]["line"], Value::Null);
+        assert_eq!(json["top_methods"][0]["native_samples"], 1);
+        // Root-first and annotated exactly where the frame type says so.
+        let stack = json["top_stacks"][0]["stack"].as_str().unwrap();
+        assert_eq!(
+            stack,
+            "pkg.Cls.run:42[inlined];java.io.FileInputStream.readBytes[native];[unknown]"
+        );
+        assert!(json["top_inclusive_methods"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|method| method["method"] == "pkg.Cls.run"));
+    }
+
+    #[test]
+    fn inclusive_samples_count_events_not_repeated_frames() {
+        let json = r#"{"recording":{"events":[
+            {"type":"jdk.ExecutionSample","values":{
+                "sampledThread":{"javaName":"main"},
+                "state":"STATE_RUNNABLE",
+                "stackTrace":{"truncated":false,"frames":[
+                    {"method":{"type":{"name":"pkg/Rec"},"name":"recurse"},"lineNumber":7,"type":"JIT compiled"},
+                    {"method":{"type":{"name":"pkg/Rec"},"name":"recurse"},"lineNumber":6,"type":"JIT compiled"},
+                    {"method":{"type":{"name":"pkg/Rec"},"name":"recurse"},"lineNumber":5,"type":"JIT compiled"},
+                    {"method":{"type":{"name":"pkg/Main"},"name":"run"},"lineNumber":3,"type":"JIT compiled"}
+                ]}
+            }}
+        ]}}"#;
+        let summary = parse_jfr_execution_samples(json).unwrap();
+        assert_eq!(summary.event_count, 1);
+        let output = summary.to_json();
+        let recurse = output["top_inclusive_methods"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|method| method["method"] == "pkg.Rec.recurse")
+            .unwrap();
+        assert_eq!(recurse["inclusive_samples"], 1);
+        assert_eq!(recurse["inclusive_pct"], 100.0);
+        assert_eq!(recurse["samples"], 1);
+    }
+
+    #[test]
+    fn combined_print_parses_gc_and_execution_channels_together() {
+        let gc = include_str!("../tests/fixtures/jfr-gc-safepoint.json");
+        let execution = include_str!("../tests/fixtures/jfr-execution-samples.json");
+        let summary = parse_jfr_summary_with_execution(gc, None, Some(execution)).unwrap();
+        assert!(summary.gc_phase_pause.count >= 3);
+        assert_eq!(summary.execution.event_count, 12);
+        assert!(!summary.execution.methods.is_empty());
+        // The old two-argument entry point still parses GC only.
+        let gc_only = parse_jfr_summary(gc, None).unwrap();
+        assert_eq!(gc_only.execution.event_count, 0);
+    }
+
+    #[test]
+    fn execution_samples_are_exposed_by_capture_json() {
+        let fixture = include_str!("../tests/fixtures/jfr-execution-samples.json");
+        let execution = parse_jfr_execution_samples(fixture).unwrap();
+        let mut summary = JfrSummary::default();
+        summary.execution = execution;
+        let capture = JfrCapture {
+            enabled: true,
+            available: true,
+            reason: "captured".into(),
+            jcmd_path: Some("/jdk/bin/jcmd".into()),
+            jfr_path: Some("/jdk/bin/jfr".into()),
+            target_pids: vec![7],
+            captured_pids: vec![7],
+            skipped: Vec::new(),
+            per_jvm: Vec::new(),
+            summary,
+            duration_ms: 1000.0,
+            method_timing_requested: Vec::new(),
+            method_timing_available: false,
+            method_timing_reason: Some("no JFR method filters were requested".into()),
+            execution_available: true,
+            execution_reason: Some("parsed 12 execution samples".into()),
+            execution_period: JFR_EXECUTION_PERIOD.to_string(),
+            execution_settings: vec![
+                "+jdk.ExecutionSample#enabled=true".into(),
+                "+jdk.ExecutionSample#period=10ms".into(),
+            ],
+            jdk_versions: BTreeMap::from([(7, 25)]),
+        };
+        let json = capture.to_json();
+        assert_eq!(json["execution_samples"]["available"], true);
+        assert_eq!(json["execution_samples"]["event_count"], 12);
+        assert_eq!(json["execution_samples"]["period"], JFR_EXECUTION_PERIOD);
+        assert_eq!(
+            json["execution_samples"]["top_methods"][0]["method"],
+            "ExecBench.chainB"
+        );
+        // Convenience aliases at the jfr block level.
+        assert_eq!(
+            json["top_methods"],
+            json["execution_samples"]["top_methods"]
+        );
+        assert_eq!(json["top_stacks"], json["execution_samples"]["top_stacks"]);
+    }
+}

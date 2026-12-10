@@ -1,0 +1,756 @@
+//! Shared capture-to-session persistence helpers.
+//!
+//! `jprof record` and the daemon's `capture_window` must produce exactly the
+//! same `methods` / `folded_stacks` / `handoff_latency` rows, so the
+//! aggregation and symbolization code lives here and is used by both.
+//!
+//! Symbolization is keyed by the sample's owning process (`tgid`).  Address
+//! spaces are per process, so a PC from one target must never be looked up in
+//! another target's JVMTI log.
+
+use std::collections::{BTreeMap, HashMap};
+
+use anyhow::{Context, Result};
+
+use jprof_bpf::collector::CaptureWindow;
+use jprof_common::{FoldedStackRow, HandoffLatencyRow, MethodRow, HANDOFF_BUCKETS};
+use jprof_symbolizer::{JitLog, Symbolizer};
+
+/// Build a symbolizer for one target.
+///
+/// A missing `/tmp/jprof-<pid>.jitbin` is allowed (non-JVM targets are
+/// symbolized with blazesym only); a corrupt existing log is still an error.
+pub fn load_symbolizer(pid: u32) -> Result<Symbolizer> {
+    Symbolizer::for_target(pid).with_context(|| {
+        format!(
+            "building symbolizer for pid {pid} (a missing /tmp/jprof-{pid}.jitbin \
+             is allowed for non-JVM targets; launch JVMs with \
+             -agentpath:$PWD/agent-jvmti/build/libjprof_agent.so)"
+        )
+    })
+}
+
+/// Build one symbolizer per target process.
+pub fn load_symbolizers(pids: &[u32]) -> Result<HashMap<u32, Symbolizer>> {
+    let mut symbolizers = HashMap::with_capacity(pids.len());
+    for pid in pids {
+        symbolizers.insert(*pid, load_symbolizer(*pid)?);
+    }
+    Ok(symbolizers)
+}
+
+/// Collect the `methods` rows for every method definition in one JIT log.
+pub fn methods_from_jit(jit: &JitLog) -> Vec<MethodRow> {
+    jit.methods
+        .values()
+        .map(|method| MethodRow {
+            method_id: method.method_id as i64,
+            class_name: method.class_name.clone(),
+            method_name: method.method_name.clone(),
+            signature: method.signature.clone(),
+            source_file: method.source_file.clone(),
+        })
+        .collect()
+}
+
+/// Collect method definitions from every target's JIT log.
+///
+/// `method_id` is a pointer-sized identifier that is only meaningful inside a
+/// process.  The schema's primary key is `(session_id, method_id)`, so two JVMs
+/// that happen to reuse the same address collide; last write wins.  Folded
+/// stack text is unaffected because it is resolved per process before this
+/// union is built.
+pub fn methods_from_symbolizers(symbolizers: &HashMap<u32, Symbolizer>) -> Vec<MethodRow> {
+    let mut methods: BTreeMap<i64, MethodRow> = BTreeMap::new();
+    for symbolizer in symbolizers.values() {
+        for row in methods_from_jit(&symbolizer.jit) {
+            methods.insert(row.method_id, row);
+        }
+    }
+    methods.into_values().collect()
+}
+
+/// Aggregate a raw multi-process capture into folded-stack rows.
+pub fn build_folded_rows(
+    window: &CaptureWindow,
+    symbolizers: &HashMap<u32, Symbolizer>,
+    sample_hz: u32,
+) -> Vec<FoldedStackRow> {
+    let sample_period_ns = 1_000_000_000u64 / u64::from(sample_hz.max(1));
+    let mut aggregated: BTreeMap<(String, i64, String), (i64, i64)> = BTreeMap::new();
+
+    for sample in &window.cpu_samples {
+        let Some(symbolizer) = symbolizers.get(&sample.tgid) else {
+            continue;
+        };
+        let text = folded_text(
+            symbolizer,
+            &sample.user_pcs,
+            &sample.kernel_pcs,
+            sample.last_ts_ns,
+        );
+        let count = i64::try_from(sample.count).unwrap_or(i64::MAX);
+        let total_ns =
+            i64::try_from(sample.count.saturating_mul(sample_period_ns)).unwrap_or(i64::MAX);
+        let entry = aggregated
+            .entry(("cpu".to_string(), i64::from(sample.tid), text))
+            .or_insert((0, 0));
+        entry.0 = entry.0.saturating_add(count);
+        entry.1 = entry.1.saturating_add(total_ns);
+    }
+
+    for sample in &window.off_cpu_samples {
+        let Some(symbolizer) = symbolizers.get(&sample.tgid) else {
+            continue;
+        };
+        let text = folded_text(
+            symbolizer,
+            &sample.user_pcs,
+            &sample.kernel_pcs,
+            sample.start_ts_ns,
+        );
+        let count = i64::try_from(sample.count).unwrap_or(i64::MAX);
+        let total_ns = i64::try_from(sample.total_ns).unwrap_or(i64::MAX);
+        let entry = aggregated
+            .entry(("off_cpu".to_string(), i64::from(sample.tid), text))
+            .or_insert((0, 0));
+        entry.0 = entry.0.saturating_add(count);
+        entry.1 = entry.1.saturating_add(total_ns);
+    }
+
+    // Phase 4: futex blocked waits.  `sample_count` is the number of waits and
+    // `total_ns` the summed wait duration, so overview/summarize can rank
+    // lock sites by both frequency and contention time.
+    for sample in &window.futex_samples {
+        let Some(symbolizer) = symbolizers.get(&sample.tgid) else {
+            continue;
+        };
+        let ts = sample.last_ts_ns.max(sample.start_ts_ns);
+        let text = folded_text(symbolizer, &sample.user_pcs, &sample.kernel_pcs, ts);
+        let count = i64::try_from(sample.count).unwrap_or(i64::MAX);
+        let total_ns = i64::try_from(sample.total_ns).unwrap_or(i64::MAX);
+        let entry = aggregated
+            .entry(("futex".to_string(), i64::from(sample.tid), text))
+            .or_insert((0, 0));
+        entry.0 = entry.0.saturating_add(count);
+        entry.1 = entry.1.saturating_add(total_ns);
+    }
+
+    // The aggregation key above is (kind, tid, stack_text); build rows and keep
+    // the thread name for each tid.
+    let mut thread_names: BTreeMap<i64, String> = BTreeMap::new();
+    for sample in window
+        .cpu_samples
+        .iter()
+        .map(|s| s.tid)
+        .chain(window.off_cpu_samples.iter().map(|s| s.tid))
+        .chain(window.futex_samples.iter().map(|s| s.tid))
+    {
+        thread_names
+            .entry(i64::from(sample))
+            .or_insert_with(|| thread_name(sample));
+    }
+
+    let mut rows: Vec<FoldedStackRow> = aggregated
+        .into_iter()
+        .map(
+            |((kind, tid, stack_text), (sample_count, total_ns))| FoldedStackRow {
+                kind,
+                tid,
+                thread_name: thread_names
+                    .get(&tid)
+                    .cloned()
+                    .unwrap_or_else(|| format!("tid-{tid}")),
+                stack_text,
+                sample_count,
+                total_ns,
+            },
+        )
+        .collect();
+    rows.sort_by(|a, b| {
+        a.kind
+            .cmp(&b.kind)
+            .then_with(|| b.sample_count.cmp(&a.sample_count))
+            .then_with(|| b.total_ns.cmp(&a.total_ns))
+    });
+    rows
+}
+
+fn folded_text(
+    symbolizer: &Symbolizer,
+    user_pcs: &[u64],
+    kernel_pcs: &[u64],
+    ts_ns: u64,
+) -> String {
+    let mut frames = symbolizer.symbolize_kernel_stack(kernel_pcs);
+    frames.extend(symbolizer.symbolize_user_stack(user_pcs, ts_ns));
+    if frames.is_empty() {
+        frames.push("[unknown]".to_string());
+    }
+    Symbolizer::folded_stack_text(&frames)
+}
+
+/// `/proc/<tid>/comm` names a thread even when its process is a non-JVM
+/// native target; fall back to a stable synthetic name if the task exited.
+fn thread_name(tid: u32) -> String {
+    std::fs::read_to_string(format!("/proc/{tid}/comm"))
+        .map(|name| name.trim().to_string())
+        .unwrap_or_else(|_| format!("tid-{tid}"))
+}
+
+/// Convert the BPF histogram aggregate into `uring_histograms` rows.
+pub fn build_uring_histogram_rows(window: &CaptureWindow) -> Vec<jprof_common::UringHistogramRow> {
+    window
+        .uring_histograms
+        .iter()
+        .map(|row| jprof_common::UringHistogramRow {
+            opcode: i64::from(row.opcode),
+            bucket_us: i64::from(row.bucket_us),
+            count: i64::try_from(row.count).unwrap_or(i64::MAX),
+            async_worker_count: i64::from(row.async_worker_count),
+        })
+        .collect()
+}
+
+/// Symbolize the latency-gated outliers and convert them to SQLite rows.
+///
+/// The submission stack is symbolized with the owning process's timestamped
+/// JVMTI/native symbolizer, using the submission timestamp (never the
+/// completion timestamp) for code-cache identity.
+pub fn build_uring_outlier_rows(
+    window: &CaptureWindow,
+    symbolizers: &HashMap<u32, Symbolizer>,
+) -> Vec<jprof_common::UringOutlierRow> {
+    let mut outliers = window.uring_outliers.clone();
+    jprof_bpf::collector::symbolize_uring_outlier_stacks(symbolizers, &mut outliers);
+    outliers
+        .into_iter()
+        .map(|row| jprof_common::UringOutlierRow {
+            submit_ts_ns: i64::try_from(row.submit_ts_ns).unwrap_or(i64::MAX),
+            complete_ts_ns: i64::try_from(row.complete_ts_ns).unwrap_or(i64::MAX),
+            latency_ns: i64::try_from(row.latency_ns).unwrap_or(i64::MAX),
+            opcode: i64::from(row.opcode),
+            // SQLite INTEGER is signed; preserve the exact bit pattern.
+            user_data: row.user_data as i64,
+            submit_tid: i64::from(row.submit_tid),
+            went_async_wq: row.went_async_wq,
+            block_latency_ns: row
+                .block_latency_ns
+                .map(|ns| i64::try_from(ns).unwrap_or(i64::MAX)),
+            submit_stack_text: row.submit_stack_text,
+            submit_stack_source: row.submit_stack_source,
+            res: i64::from(row.res),
+        })
+        .collect()
+}
+
+/// Convert raw BPF handoff aggregates into `handoff_latency` rows.
+pub fn build_handoff_rows(window: &CaptureWindow) -> Vec<HandoffLatencyRow> {
+    let mut rows: Vec<HandoffLatencyRow> = window
+        .handoffs
+        .iter()
+        .map(|handoff| {
+            let mut histogram = handoff.histogram.clone();
+            histogram.resize(HANDOFF_BUCKETS, 0);
+            HandoffLatencyRow {
+                producer_tgid: i64::from(handoff.producer_tgid),
+                consumer_tgid: i64::from(handoff.consumer_tgid),
+                producer_tid: i64::from(handoff.producer_tid),
+                consumer_tid: i64::from(handoff.consumer_tid),
+                count: i64::try_from(handoff.count).unwrap_or(i64::MAX),
+                total_ns: i64::try_from(handoff.total_ns).unwrap_or(i64::MAX),
+                max_ns: i64::try_from(handoff.max_ns).unwrap_or(i64::MAX),
+                histogram: histogram
+                    .into_iter()
+                    .map(|count| i64::try_from(count).unwrap_or(i64::MAX))
+                    .collect(),
+            }
+        })
+        .collect();
+    rows.sort_by(|a, b| {
+        b.count
+            .cmp(&a.count)
+            .then_with(|| b.total_ns.cmp(&a.total_ns))
+    });
+    rows
+}
+
+/// Futex probe diagnostics stored in `sessions.config_json.futex`.
+///
+/// These counters make it possible to distinguish "no contention" from "the
+/// probe could not run / lost events": entries, completed waits, immediate
+/// non-blocking returns (EAGAIN/EINTR), missing start records, map-full drops
+/// and stack-capture failures are all separate.
+pub fn futex_summary_json(window: &CaptureWindow) -> serde_json::Value {
+    let count: u64 = window.futex_samples.iter().map(|row| row.count).sum();
+    let total_ns: u64 = window.futex_samples.iter().map(|row| row.total_ns).sum();
+    let max_ns = window
+        .futex_samples
+        .iter()
+        .map(|row| row.max_ns)
+        .max()
+        .unwrap_or(0);
+    let timeouts: u64 = window.futex_samples.iter().map(|row| row.timeouts).sum();
+    serde_json::json!({
+        "location": "sessions.config_json.futex",
+        "tool": "locks.bpf.c",
+        "tracepoints": ["syscalls:sys_enter_futex", "syscalls:sys_exit_futex"],
+        "filter": "FUTEX_WAIT and FUTEX_WAIT_BITSET only; completions are return 0 or -ETIMEDOUT",
+        "entries": window.futex_entries,
+        "completions": window.futex_completions,
+        "skipped_returns": window.futex_skipped_returns,
+        "missing_starts": window.futex_missing_starts,
+        "inflight_leftover": window.futex_inflight_leftover,
+        "dropped_events": window.futex_dropped_events,
+        "stack_user_failures": window.futex_stack_user_failures,
+        "stack_kernel_failures": window.futex_stack_kernel_failures,
+        "rows": window.futex_samples.len(),
+        "count": count,
+        "total_ns": total_ns,
+        "max_ns": max_ns,
+        "timeouts": timeouts,
+    })
+}
+
+/// Page-cache vs block-I/O summary counters.
+///
+/// The schema in SPEC.md §4.3 has no summary table and `sessions` has no
+/// counter columns.  Rather than silently inventing schema columns, the
+/// counters are stored in `sessions.config_json` under `io_uring_summary`.
+/// `get_overview` and `diff_sessions` read them back from there.
+pub fn uring_summary_json(window: &CaptureWindow) -> serde_json::Value {
+    let counters = &window.uring_counters;
+    serde_json::json!({
+        "counters_location": "sessions.config_json.io_uring_summary",
+        "submits": counters.submits,
+        "page_cache_completions": counters.page_cache_completions,
+        "block_io_completions": counters.block_io_completions,
+        "async_wq_completions": counters.async_wq_completions,
+        "block_issues": counters.block_issues,
+        "block_completions": counters.block_completions,
+        "block_total_latency_ns": counters.block_total_latency_ns,
+        "unmatched_completions": counters.unmatched_completions,
+        "unmatched_block_completions": counters.unmatched_block_completions,
+        "uring_dropped_events": window.uring_dropped_events,
+        "uring_stack_failures": window.uring_stack_failures,
+        "uring_stack_lookup_missing": window.uring_stack_lookup_missing,
+        "uring_inflight_leftover": window.uring_inflight_leftover,
+        "histogram_rows": window.uring_histograms.len(),
+        "outlier_rows": window.uring_outliers.len(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use jprof_bpf::collector::{
+        RawCpuSample, RawFutexSample, RawHandoffAggregate, RawOffCpuSample,
+    };
+    use jprof_symbolizer::{CompiledRegion, InlineFrame, JavaMethod, LineEntry, PcEntry};
+
+    fn synthetic_log(class_name: &str, method_id: u64) -> JitLog {
+        let root = JavaMethod {
+            method_id,
+            class_name: class_name.into(),
+            method_name: "run".into(),
+            signature: "()V".into(),
+            source_file: Some("Outer.java".into()),
+            lines: vec![LineEntry {
+                start_bci: 0,
+                line_number: 20,
+            }],
+        };
+        let helper = JavaMethod {
+            method_id: method_id + 1,
+            class_name: class_name.into(),
+            method_name: "helper".into(),
+            signature: "()V".into(),
+            source_file: Some("Outer.java".into()),
+            lines: vec![LineEntry {
+                start_bci: 0,
+                line_number: 42,
+            }],
+        };
+        let mut log = JitLog::default();
+        log.methods.insert(root.method_id, root);
+        log.methods.insert(helper.method_id, helper);
+        log.regions.push(CompiledRegion {
+            code_addr: 0x1000,
+            code_size: 0x100,
+            load_ts_ns: 1_000,
+            unload_ts_ns: u64::MAX,
+            root_method_id: method_id,
+            pcs: vec![PcEntry {
+                pc: 0x1010,
+                frames: vec![
+                    InlineFrame {
+                        method_id: method_id + 1,
+                        bci: 0,
+                    },
+                    InlineFrame { method_id, bci: 0 },
+                ],
+            }],
+        });
+        log
+    }
+
+    fn synthetic_symbolizer() -> Symbolizer {
+        Symbolizer::with_jit(1, synthetic_log("pkg.Outer", 100))
+    }
+
+    fn one_symbolizer(pid: u32) -> HashMap<u32, Symbolizer> {
+        let mut map = HashMap::new();
+        map.insert(pid, synthetic_symbolizer());
+        map
+    }
+
+    #[test]
+    fn folded_rows_aggregate_cpu_and_offcpu_with_inline_tags() {
+        let symbolizers = one_symbolizer(1);
+        let window = CaptureWindow {
+            cpu_samples: vec![RawCpuSample {
+                tid: 42,
+                tgid: 1,
+                count: 3,
+                last_ts_ns: 2_000,
+                user_pcs: vec![0x1015],
+                kernel_pcs: vec![],
+            }],
+            off_cpu_samples: vec![RawOffCpuSample {
+                tid: 42,
+                tgid: 1,
+                count: 1,
+                total_ns: 5_000_000,
+                start_ts_ns: 1_500,
+                user_pcs: vec![0x1015],
+                kernel_pcs: vec![],
+            }],
+            dropped_events: 0,
+            ..CaptureWindow::default()
+        };
+        let rows = build_folded_rows(&window, &symbolizers, 1_000);
+        assert_eq!(rows.len(), 2);
+        let cpu = rows.iter().find(|row| row.kind == "cpu").unwrap();
+        assert_eq!(cpu.sample_count, 3);
+        assert_eq!(cpu.total_ns, 3_000_000);
+        assert_eq!(
+            cpu.stack_text,
+            "pkg.Outer.run(Outer.java:20);pkg.Outer.helper(Outer.java:42)[inlined]"
+        );
+        let offcpu = rows.iter().find(|row| row.kind == "off_cpu").unwrap();
+        assert_eq!(offcpu.sample_count, 1);
+        assert_eq!(offcpu.total_ns, 5_000_000);
+        assert!(offcpu.stack_text.contains("[inlined]"));
+    }
+
+    #[test]
+    fn per_pid_symbolization_never_crosses_address_spaces() {
+        // Both processes map the same PC, but to different Java methods.
+        let mut symbolizers = HashMap::new();
+        symbolizers.insert(
+            100,
+            Symbolizer::with_jit(100, synthetic_log("pkg.ProcA", 100)),
+        );
+        symbolizers.insert(
+            200,
+            Symbolizer::with_jit(200, synthetic_log("pkg.ProcB", 900)),
+        );
+        let window = CaptureWindow {
+            cpu_samples: vec![
+                RawCpuSample {
+                    tid: 101,
+                    tgid: 100,
+                    count: 5,
+                    last_ts_ns: 2_000,
+                    user_pcs: vec![0x1015],
+                    kernel_pcs: vec![],
+                },
+                RawCpuSample {
+                    tid: 201,
+                    tgid: 200,
+                    count: 7,
+                    last_ts_ns: 2_000,
+                    user_pcs: vec![0x1015],
+                    kernel_pcs: vec![],
+                },
+            ],
+            ..CaptureWindow::default()
+        };
+        let rows = build_folded_rows(&window, &symbolizers, 1_000);
+        let a = rows.iter().find(|row| row.tid == 101).unwrap();
+        let b = rows.iter().find(|row| row.tid == 201).unwrap();
+        assert!(a.stack_text.contains("pkg.ProcA.run"));
+        assert!(!a.stack_text.contains("ProcB"));
+        assert!(b.stack_text.contains("pkg.ProcB.run"));
+        assert!(!b.stack_text.contains("ProcA"));
+    }
+
+    #[test]
+    fn futex_rows_are_aggregated_and_summarized() {
+        let symbolizers = one_symbolizer(1);
+        let window = CaptureWindow {
+            futex_samples: vec![RawFutexSample {
+                tid: 42,
+                tgid: 1,
+                count: 4,
+                total_ns: 8_000_000,
+                max_ns: 3_000_000,
+                timeouts: 1,
+                start_ts_ns: 1_500,
+                last_ts_ns: 2_000,
+                user_pcs: vec![0x1015],
+                kernel_pcs: vec![],
+            }],
+            futex_entries: 5,
+            futex_completions: 4,
+            futex_skipped_returns: 1,
+            futex_missing_starts: 0,
+            futex_stack_user_failures: 0,
+            futex_stack_kernel_failures: 0,
+            ..CaptureWindow::default()
+        };
+        let rows = build_folded_rows(&window, &symbolizers, 1_000);
+        let futex = rows.iter().find(|row| row.kind == "futex").unwrap();
+        assert_eq!(futex.sample_count, 4);
+        assert_eq!(futex.total_ns, 8_000_000);
+        assert!(futex.stack_text.contains("pkg.Outer.helper"));
+        assert!(futex.stack_text.contains("[inlined]"));
+        let summary = futex_summary_json(&window);
+        assert_eq!(summary["entries"], 5);
+        assert_eq!(summary["completions"], 4);
+        assert_eq!(summary["skipped_returns"], 1);
+        assert_eq!(summary["count"], 4);
+        assert_eq!(summary["total_ns"], 8_000_000);
+        assert_eq!(summary["max_ns"], 3_000_000);
+        assert_eq!(summary["timeouts"], 1);
+        assert_eq!(summary["rows"], 1);
+    }
+
+    #[test]
+    fn handoff_rows_preserve_pairs_and_histogram() {
+        let window = CaptureWindow {
+            handoffs: vec![RawHandoffAggregate {
+                producer_tgid: 100,
+                consumer_tgid: 200,
+                producer_tid: 101,
+                consumer_tid: 200,
+                count: 9,
+                total_ns: 9_000,
+                max_ns: 3_000,
+                histogram: vec![0, 9],
+            }],
+            ..CaptureWindow::default()
+        };
+        let rows = build_handoff_rows(&window);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].producer_tgid, 100);
+        assert_eq!(rows[0].consumer_tgid, 200);
+        assert_eq!(rows[0].producer_tid, 101);
+        assert_eq!(rows[0].consumer_tid, 200);
+        assert_eq!(rows[0].count, 9);
+        assert_eq!(rows[0].histogram.len(), HANDOFF_BUCKETS);
+        assert_eq!(rows[0].histogram[1], 9);
+    }
+
+    #[test]
+    fn methods_from_jit_carries_source_files() {
+        let symbolizer = synthetic_symbolizer();
+        let methods = methods_from_jit(&symbolizer.jit);
+        assert_eq!(methods.len(), 2);
+        assert!(methods
+            .iter()
+            .all(|row| row.source_file.as_deref() == Some("Outer.java")));
+    }
+}
+
+#[cfg(test)]
+mod uring_tests {
+    use super::*;
+    use jprof_bpf::collector::{RawUringHistogram, RawUringOutlier, UringCounters};
+    use jprof_symbolizer::{
+        CompiledRegion, InlineFrame, JavaMethod, LineEntry, MethodEnter, PcEntry,
+    };
+
+    fn symbolizer(pid: u32) -> Symbolizer {
+        let root = JavaMethod {
+            method_id: 100,
+            class_name: "pkg.Outer".into(),
+            method_name: "run".into(),
+            signature: "()V".into(),
+            source_file: Some("Outer.java".into()),
+            lines: vec![LineEntry {
+                start_bci: 0,
+                line_number: 20,
+            }],
+        };
+        let mut log = JitLog::default();
+        log.methods.insert(root.method_id, root);
+        log.regions.push(CompiledRegion {
+            code_addr: 0x1000,
+            code_size: 0x100,
+            load_ts_ns: 0,
+            unload_ts_ns: u64::MAX,
+            root_method_id: 100,
+            pcs: vec![PcEntry {
+                pc: 0x1010,
+                frames: vec![InlineFrame {
+                    method_id: 100,
+                    bci: 0,
+                }],
+            }],
+        });
+        Symbolizer::with_jit(pid, log)
+    }
+
+    #[test]
+    fn uring_rows_and_summary_capture_page_cache_and_block_counters() {
+        let window = CaptureWindow {
+            uring_histograms: vec![
+                RawUringHistogram {
+                    opcode: 22,
+                    bucket_us: 8,
+                    count: 100,
+                    async_worker_count: 0,
+                },
+                RawUringHistogram {
+                    opcode: 3,
+                    bucket_us: 1024,
+                    count: 2,
+                    async_worker_count: 1,
+                },
+            ],
+            uring_outliers: vec![RawUringOutlier {
+                submit_ts_ns: 10,
+                complete_ts_ns: 20,
+                latency_ns: 10,
+                user_data: 7,
+                opcode: 3,
+                submit_tid: 9,
+                submit_tgid: 1,
+                went_async_wq: true,
+                block_latency_ns: Some(8),
+                res: 0,
+                submit_stack_id: 5,
+                submit_user_pcs: vec![0x1015],
+                submit_stack_text: None,
+                submit_stack_source: None,
+            }],
+            uring_counters: UringCounters {
+                submits: 102,
+                page_cache_completions: 100,
+                block_io_completions: 2,
+                async_wq_completions: 2,
+                block_issues: 2,
+                block_completions: 2,
+                block_total_latency_ns: 16,
+                unmatched_completions: 0,
+                unmatched_block_completions: 0,
+            },
+            uring_dropped_events: 4,
+            ..CaptureWindow::default()
+        };
+        let hist = build_uring_histogram_rows(&window);
+        assert_eq!(hist.len(), 2);
+        assert_eq!(hist[1].opcode, 3);
+        let mut symbolizers = HashMap::new();
+        symbolizers.insert(1, symbolizer(1));
+        let outliers = build_uring_outlier_rows(&window, &symbolizers);
+        assert_eq!(
+            outliers[0].submit_stack_text.as_deref(),
+            Some("pkg.Outer.run(Outer.java:20)")
+        );
+        assert_eq!(
+            outliers[0].submit_stack_source.as_deref(),
+            Some("bpf-ffm-unwind")
+        );
+        let summary = uring_summary_json(&window);
+        assert_eq!(summary["page_cache_completions"], 100);
+        assert_eq!(summary["block_io_completions"], 2);
+        assert_eq!(summary["async_wq_completions"], 2);
+        assert_eq!(summary["uring_dropped_events"], 4);
+        assert_eq!(summary["outlier_rows"], 1);
+    }
+
+    #[test]
+    fn uring_outlier_stack_uses_method_enter_only_inside_the_window() {
+        let root = JavaMethod {
+            method_id: 200,
+            class_name: "bench.juring.JUringFileBench$Job".into(),
+            method_name: "fill".into(),
+            signature: "()V".into(),
+            source_file: Some("JUringFileBench.java".into()),
+            lines: vec![LineEntry {
+                start_bci: 0,
+                line_number: 1723,
+            }],
+        };
+        let submit = JavaMethod {
+            method_id: 201,
+            class_name: "com.davidvlijmincx.lio.api.JUring".into(),
+            method_name: "submitAndWaitForBatchResult".into(),
+            signature: "(I)V".into(),
+            source_file: Some("JUring.java".into()),
+            lines: vec![LineEntry {
+                start_bci: 0,
+                line_number: 2499,
+            }],
+        };
+        let mut log = JitLog::default();
+        log.methods.insert(root.method_id, root);
+        log.methods.insert(submit.method_id, submit);
+        // JVMTI GetStackTrace order: top-first (submit, then its caller).
+        log.method_enters.push(MethodEnter {
+            ts_mono_ns: 1_000_000,
+            tid: 9,
+            frames: vec![
+                InlineFrame {
+                    method_id: 201,
+                    bci: 0,
+                },
+                InlineFrame {
+                    method_id: 200,
+                    bci: 0,
+                },
+            ],
+        });
+        let mut symbolizers = HashMap::new();
+        symbolizers.insert(1, Symbolizer::with_jit(1, log));
+
+        let outlier = |submit_ts_ns: u64| RawUringOutlier {
+            submit_ts_ns,
+            complete_ts_ns: submit_ts_ns + 1,
+            latency_ns: 10,
+            user_data: 0,
+            opcode: 4,
+            submit_tid: 9,
+            submit_tgid: 1,
+            went_async_wq: false,
+            block_latency_ns: None,
+            res: 0,
+            submit_stack_id: 0,
+            // Deliberately empty: the breakpoint capture alone must supply the
+            // stack, proving the fallback is not needed.
+            submit_user_pcs: Vec::new(),
+            submit_stack_text: None,
+            submit_stack_source: None,
+        };
+        let window = CaptureWindow {
+            // 10 us after the capture is inside the 20 ms window; 20,000,001 ns
+            // after it is outside.
+            uring_outliers: vec![outlier(1_010_000), outlier(21_000_001)],
+            ..CaptureWindow::default()
+        };
+        let rows = build_uring_outlier_rows(&window, &symbolizers);
+        assert_eq!(
+            rows[0].submit_stack_text.as_deref(),
+            Some(
+                "bench.juring.JUringFileBench$Job.fill(JUringFileBench.java:1723);\
+                 com.davidvlijmincx.lio.api.JUring.submitAndWaitForBatchResult(JUring.java:2499)"
+            )
+        );
+        assert_eq!(rows[0].submit_stack_source.as_deref(), Some("jvmti-entry"));
+        // Outside the 20 ms window: no stack is invented.
+        assert_eq!(rows[1].submit_stack_text, None);
+        assert_eq!(rows[1].submit_stack_source, None);
+    }
+}

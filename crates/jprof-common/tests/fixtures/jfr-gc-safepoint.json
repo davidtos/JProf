@@ -1,0 +1,244 @@
+{
+  "recording": {
+    "events": [
+      {
+        "type": "jdk.SafepointBegin",
+        "values": {
+          "startTime": "2026-12-09T10:42:24.332913841+01:00",
+          "duration": "PT0.000008451S",
+          "eventThread": {
+            "osName": "VM Thread",
+            "osThreadId": 41,
+            "javaName": null,
+            "javaThreadId": 0,
+            "group": null,
+            "virtual": false
+          },
+          "safepointId": 731,
+          "totalThreadCount": 13,
+          "jniCriticalThreadCount": 0
+        }
+      },
+      {
+        "type": "jdk.GCPhasePause",
+        "values": {
+          "startTime": "2026-12-09T10:42:24.332941918+01:00",
+          "duration": "PT0.001507418S",
+          "eventThread": {
+            "osName": "VM Thread",
+            "osThreadId": 41,
+            "javaName": null,
+            "javaThreadId": 0,
+            "group": null,
+            "virtual": false
+          },
+          "gcId": 853,
+          "name": "GC Pause"
+        }
+      },
+      {
+        "type": "jdk.SafepointBegin",
+        "values": {
+          "startTime": "2026-12-09T10:42:24.334540411+01:00",
+          "duration": "PT0.000055385S",
+          "eventThread": {
+            "osName": "VM Thread",
+            "osThreadId": 41,
+            "javaName": null,
+            "javaThreadId": 0,
+            "group": null,
+            "virtual": false
+          },
+          "safepointId": 732,
+          "totalThreadCount": 13,
+          "jniCriticalThreadCount": 0
+        }
+      },
+      {
+        "type": "jdk.SafepointBegin",
+        "values": {
+          "startTime": "2026-12-09T10:42:24.336365683+01:00",
+          "duration": "PT0.000009498S",
+          "eventThread": {
+            "osName": "VM Thread",
+            "osThreadId": 41,
+            "javaName": null,
+            "javaThreadId": 0,
+            "group": null,
+            "virtual": false
+          },
+          "safepointId": 733,
+          "totalThreadCount": 13,
+          "jniCriticalThreadCount": 0
+        }
+      },
+      {
+        "type": "jdk.GCPhasePause",
+        "values": {
+          "startTime": "2026-12-09T10:42:24.336392014+01:00",
+          "duration": "PT0.01016653S",
+          "eventThread": {
+            "osName": "VM Thread",
+            "osThreadId": 41,
+            "javaName": null,
+            "javaThreadId": 0,
+            "group": null,
+            "virtual": false
+          },
+          "gcId": 854,
+          "name": "GC Pause"
+        }
+      },
+      {
+        "type": "jdk.SafepointEnd",
+        "values": {
+          "startTime": "2026-12-09T10:42:24.346601567+01:00",
+          "duration": "PT0.000017111S",
+          "eventThread": {
+            "osName": "VM Thread",
+            "osThreadId": 41,
+            "javaName": null,
+            "javaThreadId": 0,
+            "group": null,
+            "virtual": false
+          },
+          "safepointId": 733
+        }
+      },
+      {
+        "type": "jdk.SafepointBegin",
+        "values": {
+          "startTime": "2026-12-09T10:42:24.350023516+01:00",
+          "duration": "PT0.000095405S",
+          "eventThread": {
+            "osName": "VM Thread",
+            "osThreadId": 41,
+            "javaName": null,
+            "javaThreadId": 0,
+            "group": null,
+            "virtual": false
+          },
+          "safepointId": 734,
+          "totalThreadCount": 13,
+          "jniCriticalThreadCount": 0
+        }
+      },
+      {
+        "type": "jdk.GCPhasePause",
+        "values": {
+          "startTime": "2026-12-09T10:42:24.350136871+01:00",
+          "duration": "PT0.001485347S",
+          "eventThread": {
+            "osName": "VM Thread",
+            "osThreadId": 41,
+            "javaName": null,
+            "javaThreadId": 0,
+            "group": null,
+            "virtual": false
+          },
+          "gcId": 855,
+          "name": "GC Pause"
+        }
+      },
+      {
+        "type": "jdk.SafepointEnd",
+        "values": {
+          "startTime": "2026-12-09T10:42:24.351647361+01:00",
+          "duration": "PT0.000005378S",
+          "eventThread": {
+            "osName": "VM Thread",
+            "osThreadId": 41,
+            "javaName": null,
+            "javaThreadId": 0,
+            "group": null,
+            "virtual": false
+          },
+          "safepointId": 734
+        }
+      },
+      {
+        "type": "jdk.GCPhasePause",
+        "values": {
+          "startTime": "2026-12-09T10:42:24.352927161+01:00",
+          "duration": "PT0.00971374S",
+          "eventThread": {
+            "osName": "VM Thread",
+            "osThreadId": 41,
+            "javaName": null,
+            "javaThreadId": 0,
+            "group": null,
+            "virtual": false
+          },
+          "gcId": 856,
+          "name": "GC Pause"
+        }
+      },
+      {
+        "type": "jdk.SafepointEnd",
+        "values": {
+          "startTime": "2026-12-09T10:42:24.362665276+01:00",
+          "duration": "PT0.000011314S",
+          "eventThread": {
+            "osName": "VM Thread",
+            "osThreadId": 41,
+            "javaName": null,
+            "javaThreadId": 0,
+            "group": null,
+            "virtual": false
+          },
+          "safepointId": 735
+        }
+      },
+      {
+        "type": "jdk.SafepointEnd",
+        "values": {
+          "startTime": "2026-12-09T10:42:24.365632338+01:00",
+          "duration": "PT0.000007753S",
+          "eventThread": {
+            "osName": "VM Thread",
+            "osThreadId": 41,
+            "javaName": null,
+            "javaThreadId": 0,
+            "group": null,
+            "virtual": false
+          },
+          "safepointId": 736
+        }
+      },
+      {
+        "type": "jdk.GCPhasePause",
+        "values": {
+          "startTime": "2026-12-09T10:42:24.366330627+01:00",
+          "duration": "PT0.001264923S",
+          "eventThread": {
+            "osName": "VM Thread",
+            "osThreadId": 41,
+            "javaName": null,
+            "javaThreadId": 0,
+            "group": null,
+            "virtual": false
+          },
+          "gcId": 857,
+          "name": "GC Pause"
+        }
+      },
+      {
+        "type": "jdk.GCPhasePause",
+        "values": {
+          "startTime": "2026-12-09T10:42:24.370253838+01:00",
+          "duration": "PT0.009998209S",
+          "eventThread": {
+            "osName": "VM Thread",
+            "osThreadId": 41,
+            "javaName": null,
+            "javaThreadId": 0,
+            "group": null,
+            "virtual": false
+          },
+          "gcId": 858,
+          "name": "GC Pause"
+        }
+      }
+    ]
+  }
+}
