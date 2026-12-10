@@ -45,8 +45,8 @@ The full development log, measurement evidence and design notes are in
 | Block I/O latency | `block_rq_issue` / `block_rq_complete` stitching |
 | PSI | `/proc/pressure/{cpu,memory,io}` deltas |
 | PMU / IPC | real `perf_event_open` cycles, instructions, branch misses, LLC where supported |
-| JFR | bounded `jcmd` sidecar: GC, safepoints, execution samples, JEP 520 timing |
-| Cache-line contention | bounded `perf c2c` capture (PEBS/IBS/SPE where available) |
+| JFR | bounded `jcmd` sidecar: GC, safepoints, execution samples, allocation samples, monitor contention, virtual-thread pinning, JEP 520 timing |
+| Cache-line contention | bounded `perf c2c` capture (PEBS/IBS/SPE where available); JIT code addresses mapped to Java methods via the JVMTI log |
 | Custom probes | declarative uprobe/uretprobe, kprobe/kretprobe, tracepoint/raw tracepoint and USDT, with args, filters, stacks, arg histograms and latency pairs |
 | Multi-process handoff | producer wakeup → consumer switch latency |
 | Cache-line false sharing | per-cacheline HITM rows with pid/tid/symbol |
@@ -64,7 +64,7 @@ handoff apply to native processes as well.
 
 | Workload | Works today | Not implemented |
 |---|---|---|
-| JVM / Java | JVMTI stacks with inlines, futex, JFR, PMU, c2c, io_uring attribution | — |
+| JVM / Java | JVMTI stacks with inlines, futex, JFR execution/allocation samples, monitor contention, virtual-thread pinning, PMU, c2c, io_uring attribution | — |
 | io_uring | submit → complete latency, histograms, outliers, block-I/O stitching | block latency when issued by io-wq/filesystem kworkers |
 | DPDK | CPU stacks, PMU/IPC, c2c ring-buffer false sharing | per-packet/burst/queue latency, descriptor/drop counters, PMD/NIC probes |
 | AF_XDP | CPU/off-CPU stacks, PMU, c2c, scheduler handoff when the consumer sleeps | `xsk_*`/XDP/NAPI probes, per-packet queue latency, busy-poll handoff |
@@ -529,13 +529,22 @@ worker tids with 359/325 local+remote HITM.
 - **Block latency:** block requests issued by filesystem/io-wq kworkers have no
   pointer back to the io_uring request, so their `block_latency_ns` is `NULL`.
   This is deliberately not estimated.
-- **c2c symbols:** `perf c2c` reports JIT addresses as `[JIT] tid`; cacheline,
-  tid and HITM counts are exact, but mapping the address to a Java method needs
-  a separate JVMTI/perf-map pass.
+- **c2c symbols:** `perf c2c` reports JIT addresses as `[JIT] tid`. jprof
+  resolves the Pareto `Code address` through `/tmp/jprof-<pid>.jitbin` when
+  the target ran with the JVMTI agent; `java_method` is populated for live JIT
+  regions. Code unloaded before the capture ends, or targets without the
+  agent, keep the native `[JIT]` symbol.
 - **VMs:** QEMU TCG and many guests expose no usable PMU/c2c events. `doctor`
   reports the concrete reason instead of fake data.
 - **JFR:** the daemon user must match the JVM user for `jcmd` attach; use
   `--service-user "$USER"`.
+- **JFR allocation samples:** `weight_bytes` is the sampled estimate from
+  `jdk.ObjectAllocationSample` under the `profile.jfc` throttle (default
+  300/s), not an exact byte count of every allocation.
+- **JFR monitor/pinning:** `jdk.JavaMonitorEnter` and
+  `jdk.VirtualThreadPinned` only emit at the `profile.jfc` thresholds (10 ms
+  and 20 ms). JDK 24+ no longer pins virtual threads on `synchronized`, so
+  pinning events mainly come from native/VM frames and class initialization.
 - **Portability:** the portable bundle requires glibc 2.34+. For older hosts,
   rebuild on that host or in an older-glibc container.
 - **Custom probes:** only one `raw_tracepoint` is supported per capture because

@@ -916,6 +916,24 @@ mod tests {
                 "execution_samples": {
                     "top_methods": [{"method": "bench.M.work", "count": 9}],
                     "top_stacks": [{"stack": "bench.M.work", "count": 9}]
+                },
+                "allocation_samples": {
+                    "available": true,
+                    "event_count": 2,
+                    "sampled_weight_mib": 1.5,
+                    "top_classes": [{"class": "[B", "samples": 2}]
+                },
+                "monitor_enter": {
+                    "available": true,
+                    "event_count": 1,
+                    "total_ms": 12.5,
+                    "top_monitor_classes": [{"monitor_class": "java.lang.Object"}]
+                },
+                "virtual_thread_pinned": {
+                    "available": true,
+                    "event_count": 1,
+                    "total_ms": 30.0,
+                    "reasons": {"Native or VM frame on stack": 1}
                 }
             },
             "c2c": {"available": false, "reason": "perf c2c is unsupported in this guest"},
@@ -978,6 +996,8 @@ mod tests {
                 tid: Some(1),
                 symbol: Some("bench.M.work".into()),
                 module: None,
+                code_addr: None,
+                java_method: None,
                 local_hitm: 3,
                 remote_hitm: 1,
                 loads: Some(10),
@@ -1157,6 +1177,8 @@ mod tests {
                     tid: Some(1),
                     symbol: Some(format!("bench.M{index}.work")),
                     module: None,
+                    code_addr: None,
+                    java_method: None,
                     local_hitm: 7 - index,
                     remote_hitm: 1,
                     loads: Some(5),
@@ -1234,6 +1256,13 @@ mod tests {
             details["jfr"]["execution_samples"]["top_stacks"][0]["count"],
             9
         );
+        assert_eq!(details["jfr"]["allocation_samples"]["event_count"], 2);
+        assert_eq!(
+            details["jfr"]["allocation_samples"]["top_classes"][0]["class"],
+            "[B"
+        );
+        assert_eq!(details["jfr"]["monitor_enter"]["total_ms"], 12.5);
+        assert_eq!(details["jfr"]["virtual_thread_pinned"]["event_count"], 1);
 
         assert_eq!(details["handoffs"]["total_pairs"], 25);
         assert_eq!(details["handoffs"]["count"], 20);

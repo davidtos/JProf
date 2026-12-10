@@ -1,0 +1,202 @@
+{
+  "recording": {
+    "events": [{
+      "type": "jdk.VirtualThreadPinned", 
+      "values": {
+        "startTime": "2026-12-10T11:45:35.611455840+01:00", 
+        "duration": "PT0.150185705S", 
+        "eventThread": {
+          "osName": null, 
+          "osThreadId": 0, 
+          "javaName": "pin-jni", 
+          "javaThreadId": 30, 
+          "group": {
+            "parent": null, 
+            "name": "VirtualThreads"
+          }, 
+          "virtual": true
+        }, 
+        "stackTrace": {
+          "truncated": false, 
+          "frames": [{
+            "method": {
+              "type": {
+                "classLoader": {
+                  "type": null, 
+                  "name": "bootstrap"
+                }, 
+                "name": "java\/lang\/VirtualThread", 
+                "package": {
+                  "name": "java\/lang", 
+                  "module": {
+                    "name": "java.base", 
+                    "version": "25.0.5.1", 
+                    "location": "jrt:\/java.base", 
+                    "classLoader": {
+                      "type": null, 
+                      "name": "bootstrap"
+                    }
+                  }, 
+                  "exported": true
+                }, 
+                "modifiers": 16, 
+                "hidden": false
+              }, 
+              "name": "postPinnedEvent", 
+              "descriptor": "(Ljava\/lang\/String;)V", 
+              "modifiers": 266, 
+              "hidden": true
+            }, 
+            "lineNumber": -1, 
+            "bytecodeIndex": 0, 
+            "type": "Native"
+          }, {
+            "method": {
+              "type": {
+                "classLoader": {
+                  "type": null, 
+                  "name": "bootstrap"
+                }, 
+                "name": "java\/lang\/VirtualThread", 
+                "package": {
+                  "name": "java\/lang", 
+                  "module": {
+                    "name": "java.base", 
+                    "version": "25.0.5.1", 
+                    "location": "jrt:\/java.base", 
+                    "classLoader": {
+                      "type": null, 
+                      "name": "bootstrap"
+                    }
+                  }, 
+                  "exported": true
+                }, 
+                "modifiers": 16, 
+                "hidden": false
+              }, 
+              "name": "parkOnCarrierThread", 
+              "descriptor": "(ZJ)V", 
+              "modifiers": 2, 
+              "hidden": false
+            }, 
+            "lineNumber": 833, 
+            "bytecodeIndex": 98, 
+            "type": "Interpreted"
+          }, {
+            "method": {
+              "type": {
+                "classLoader": {
+                  "type": null, 
+                  "name": "bootstrap"
+                }, 
+                "name": "java\/lang\/VirtualThread", 
+                "package": {
+                  "name": "java\/lang", 
+                  "module": {
+                    "name": "java.base", 
+                    "version": "25.0.5.1", 
+                    "location": "jrt:\/java.base", 
+                    "classLoader": {
+                      "type": null, 
+                      "name": "bootstrap"
+                    }
+                  }, 
+                  "exported": true
+                }, 
+                "modifiers": 16, 
+                "hidden": false
+              }, 
+              "name": "park", 
+              "descriptor": "()V", 
+              "modifiers": 0, 
+              "hidden": false
+            }, 
+            "lineNumber": 758, 
+            "bytecodeIndex": 273, 
+            "type": "Interpreted"
+          }, {
+            "method": {
+              "type": {
+                "classLoader": {
+                  "type": null, 
+                  "name": "bootstrap"
+                }, 
+                "name": "java\/lang\/System$1", 
+                "package": {
+                  "name": "java\/lang", 
+                  "module": {
+                    "name": "java.base", 
+                    "version": "25.0.5.1", 
+                    "location": "jrt:\/java.base", 
+                    "classLoader": {
+                      "type": null, 
+                      "name": "bootstrap"
+                    }
+                  }, 
+                  "exported": true
+                }, 
+                "modifiers": 0, 
+                "hidden": false
+              }, 
+              "name": "parkVirtualThread", 
+              "descriptor": "()V", 
+              "modifiers": 1, 
+              "hidden": false
+            }, 
+            "lineNumber": 2285, 
+            "bytecodeIndex": 17, 
+            "type": "Interpreted"
+          }, {
+            "method": {
+              "type": {
+                "classLoader": {
+                  "type": null, 
+                  "name": "bootstrap"
+                }, 
+                "name": "java\/util\/concurrent\/locks\/LockSupport", 
+                "package": {
+                  "name": "java\/util\/concurrent\/locks", 
+                  "module": {
+                    "name": "java.base", 
+                    "version": "25.0.5.1", 
+                    "location": "jrt:\/java.base", 
+                    "classLoader": {
+                      "type": null, 
+                      "name": "bootstrap"
+                    }
+                  }, 
+                  "exported": true
+                }, 
+                "modifiers": 17, 
+                "hidden": false
+              }, 
+              "name": "park", 
+              "descriptor": "()V", 
+              "modifiers": 9, 
+              "hidden": false
+            }, 
+            "lineNumber": 367, 
+            "bytecodeIndex": 12, 
+            "type": "Interpreted"
+          }]
+        }, 
+        "blockingOperation": "LockSupport.park", 
+        "pinnedReason": "Native or VM frame on stack", 
+        "carrierThread": {
+          "osName": "ForkJoinPool-1-worker-1", 
+          "osThreadId": 659381, 
+          "javaName": "ForkJoinPool-1-worker-1", 
+          "javaThreadId": 31, 
+          "group": {
+            "parent": {
+              "parent": null, 
+              "name": "system"
+            }, 
+            "name": "CarrierThreads"
+          }, 
+          "virtual": false
+        }
+      }
+    }]
+  }
+}

@@ -5,6 +5,7 @@
 
 mod doctor;
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -28,6 +29,7 @@ use jprof_daemon::pipeline::{
     build_uring_outlier_rows, futex_summary_json, load_symbolizers, methods_from_symbolizers,
     uring_summary_json,
 };
+use jprof_symbolizer::{java_frames_for_pc, JitLog};
 use serde_json::{json, Value};
 
 #[derive(Debug, Parser)]
@@ -552,12 +554,17 @@ fn run_record(args: RecordArgs) -> Result<()> {
     );
     println!("pmu_reason: {}", pmu_capture.availability.reason);
     println!(
-        "jfr: enabled={} available={} gc_pause_events={} safepoint_begin_events={} safepoint_end_events={}",
+        "jfr: enabled={} available={} gc_pause_events={} safepoint_begin_events={} \
+         safepoint_end_events={} allocation_sample_events={} monitor_enter_events={} \
+         virtual_thread_pinned_events={}",
         jfr_capture.enabled,
         jfr_capture.available,
         jfr_capture.summary.gc_phase_pause.count,
         jfr_capture.summary.safepoint_begin.count,
-        jfr_capture.summary.safepoint_end.count
+        jfr_capture.summary.safepoint_end.count,
+        jfr_capture.summary.allocation.event_count,
+        jfr_capture.summary.monitor.event_count,
+        jfr_capture.summary.pinned.event_count
     );
     println!("jfr_reason: {}", jfr_capture.reason);
     println!(
@@ -722,6 +729,30 @@ fn resolve_record_targets(repeated: &[u32], comma: &[u32], pgid: Option<u32>) ->
     normalize_target_pids(requested)
 }
 
+/// Map `perf c2c` JIT code addresses to Java methods using the target's JVMTI
+/// log.  Missing logs are non-fatal: the native `[JIT] tid` symbol stays.
+fn annotate_c2c_java_methods(rows: &mut [jprof_common::C2cHotspotRow]) {
+    let sample_ts_ns = u64::try_from(mono_now_ns()).unwrap_or(0);
+    let mut logs: HashMap<u32, JitLog> = HashMap::new();
+    for row in rows.iter_mut().filter(|row| row.java_method.is_none()) {
+        let (Some(pid), Some(pc)) = (row.pid, row.code_addr) else {
+            continue;
+        };
+        let Ok(pid) = u32::try_from(pid) else {
+            continue;
+        };
+        let log = logs.entry(pid).or_insert_with(|| {
+            JitLog::from_pid(pid).unwrap_or_else(|err| {
+                eprintln!("jprof c2c: Java mapping skipped for pid {pid}: {err:#}");
+                JitLog::default()
+            })
+        });
+        if let Some(method) = java_frames_for_pc(log, pc, sample_ts_ns) {
+            row.java_method = Some(method);
+        }
+    }
+}
+
 fn run_c2c(args: C2cArgs) -> Result<()> {
     if !(1..=MAX_C2C_CAPTURE_SECS).contains(&args.duration) {
         bail!(
@@ -757,7 +788,7 @@ fn run_c2c(args: C2cArgs) -> Result<()> {
         require_alive(&target_pids)?;
 
         let availability = detect_c2c_availability();
-        let capture = if availability.available {
+        let mut capture = if availability.available {
             Some(
                 capture_c2c(&availability, &target_pids, args.duration)
                     .context("perf c2c capture failed")?,
@@ -765,6 +796,9 @@ fn run_c2c(args: C2cArgs) -> Result<()> {
         } else {
             None
         };
+        if let Some(capture) = capture.as_mut() {
+            annotate_c2c_java_methods(&mut capture.report.hotspots);
+        }
         let effective = capture
             .as_ref()
             .map(|capture| &capture.availability)
@@ -812,7 +846,7 @@ fn run_c2c(args: C2cArgs) -> Result<()> {
     let start_wall_iso = wall_iso8601_now();
 
     let availability = detect_c2c_availability();
-    let capture = if availability.available {
+    let mut capture = if availability.available {
         Some(
             capture_c2c(&availability, &target_pids, args.duration)
                 .context("perf c2c capture failed")?,
@@ -820,6 +854,9 @@ fn run_c2c(args: C2cArgs) -> Result<()> {
     } else {
         None
     };
+    if let Some(capture) = capture.as_mut() {
+        annotate_c2c_java_methods(&mut capture.report.hotspots);
+    }
     let effective = capture
         .as_ref()
         .map(|capture| &capture.availability)
@@ -900,6 +937,7 @@ fn print_c2c_result(
             "target_pids": target_pids,
             "trigger": "manual",
             "hotspot_count": hotspots.len(),
+            "java_methods_mapped": hotspots.iter().filter(|row| row.java_method.is_some()).count(),
             "hotspots": hotspot_json,
         });
         println!("{}", serde_json::to_string(&value)?);
@@ -923,12 +961,14 @@ fn print_c2c_result(
     );
     for row in hotspots {
         println!(
-            "  cacheline={} pid={:?} tid={:?} symbol={:?} module={:?} lcl_hitm={} rmt_hitm={} loads={:?} stores={:?}",
+            "  cacheline={} pid={:?} tid={:?} symbol={:?} module={:?} code_addr={:?} java_method={:?} lcl_hitm={} rmt_hitm={} loads={:?} stores={:?}",
             format_args!("0x{:x}", row.cacheline),
             row.pid,
             row.tid,
             row.symbol,
             row.module,
+            row.code_addr.map(|addr| format!("0x{addr:x}")),
+            row.java_method,
             row.local_hitm,
             row.remote_hitm,
             row.loads,
@@ -1156,6 +1196,104 @@ fn run_summarize(args: SummarizeArgs) -> Result<()> {
             .and_then(Value::as_str)
         {
             println!("[jfr] execution_samples_reason: {reason}");
+        }
+        if let Some(allocation) = jfr.get("allocation_samples") {
+            println!(
+                "[jfr] allocation_samples: available={} events={} sampled_weight_mib={:.3} top_class={} top_stack={}",
+                allocation
+                    .get("available")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                allocation
+                    .get("event_count")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
+                allocation
+                    .get("sampled_weight_mib")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0),
+                allocation
+                    .pointer("/top_classes/0/class")
+                    .and_then(Value::as_str)
+                    .unwrap_or("<none>"),
+                allocation
+                    .pointer("/top_stacks/0/stack")
+                    .and_then(Value::as_str)
+                    .unwrap_or("<none>"),
+            );
+            if let Some(reason) = allocation.get("reason").and_then(Value::as_str) {
+                println!("[jfr] allocation_samples_reason: {reason}");
+            }
+        }
+        if let Some(monitor) = jfr.get("monitor_enter") {
+            println!(
+                "[jfr] monitor_enter: available={} events={} total_ms={:.3} max_ms={:.3} top_class={} top_stack={}",
+                monitor
+                    .get("available")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                monitor
+                    .get("event_count")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
+                monitor
+                    .get("total_ms")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0),
+                monitor
+                    .get("max_ms")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0),
+                monitor
+                    .pointer("/top_monitor_classes/0/monitor_class")
+                    .and_then(Value::as_str)
+                    .unwrap_or("<none>"),
+                monitor
+                    .pointer("/top_stacks/0/stack")
+                    .and_then(Value::as_str)
+                    .unwrap_or("<none>"),
+            );
+            if let Some(reason) = monitor.get("reason").and_then(Value::as_str) {
+                println!("[jfr] monitor_enter_reason: {reason}");
+            }
+        }
+        if let Some(pinned) = jfr.get("virtual_thread_pinned") {
+            println!(
+                "[jfr] virtual_thread_pinned: available={} events={} total_ms={:.3} max_ms={:.3} top_reason={} top_carrier={}",
+                pinned
+                    .get("available")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                pinned
+                    .get("event_count")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
+                pinned
+                    .get("total_ms")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0),
+                pinned
+                    .get("max_ms")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0),
+                pinned
+                    .pointer("/reasons")
+                    .and_then(Value::as_object)
+                    .and_then(|reasons| {
+                        reasons
+                            .iter()
+                            .max_by_key(|(_, count)| count.as_u64().unwrap_or(0))
+                            .map(|(reason, _)| reason.as_str())
+                    })
+                    .unwrap_or("<none>"),
+                pinned
+                    .pointer("/top_carriers/0/carrier")
+                    .and_then(Value::as_str)
+                    .unwrap_or("<none>"),
+            );
+            if let Some(reason) = pinned.get("reason").and_then(Value::as_str) {
+                println!("[jfr] virtual_thread_pinned_reason: {reason}");
+            }
         }
         if let Some(reason) = jfr.pointer("/method_timing/reason").and_then(Value::as_str) {
             println!("[jfr] method_timing_reason: {reason}");

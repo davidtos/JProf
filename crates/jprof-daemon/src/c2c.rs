@@ -6,6 +6,8 @@
 //! reports the exact collection reason instead of running `perf c2c`
 //! speculatively.
 
+use std::collections::HashMap;
+
 use anyhow::{bail, Result};
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
@@ -14,6 +16,35 @@ use jprof_common::{
     c2c_config_json, load_c2c_hotspots, C2cHotspotRow, DEFAULT_C2C_HOTSPOTS,
     MAX_C2C_HOTSPOTS_RETURNED,
 };
+use jprof_symbolizer::{java_frames_for_pc, JitLog};
+
+/// Resolve the Pareto `Code address` of each c2c hotspot through the target
+/// JVMTI JIT log.  A missing/unreadable JIT log leaves `java_method` as
+/// `None` (the native `[JIT] tid` symbol is retained) rather than failing the
+/// c2c capture.  Returns the number of rows resolved.
+pub fn annotate_java_methods(rows: &mut [C2cHotspotRow], sample_ts_ns: u64) -> usize {
+    let mut logs: HashMap<u32, JitLog> = HashMap::new();
+    let mut mapped = 0;
+    for row in rows.iter_mut().filter(|row| row.java_method.is_none()) {
+        let (Some(pid), Some(pc)) = (row.pid, row.code_addr) else {
+            continue;
+        };
+        let Ok(pid) = u32::try_from(pid) else {
+            continue;
+        };
+        let log = logs.entry(pid).or_insert_with(|| {
+            JitLog::from_pid(pid).unwrap_or_else(|err| {
+                eprintln!("jprof daemon: c2c Java mapping skipped for pid {pid}: {err:#}");
+                JitLog::default()
+            })
+        });
+        if let Some(method) = java_frames_for_pc(log, pc, sample_ts_ns) {
+            row.java_method = Some(method);
+            mapped += 1;
+        }
+    }
+    mapped
+}
 
 /// One hardware PMU window, as Phase 4 persists it.
 pub use jprof_common::PmuWindowRow as PmuWindow;
@@ -185,6 +216,7 @@ pub fn c2c_hotspots(conn: &Connection, session_id: &str, limit: u32) -> Result<V
             "virtualization": availability_field(&config, "virtualization"),
             "perf_path": availability_field(&config, "perf_path"),
             "events": availability_field(&config, "events"),
+            "java_methods_mapped": availability_field(&config, "java_methods_mapped"),
             "duration_sec": availability_field(&config, "duration_sec"),
             "trigger": availability_field(&config, "trigger"),
             "limit": limit,
@@ -230,6 +262,7 @@ pub fn c2c_overview(conn: &Connection, session_id: &str) -> Result<Value> {
             "virtualization": availability_field(&config, "virtualization"),
             "perf_path": availability_field(&config, "perf_path"),
             "events": availability_field(&config, "events"),
+            "java_methods_mapped": availability_field(&config, "java_methods_mapped"),
             "duration_sec": availability_field(&config, "duration_sec"),
             "trigger": availability_field(&config, "trigger"),
             "hotspot_count": total,
@@ -437,6 +470,8 @@ mod tests {
                     tid: Some(2),
                     symbol: Some("low".into()),
                     module: Some("bench".into()),
+                    code_addr: Some(0x401000),
+                    java_method: Some("pkg.Low.run(Low.java:1)".into()),
                     local_hitm: 1,
                     remote_hitm: 2,
                     loads: Some(10),
@@ -449,6 +484,8 @@ mod tests {
                     tid: Some(4),
                     symbol: Some("high".into()),
                     module: Some("bench".into()),
+                    code_addr: None,
+                    java_method: None,
                     local_hitm: 100,
                     remote_hitm: 200,
                     loads: None,
@@ -458,12 +495,17 @@ mod tests {
             ],
         )
         .unwrap();
-        let result = c2c_hotspots(&conn, &session_id, 1).unwrap();
+        let result = c2c_hotspots(&conn, &session_id, 2).unwrap();
         assert_eq!(result["total_hotspots"], 2);
-        assert_eq!(result["count"], 1);
+        assert_eq!(result["count"], 2);
         assert_eq!(result["hotspots"][0]["cacheline"], "0x2000");
         assert_eq!(result["hotspots"][0]["remote_hitm"], 200);
         assert_eq!(result["hotspots"][0]["loads"], Value::Null);
+        assert_eq!(result["hotspots"][1]["code_addr"], "0x401000");
+        assert_eq!(
+            result["hotspots"][1]["java_method"],
+            "pkg.Low.run(Low.java:1)"
+        );
         let overview = c2c_overview(&conn, &session_id).unwrap();
         assert_eq!(overview["hotspot_count"], 2);
         assert_eq!(overview["top_hotspots"][0]["cacheline"], "0x2000");

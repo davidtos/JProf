@@ -17,8 +17,8 @@ pub mod native;
 use anyhow::Result;
 
 pub use jit::{
-    CompiledRegion, InlineFrame, JavaMethod, JitLog, LineEntry, MethodEnter, PcEntry,
-    DEFAULT_METHOD_ENTER_MAX_AGE_NS,
+    java_frames_for_pc, CompiledRegion, InlineFrame, JavaMethod, JitLog, LineEntry, MethodEnter,
+    PcEntry, DEFAULT_METHOD_ENTER_MAX_AGE_NS,
 };
 pub use native::NativeSymbolizer;
 

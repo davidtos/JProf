@@ -29,7 +29,9 @@ use jprof_common::{
     PmuSession, DEFAULT_C2C_CAPTURE_SECS, MAX_C2C_CAPTURE_SECS, MAX_CUSTOM_PROBES, MAX_JFR_METHODS,
 };
 
-use crate::c2c::{c2c_hotspots, evaluate_auto_c2c, load_pmu_reason, load_pmu_window};
+use crate::c2c::{
+    annotate_java_methods, c2c_hotspots, evaluate_auto_c2c, load_pmu_reason, load_pmu_window,
+};
 use crate::overview::{
     folded_stacks, insert_psi_samples, session_overview, uring_outliers, DEFAULT_URING_OUTLIERS,
 };
@@ -1429,11 +1431,19 @@ fn maybe_auto_c2c(
     }
 
     let availability = detect_c2c_availability();
-    let capture = if availability.available {
+    let mut capture = if availability.available {
         Some(capture_c2c(&availability, target_pids, duration_sec)?)
     } else {
         None
     };
+    if let Some(capture) = capture.as_mut() {
+        let sample_ts_ns = u64::try_from(mono_now_ns()).unwrap_or(0);
+        let mapped = annotate_java_methods(&mut capture.report.hotspots, sample_ts_ns);
+        eprintln!(
+            "jprof daemon: auto c2c Java mapping resolved {mapped}/{} hotspot(s)",
+            capture.report.hotspots.len()
+        );
+    }
     let effective = capture
         .as_ref()
         .map(|capture| &capture.availability)
@@ -1553,7 +1563,7 @@ fn capture_c2c_tool(
     let start_mono_ns = mono_now_ns();
     let start_wall_iso = wall_iso8601_now();
     let availability: C2cAvailability = detect_c2c_availability();
-    let capture = if availability.available {
+    let mut capture = if availability.available {
         Some(
             capture_c2c(&availability, &target_pids, duration_sec)
                 .map_err(|err| RpcError::server(format!("{err:#}")))?,
@@ -1561,6 +1571,14 @@ fn capture_c2c_tool(
     } else {
         None
     };
+    if let Some(capture) = capture.as_mut() {
+        let sample_ts_ns = u64::try_from(mono_now_ns()).unwrap_or(0);
+        let mapped = annotate_java_methods(&mut capture.report.hotspots, sample_ts_ns);
+        eprintln!(
+            "jprof daemon: c2c Java mapping resolved {mapped}/{} hotspot(s)",
+            capture.report.hotspots.len()
+        );
+    }
     let effective = capture
         .as_ref()
         .map(|capture| &capture.availability)

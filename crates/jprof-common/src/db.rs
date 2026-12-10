@@ -126,6 +126,8 @@ CREATE TABLE IF NOT EXISTS c2c_hotspots (
     tid INTEGER,
     symbol TEXT,
     module TEXT,
+    code_addr INTEGER,
+    java_method TEXT,
     local_hitm INTEGER NOT NULL,
     remote_hitm INTEGER NOT NULL,
     loads INTEGER,
@@ -246,6 +248,8 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
     conn.execute_batch(SCHEMA_SQL)
         .context("initializing jprof session schema")?;
     ensure_column(conn, "uring_outliers", "submit_stack_source", "TEXT")?;
+    ensure_column(conn, "c2c_hotspots", "code_addr", "INTEGER")?;
+    ensure_column(conn, "c2c_hotspots", "java_method", "TEXT")?;
     Ok(())
 }
 
@@ -309,6 +313,42 @@ mod tests {
             )
             .unwrap();
         assert_eq!(index, 1);
+    }
+
+    #[test]
+    fn schema_upgrades_an_existing_c2c_table_with_java_mapping_columns() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE c2c_hotspots (
+                 session_id TEXT NOT NULL,
+                 cacheline INTEGER NOT NULL,
+                 pid INTEGER,
+                 tid INTEGER,
+                 symbol TEXT,
+                 module TEXT,
+                 local_hitm INTEGER NOT NULL,
+                 remote_hitm INTEGER NOT NULL,
+                 loads INTEGER,
+                 stores INTEGER,
+                 source TEXT NOT NULL
+             );",
+        )
+        .unwrap();
+        init_schema(&conn).unwrap();
+        let mut stmt = conn.prepare("PRAGMA table_info(c2c_hotspots)").unwrap();
+        let columns: Vec<String> = stmt
+            .query_map([], |row| row.get(1))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        for expected in ["code_addr", "java_method"] {
+            assert!(
+                columns.iter().any(|column| column == expected),
+                "{expected} missing after upgrade: {columns:?}"
+            );
+        }
+        // The upgrade is idempotent.
+        init_schema(&conn).unwrap();
     }
 
     #[test]

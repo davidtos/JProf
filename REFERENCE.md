@@ -205,7 +205,7 @@ MCP tools implemented (SPEC.md §4.5 tools 1–7 plus the direct session-data ex
 | --- | --- |
 | `configure_probes` | Accepts `pid` (single, backward compatible), `pids` (set), and/or `pgid` (expanded from `/proc/*/stat` at configure time); deduplicated and limited to 16 live PIDs. Validates `sample_hz` 1..=1999, ≤1024 tids, `uring_min_latency_us >= 1`. `enable_uring`/`enable_block_io` are real Phase 3 switches and are honoured by the next `capture_window`. |
 | `capture_window` | 1..=60 s. With `pid`, captures only that process (pre-multi-PID behaviour); without `pid`, uses the most recently configured target set. Runs the CPU/off-CPU/handoff collector, polls PSI at 1 Hz, symbolizes each process with its own JVMTI log, and persists `sessions`/`env_snapshot`/`methods`/`folded_stacks`/`handoff_latency`/`psi_samples`. Returns `session_id`, `duration_ms`, `target_pids`, `handoff_count`, `dropped_events`. |
-| `get_overview` | Target PID set, CPU samples, off-CPU ms, top 5 threads by CPU/off-CPU, PSI stall deltas and max avg10, real `io_uring` p50/p95/p99/max from the log2 histogram plus io-wq fallbacks and page-cache/block counters, full-DB `io_uring.outlier_stacks` (resolved/unknown counts and top 10 Java frames) and `block_stitch`, top producer→consumer handoff pairs (count/total/avg/max/p50/p99), futex lock sites, PMU counters/IPC, JFR GC/safepoint plus `jfr.execution_samples.top_methods`/`top_stacks`, `dropped_events`. |
+| `get_overview` | Target PID set, CPU samples, off-CPU ms, top 5 threads by CPU/off-CPU, PSI stall deltas and max avg10, real `io_uring` p50/p95/p99/max from the log2 histogram plus io-wq fallbacks and page-cache/block counters, full-DB `io_uring.outlier_stacks` (resolved/unknown counts and top 10 Java frames) and `block_stitch`, top producer→consumer handoff pairs (count/total/avg/max/p50/p99), futex lock sites, PMU counters/IPC, JFR GC/safepoint plus `jfr.execution_samples`, `jfr.allocation_samples`, `jfr.monitor_enter` and `jfr.virtual_thread_pinned`, `dropped_events`. |
 | `get_folded_stacks` | `kind` (`cpu`/`off_cpu`/`syscall`/`futex`), optional `thread_filter` (tid or name substring), `frame_prefix`, `min_pct` (default 0.5). Lines retain stored `[inlined]` and `file:line` annotations; response includes total samples and `pruned_pct`. |
 | `query_sql` | One read-only `SELECT`/`WITH`/table-valued `PRAGMA`; writes/DDL and multi-statement SQL are rejected before execution; 200-row cap and 2 s progress-handler timeout. |
 | `get_uring_outliers` | Paged slowest latency-gated `io_uring` completions (`limit` 1..=2000 default 200, optional `offset`, `next_offset`) with opcode, latency, io-wq flag, stitched block latency (`null` when unstitched, never zero), `user_data`, `res`, the symbolized submission stack, plus the full-DB `stack_aggregate` and `block_stitch`. |
@@ -213,7 +213,7 @@ MCP tools implemented (SPEC.md §4.5 tools 1–7 plus the direct session-data ex
 | `list_sessions` | Bounded page of persisted sessions (newest first; `limit` 1..=200 default 50, `offset`, optional case-insensitive `label` substring). Each row has id/pid/label/start/end/wall/duration/`dropped_events`, `config_json` target pids, per-kind folded-stack row+sample totals, and PMU/JFR/c2c presence (`pmu_present`, `jfr_present`, `c2c_present`) with availability when recorded. |
 | `get_session_details` | One comprehensive bounded document: session row, `config_json`, `env_snapshot`, per-kind folded totals, recent PSI samples+summary, PMU row/availability, JFR summary incl. `execution_samples.top_methods`/`top_stacks`, top handoffs, io_uring histogram summary + full-DB outlier stack aggregate + block-stitch diagnostics, c2c availability/top hotspots, and the method count (not the method list). Embedded caps are echoed in `limits`. |
 | `get_pmu` | Persisted PMU window counters/IPC plus `available` and a concrete `reason`; unavailable counters stay explicit `null`. |
-| `get_jfr` | Persisted JFR summary: GC/safepoint totals, JEP 520 method timing, execution samples top methods/stacks, or `available:false` with the exact reason. |
+| `get_jfr` | Persisted JFR summary: GC/safepoint totals, JEP 520 method timing, execution samples top methods/stacks, allocation samples by class/stack/thread, monitor contention by monitor/stack/thread, virtual-thread pinning by reason/operation/carrier/stack, or `available:false` per channel with the exact reason. |
 | `get_handoffs` | Top producer→consumer handoff pairs (`limit` 1..=1000 default 50) with count/total/avg/max/p50/p99, plus session-wide pair/count/latency totals. |
 | `get_psi` | Most recent PSI samples (`resource` all/cpu/memory/io, `limit` 1..=2000 default 500) plus per-resource summary; empty sessions return `count:0`, not an error. |
 | `get_methods` | Paged method definitions (`prefix` matches class, method or `Class::method`; `limit` 1..=2000 default 500; `offset`), with `total_methods` and `next_offset`. |
@@ -404,9 +404,10 @@ MCP exposes the same two operations:
   — bounded `perf c2c record` + `perf c2c report`; attaches to
   `session_id` when given, otherwise creates a c2c-only session.
 * `get_c2c_hotspots(session_id, limit?: 1..=200, default 20)`
-  — returns `cacheline`, `pid`, `tid`, `symbol`, `module`, `local_hitm`,
-  `remote_hitm`, `loads`, `stores`, `source`, plus the stored
-  `available`/`reason`/`vendor`/`virtualization`.
+  — returns `cacheline`, `pid`, `tid`, `symbol`, `module`, `code_addr`,
+  `java_method`, `local_hitm`, `remote_hitm`, `loads`, `stores`, `source`,
+  plus the stored `available`/`reason`/`vendor`/`virtualization` and
+  `java_methods_mapped`.
 
 `get_overview` gains a `c2c` block with the availability/reason and the top five
 hotspots.
@@ -622,7 +623,9 @@ target JVM with `jcmd <pid> JFR.start name=... settings=profile
 period is made explicit even though JDK 25's `profile.jfc` already uses 10 ms).
 After the capture window the daemon stops every recording first, then parses
 each file with
-`jfr print --json --events jdk.GCPhasePause,jdk.SafepointBegin,jdk.SafepointEnd,jdk.ExecutionSample`
+`jfr print --json --events
+jdk.GCPhasePause,jdk.SafepointBegin,jdk.SafepointEnd,jdk.ExecutionSample,
+jdk.ObjectAllocationSample,jdk.JavaMonitorEnter,jdk.VirtualThreadPinned`
 and (when requested) `jdk.MethodTiming`.  Every `jcmd`/`jfr` invocation has a
 hard timeout; the temp `.jfr` files and directory are deleted after parsing.
 
@@ -638,7 +641,14 @@ The overview reports real totals:
   after `JFR.start` accepts `method-timing=...`; otherwise the block is
   `available:false` with the concrete JDK/`jcmd` reason.  No timing numbers are
   invented when the feature is absent.
-* `execution_samples`: the Java execution-sampling aggregate described below.
+* `execution_samples`: the Java execution-sampling aggregate described below;
+* `allocation_samples`: sampled allocation weight (`jdk.ObjectAllocationSample`)
+  by class, stack and thread;
+* `monitor_enter`: contended-monitor time (`jdk.JavaMonitorEnter`) by monitor
+  class, stack and thread;
+* `virtual_thread_pinned`: virtual-thread carrier pinning
+  (`jdk.VirtualThreadPinned`) by pinned reason, blocking operation, carrier,
+  stack and thread.
 
 Multi-PID captures record all target JVMs and aggregate the totals, with a
 per-JVM `per_jvm` breakdown.  Non-JVM targets are skipped with their exact
@@ -744,6 +754,60 @@ up: in the randread run the top inclusive list contains
 `jdk.internal.foreign.abi.DowncallStub...invoke[inlined]`.  If no execution
 samples arrive, `available` is `false` with a concrete reason and all counts
 stay zero; no samples are synthesized.
+
+#### Java-depth JFR channels (allocation, monitor, pinning)
+
+The same bounded `jfr print` call also parses three JDK 21+ `profile.jfc`
+events.  They are additive to the GC/safepoint/execution channels and appear
+under `sessions.config_json.jfr` and `get_jfr`:
+
+* `allocation_samples` — `jdk.ObjectAllocationSample`.  Aggregates the event's
+  `weight` (sampled bytes) by `objectClass`, root-first stack and
+  `eventThread`.  `top_classes`/`top_stacks`/`top_threads` are sorted by
+  sampled weight.  `weight_bytes` is explicitly a sampled estimate under the
+  `profile.jfc` throttle (300/s), not an exact allocation total.
+* `monitor_enter` — `jdk.JavaMonitorEnter`.  Aggregates blocked-entry
+  `duration` by `monitorClass`, stack and thread, with `total_ms`/`max_ms` and
+  `top_monitor_classes`/`top_stacks`/`top_threads`.  `profile.jfc` only emits
+  waits at or above 10 ms.
+* `virtual_thread_pinned` — `jdk.VirtualThreadPinned`.  Aggregates pinned
+  `duration` by `pinnedReason`, `blockingOperation`, `carrierThread`, stack and
+  thread.  `profile.jfc` only emits pinning at or above 20 ms.  On JDK 24+
+  `synchronized` no longer pins, so the remaining events generally come from
+  native/VM frames (for example a JNI call into `LockSupport.park`) or class
+  initialization.
+
+Each channel has its own parsed-event cap (20k allocation, 10k monitor, 5k
+pinned) and top-row cap (20), and each zero-event channel reports
+`available:false` with a concrete reason.  Fixtures were captured from real
+JDK 25.0.5.1 `jfr print --json` output:
+`crates/jprof-common/tests/fixtures/jfr-java-depth.json` (12 allocation +
+1 monitor event) and `jfr-virtual-thread-pinned.json` (1 event from a virtual
+thread parked in `LockSupport.park` through a JNI frame while holding a
+monitor).
+
+A real 7 s capture of `bench-java/JavaDepthBench.java` (300k × 16 KiB
+allocations plus two contending threads) produced:
+
+```text
+allocation_samples: event_count=180 sampled_weight_mib=859.366
+                    top_class=[B
+                    top_stack=JavaDepthBench.main:61;JavaDepthBench.allocate:22
+monitor_enter:      event_count=1 total_ms=25.281
+                    top_monitor_class=java.lang.Object
+                    top_stack=Thread.run:1474;Thread.runWith:1487;...
+                              JavaDepthBench.lambda$contend$1:43
+virtual_thread_pinned: event_count=0 available=false
+                    reason=... JDK 24+ also no longer pins on synchronized
+```
+
+A second capture used a virtual thread that entered a JNI `LockSupport.park`
+while holding a monitor; it produced exactly one
+`jdk.VirtualThreadPinned` event, `total_ms=150.177`,
+`pinnedReason="Native or VM frame on stack"`,
+`blockingOperation="LockSupport.park"`, carrier
+`ForkJoinPool-1-worker-1`, and a root-first stack ending in
+`VirtualThread.postPinnedEvent[native]`.
 
 #### Outlier stack aggregation and block-stitch diagnostics
 

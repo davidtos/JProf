@@ -255,7 +255,7 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "get_c2c_hotspots",
-            "description": "Return persisted cache-line contention hotspots (cacheline, pid, tid, symbol, module, local/remote HITM, loads/stores when attributable, source) plus the structured c2c availability and reason. When c2c was unavailable the result has count=0 and the exact unavailability reason.",
+            "description": "Return persisted cache-line contention hotspots (cacheline, pid, tid, symbol, module, code_addr, java_method when the JIT log maps it, local/remote HITM, loads/stores when attributable, source) plus the structured c2c availability and reason and java_methods_mapped. When c2c was unavailable the result has count=0 and the exact unavailability reason.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -306,7 +306,7 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "get_jfr",
-            "description": "Return the persisted JFR summary: enabled/available/reason, target and captured pids, jdk versions, GC phase pause totals, safepoint totals, JEP 520 method timing, and execution_samples including top_methods/top_stacks. When JFR was not enabled the result carries available=false with the exact reason. Read-only.",
+            "description": "Return the persisted JFR summary: enabled/available/reason, target and captured pids, jdk versions, GC phase pause totals, safepoint totals, JEP 520 method timing, execution_samples (top_methods/top_stacks), allocation_samples (sampled weight by class/stack/thread), monitor_enter (contended-monitor duration by class/stack/thread), and virtual_thread_pinned (pinned duration by reason/blocking operation/carrier/stack). When JFR was not enabled or a channel had no events, that channel carries available=false with the exact reason. Read-only.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

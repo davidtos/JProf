@@ -8,7 +8,8 @@ use std::process::Command;
 
 use jprof_common::{
     create_session, finish_session, insert_folded_stacks, insert_handoff_latency, open_db,
-    EnvSnapshot, FoldedStackRow, HandoffLatencyRow, HANDOFF_BUCKETS,
+    parse_jfr_summary_with_execution, EnvSnapshot, FoldedStackRow, HandoffLatencyRow, JfrCapture,
+    JfrPidCapture, HANDOFF_BUCKETS,
 };
 
 fn test_env() -> EnvSnapshot {
@@ -31,11 +32,26 @@ fn summarize_prints_aggregated_stacks_and_dropped_events() {
 
     let session_id = {
         let mut conn = open_db(&db).expect("open db");
+        let depth_fixture =
+            include_str!("../../../crates/jprof-common/tests/fixtures/jfr-java-depth.json");
+        let depth = parse_jfr_summary_with_execution(depth_fixture, None, None).unwrap();
+        let mut jfr = JfrCapture::not_requested(&[4242]);
+        jfr.enabled = true;
+        jfr.available = true;
+        jfr.reason = "test JFR capture".into();
+        jfr.per_jvm = vec![JfrPidCapture {
+            pid: 4242,
+            jdk_major: Some(25),
+            file_bytes: 1,
+            summary: depth.clone(),
+        }];
+        jfr.summary = depth;
+        let config = serde_json::json!({"command": "test", "jfr": jfr.to_json()});
         let session = create_session(
             &mut conn,
             4242,
             Some("summarize-test"),
-            &serde_json::json!({"command": "test"}),
+            &config,
             &test_env(),
         )
         .expect("create session");
@@ -108,6 +124,14 @@ fn summarize_prints_aggregated_stacks_and_dropped_events() {
     assert!(
         stdout.contains("producer=4242 consumer=4243"),
         "handoff pair missing from summarize output: {stdout}"
+    );
+    assert!(
+        stdout.contains("[jfr] allocation_samples: available=true events=12"),
+        "allocation summary missing from summarize output: {stdout}"
+    );
+    assert!(
+        stdout.contains("[jfr] monitor_enter: available=true events=1"),
+        "monitor summary missing from summarize output: {stdout}"
     );
 
     for suffix in ["", "-wal", "-shm"] {

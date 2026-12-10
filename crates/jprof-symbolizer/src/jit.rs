@@ -136,6 +136,18 @@ impl CompiledRegion {
     }
 }
 
+/// Resolve one instruction address to a root-first Java frame chain.
+///
+/// Used by the `perf c2c` path: the Pareto `Code address` is a JIT code
+/// address, and the JIT log expands it through inline PC metadata.  Returns
+/// `None` when the address is not in a live compiled region, so callers keep
+/// the native `[JIT]` symbol rather than inventing a Java method.
+pub fn java_frames_for_pc(jit: &JitLog, pc: u64, sample_ts_ns: u64) -> Option<String> {
+    let mut frames = jit.expand_java_frame(pc, sample_ts_ns)?;
+    frames.reverse();
+    Some(frames.join(";"))
+}
+
 /// A parsed JVMTI log plus the indices needed for timestamped lookup.
 #[derive(Debug, Clone, Default)]
 pub struct JitLog {
@@ -925,5 +937,49 @@ mod tests {
         unknown.extend_from_slice(&VERSION.to_le_bytes());
         unknown.extend_from_slice(&envelope(99, &[]));
         assert!(JitLog::from_bytes(&unknown).is_err());
+    }
+}
+
+#[cfg(test)]
+mod java_frame_tests {
+    use super::*;
+
+    #[test]
+    fn c2c_code_address_resolves_to_root_first_java_method() {
+        let mut jit = JitLog::default();
+        jit.methods.insert(
+            1,
+            JavaMethod {
+                method_id: 1,
+                class_name: "pkg.Worker".to_string(),
+                method_name: "run".to_string(),
+                signature: "()V".to_string(),
+                source_file: Some("Worker.java".to_string()),
+                lines: vec![LineEntry {
+                    start_bci: 0,
+                    line_number: 42,
+                }],
+            },
+        );
+        jit.regions.push(CompiledRegion {
+            code_addr: 0x401000,
+            code_size: 0x100,
+            load_ts_ns: 1,
+            unload_ts_ns: LIVE,
+            root_method_id: 1,
+            pcs: vec![PcEntry {
+                pc: 0x401000,
+                frames: vec![InlineFrame {
+                    method_id: 1,
+                    bci: 0,
+                }],
+            }],
+        });
+        jit.reindex();
+        assert_eq!(
+            java_frames_for_pc(&jit, 0x401020, 10),
+            Some("pkg.Worker.run(Worker.java:42)".to_string())
+        );
+        assert_eq!(java_frames_for_pc(&jit, 0x500000, 10), None);
     }
 }

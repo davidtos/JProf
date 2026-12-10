@@ -377,7 +377,7 @@ Expose these exact tools (Phase 2 implements tools 1–5; Phase 3 adds 6–7; Ph
 **Deliverables:**
 - `jprof-common::c2c`: structured `C2cAvailability { available, reason, vendor, virtualization, perf_path, perf_event_paranoid, events, probe_* }`; detects `perf`, `perf c2c` support (bounded `perf c2c record -e list`), CPU vendor (Intel PEBS / AMD IBS / Arm SPE), virtualization (`systemd-detect-virt` + hypervisor flag), `perf_event_paranoid`, and PMU access via a bounded `perf c2c record -- true` + `perf c2c report --stats` probe. Never fabricates HITM/PMU counters.
 - Bounded `perf c2c` capture (`duration_sec` 1..=10, hard process-group timeout, self-cleaning private temp dir) and a parser for the real `perf c2c report --stdio --no-source -c pid,tid,iaddr,dso` format (exact cacheline table + Pareto attribution).
-- SQLite `c2c_hotspots(session_id, cacheline, pid, tid, symbol, module, local_hitm, remote_hitm, loads, stores, source)` with index; availability/reason stored in `sessions.config_json.c2c`; existing DBs auto-upgrade via `CREATE TABLE IF NOT EXISTS`.
+- SQLite `c2c_hotspots(session_id, cacheline, pid, tid, symbol, module, code_addr, java_method, local_hitm, remote_hitm, loads, stores, source)` with index; `code_addr` is the Pareto `Code address`, `java_method` is resolved from the JVMTI JIT log when available. Availability/reason and `java_methods_mapped` are stored in `sessions.config_json.c2c`; existing DBs auto-upgrade via `CREATE TABLE IF NOT EXISTS` plus idempotent `ALTER TABLE` columns.
 - Daemon/MCP tools `capture_c2c(session_id?, pid?/pids?/pgid?, duration_sec?)` and `get_c2c_hotspots(session_id, limit?)`; `get_overview` includes the c2c availability/reason and top hotspots.
 - `capture_window(auto_c2c=?, c2c_duration_sec=?, c2c_ipc_max=?, c2c_llc_misses_per_instruction_min=?)`: after a window, trigger a short c2c capture only if a `pmu_windows` row exists and `IPC < c2c_ipc_max` (default 1.0) and `LLC misses/instruction > c2c_llc_misses_per_instruction_min` (default 0.02). Without Phase 4 PMU data it skips with an explicit reason.
 - CLI `jprof c2c --pid/--pids/--pgid --db --duration [--session] [--json]`.
@@ -393,11 +393,32 @@ Expose these exact tools (Phase 2 implements tools 1–5; Phase 3 adds 6–7; Ph
 **Deliverables:**
 - `perf_event_open` PMU counter collection (cycles, instructions, LLC misses, branch misses, computed IPC) per capture window, with graceful fallback (`null` fields) if running in a VM without PMU access.
 - `crates/jprof-bpf/src/bpf/locks.bpf.c` tracking `futex` wait durations aggregated with user stacks (stored as `kind = 'futex'` in `folded_stacks`).
-- Optional JFR sidecar collection via `jcmd <pid> JFR.start`/`JFR.dump` for `jdk.GCPhasePause`, `jdk.SafepointBegin`/`SafepointEnd`, and (if target JDK >= 25) guarded on-demand JEP 520 method timing capped at max 5 methods per capture.
+- Optional JFR sidecar collection via `jcmd <pid> JFR.start`/`JFR.dump` for `jdk.GCPhasePause`, `jdk.SafepointBegin`/`SafepointEnd`, `jdk.ExecutionSample`, and (if target JDK >= 25) guarded on-demand JEP 520 method timing capped at max 5 methods per capture.  The Java-depth extension adds `jdk.ObjectAllocationSample`, `jdk.JavaMonitorEnter` and `jdk.VirtualThreadPinned` under the same bounded sidecar.
 
 **Verification Gate (must pass before stopping):**
 - Capture a window on a lock-contended + GC-allocating Java workload.
 - Verify `get_overview` reports IPC (or graceful `null` if PMU unavailable), `futex` folded stacks show contended lock sites, and GC/safepoint pause totals appear in the session overview.
+
+### Post-Phase-4 Java-depth JFR data contract
+
+`sessions.config_json.jfr` (and `get_jfr`) additionally exposes:
+
+- `allocation_samples`: `available`, `reason`, `event_count`,
+  `sampled_weight_bytes`/`sampled_weight_mib`, `top_classes`, `top_stacks`,
+  `top_threads`, echoed `throttle`, and explicit `missing_weight_events` /
+  `unknown_class_events` / `empty_stacks` / `truncated_stacks` /
+  `events_truncated`.  `weight_bytes` is a sampled estimate, never exact
+  allocated bytes.
+- `monitor_enter`: `available`, `reason`, `event_count`, `total_ns`/`max_ns`,
+  `top_monitor_classes`, `top_stacks`, `top_threads`, echoed `threshold`, and
+  the same explicit diagnostics.
+- `virtual_thread_pinned`: `available`, `reason`, `event_count`,
+  `total_ns`/`max_ns`, `reasons`, `blocking_operations`, `top_carriers`,
+  `top_stacks`, `top_threads`, echoed `threshold`, and diagnostics.
+
+Every channel reports `available:false` with a concrete reason when no event
+was parsed; zero is a real observation only when the event count is zero, and
+no pause, allocation weight, contention or pinning duration is synthesized.
 
 ---
 

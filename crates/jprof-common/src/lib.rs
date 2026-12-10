@@ -50,11 +50,15 @@ pub use handoff::{
     HandoffLatencyRow, HANDOFF_BUCKETS,
 };
 pub use jfr::{
-    jfr_config_from_json, parse_iso_duration_ns, parse_jfr_execution_samples, parse_jfr_summary,
-    parse_jfr_summary_with_execution, JfrCapture, JfrExecutionMethod, JfrExecutionSummary,
-    JfrMethodTiming, JfrPauseNameStats, JfrPauseStats, JfrPidCapture, JfrSession, JfrSkipped,
-    JfrSummary, JFR_EXECUTION_PERIOD, MAX_JFR_EXECUTION_EVENTS, MAX_JFR_EXECUTION_TOP,
-    MAX_JFR_METHODS,
+    jfr_config_from_json, parse_iso_duration_ns, parse_jfr_allocation_samples,
+    parse_jfr_execution_samples, parse_jfr_monitor_enter, parse_jfr_summary,
+    parse_jfr_summary_with_execution, parse_jfr_virtual_thread_pinned, JfrAllocationBucket,
+    JfrAllocationSummary, JfrCapture, JfrDurationBucket, JfrExecutionMethod, JfrExecutionSummary,
+    JfrMethodTiming, JfrMonitorSummary, JfrPauseNameStats, JfrPauseStats, JfrPidCapture,
+    JfrPinnedSummary, JfrSession, JfrSkipped, JfrSummary, JFR_ALLOCATION_THROTTLE,
+    JFR_EXECUTION_PERIOD, JFR_MONITOR_THRESHOLD, JFR_PINNED_THRESHOLD, MAX_JFR_ALLOCATION_EVENTS,
+    MAX_JFR_ALLOCATION_TOP, MAX_JFR_EXECUTION_EVENTS, MAX_JFR_EXECUTION_TOP, MAX_JFR_METHODS,
+    MAX_JFR_MONITOR_EVENTS, MAX_JFR_MONITOR_TOP, MAX_JFR_PINNED_EVENTS, MAX_JFR_PINNED_TOP,
 };
 pub use pmu::{
     load_pmu_window, persist_pmu_window, pmu_config_from_json, PerfEventAttr, PmuAvailability,

@@ -1,0 +1,1659 @@
+{
+ "recording": {
+  "events": [
+   {
+    "type": "jdk.ObjectAllocationSample",
+    "values": {
+     "startTime": "2026-12-10T11:44:43.482436241+01:00",
+     "eventThread": {
+      "osName": "main",
+      "osThreadId": 658439,
+      "javaName": "main",
+      "javaThreadId": 3,
+      "group": {
+       "parent": {
+        "parent": null,
+        "name": "system"
+       },
+       "name": "main"
+      },
+      "virtual": false
+     },
+     "stackTrace": {
+      "truncated": false,
+      "frames": [
+       {
+        "method": {
+         "type": {
+          "classLoader": {
+           "type": {
+            "classLoader": {
+             "type": null,
+             "name": "bootstrap"
+            },
+            "name": "jdk/internal/loader/ClassLoaders$AppClassLoader",
+            "package": {
+             "name": "jdk/internal/loader",
+             "module": {
+              "name": "java.base",
+              "version": "25.0.5.1",
+              "location": "jrt:/java.base",
+              "classLoader": {
+               "type": null,
+               "name": "bootstrap"
+              }
+             },
+             "exported": true
+            },
+            "modifiers": 10,
+            "hidden": false
+           },
+           "name": "app"
+          },
+          "name": "JavaDepthProbe",
+          "package": null,
+          "modifiers": 1,
+          "hidden": false
+         },
+         "name": "alloc",
+         "descriptor": "()V",
+         "modifiers": 8,
+         "hidden": false
+        },
+        "lineNumber": 9,
+        "bytecodeIndex": 11,
+        "type": "Interpreted"
+       },
+       {
+        "method": {
+         "type": {
+          "classLoader": {
+           "type": {
+            "classLoader": {
+             "type": null,
+             "name": "bootstrap"
+            },
+            "name": "jdk/internal/loader/ClassLoaders$AppClassLoader",
+            "package": {
+             "name": "jdk/internal/loader",
+             "module": {
+              "name": "java.base",
+              "version": "25.0.5.1",
+              "location": "jrt:/java.base",
+              "classLoader": {
+               "type": null,
+               "name": "bootstrap"
+              }
+             },
+             "exported": true
+            },
+            "modifiers": 10,
+            "hidden": false
+           },
+           "name": "app"
+          },
+          "name": "JavaDepthProbe",
+          "package": null,
+          "modifiers": 1,
+          "hidden": false
+         },
+         "name": "main",
+         "descriptor": "([Ljava/lang/String;)V",
+         "modifiers": 9,
+         "hidden": false
+        },
+        "lineNumber": 42,
+        "bytecodeIndex": 6,
+        "type": "Interpreted"
+       }
+      ]
+     },
+     "objectClass": {
+      "classLoader": {
+       "type": null,
+       "name": "bootstrap"
+      },
+      "name": "[B",
+      "package": null,
+      "modifiers": 1041,
+      "hidden": false
+     },
+     "weight": 606800
+    }
+   },
+   {
+    "type": "jdk.ObjectAllocationSample",
+    "values": {
+     "startTime": "2026-12-10T11:44:43.482639274+01:00",
+     "eventThread": {
+      "osName": "main",
+      "osThreadId": 658439,
+      "javaName": "main",
+      "javaThreadId": 3,
+      "group": {
+       "parent": {
+        "parent": null,
+        "name": "system"
+       },
+       "name": "main"
+      },
+      "virtual": false
+     },
+     "stackTrace": {
+      "truncated": false,
+      "frames": [
+       {
+        "method": {
+         "type": {
+          "classLoader": {
+           "type": {
+            "classLoader": {
+             "type": null,
+             "name": "bootstrap"
+            },
+            "name": "jdk/internal/loader/ClassLoaders$AppClassLoader",
+            "package": {
+             "name": "jdk/internal/loader",
+             "module": {
+              "name": "java.base",
+              "version": "25.0.5.1",
+              "location": "jrt:/java.base",
+              "classLoader": {
+               "type": null,
+               "name": "bootstrap"
+              }
+             },
+             "exported": true
+            },
+            "modifiers": 10,
+            "hidden": false
+           },
+           "name": "app"
+          },
+          "name": "JavaDepthProbe",
+          "package": null,
+          "modifiers": 1,
+          "hidden": false
+         },
+         "name": "alloc",
+         "descriptor": "()V",
+         "modifiers": 8,
+         "hidden": false
+        },
+        "lineNumber": 9,
+        "bytecodeIndex": 11,
+        "type": "Interpreted"
+       },
+       {
+        "method": {
+         "type": {
+          "classLoader": {
+           "type": {
+            "classLoader": {
+             "type": null,
+             "name": "bootstrap"
+            },
+            "name": "jdk/internal/loader/ClassLoaders$AppClassLoader",
+            "package": {
+             "name": "jdk/internal/loader",
+             "module": {
+              "name": "java.base",
+              "version": "25.0.5.1",
+              "location": "jrt:/java.base",
+              "classLoader": {
+               "type": null,
+               "name": "bootstrap"
+              }
+             },
+             "exported": true
+            },
+            "modifiers": 10,
+            "hidden": false
+           },
+           "name": "app"
+          },
+          "name": "JavaDepthProbe",
+          "package": null,
+          "modifiers": 1,
+          "hidden": false
+         },
+         "name": "main",
+         "descriptor": "([Ljava/lang/String;)V",
+         "modifiers": 9,
+         "hidden": false
+        },
+        "lineNumber": 42,
+        "bytecodeIndex": 6,
+        "type": "Interpreted"
+       }
+      ]
+     },
+     "objectClass": {
+      "classLoader": {
+       "type": null,
+       "name": "bootstrap"
+      },
+      "name": "[B",
+      "package": null,
+      "modifiers": 1041,
+      "hidden": false
+     },
+     "weight": 805440
+    }
+   },
+   {
+    "type": "jdk.ObjectAllocationSample",
+    "values": {
+     "startTime": "2026-12-10T11:44:43.482950353+01:00",
+     "eventThread": {
+      "osName": "main",
+      "osThreadId": 658439,
+      "javaName": "main",
+      "javaThreadId": 3,
+      "group": {
+       "parent": {
+        "parent": null,
+        "name": "system"
+       },
+       "name": "main"
+      },
+      "virtual": false
+     },
+     "stackTrace": {
+      "truncated": false,
+      "frames": [
+       {
+        "method": {
+         "type": {
+          "classLoader": {
+           "type": {
+            "classLoader": {
+             "type": null,
+             "name": "bootstrap"
+            },
+            "name": "jdk/internal/loader/ClassLoaders$AppClassLoader",
+            "package": {
+             "name": "jdk/internal/loader",
+             "module": {
+              "name": "java.base",
+              "version": "25.0.5.1",
+              "location": "jrt:/java.base",
+              "classLoader": {
+               "type": null,
+               "name": "bootstrap"
+              }
+             },
+             "exported": true
+            },
+            "modifiers": 10,
+            "hidden": false
+           },
+           "name": "app"
+          },
+          "name": "JavaDepthProbe",
+          "package": null,
+          "modifiers": 1,
+          "hidden": false
+         },
+         "name": "alloc",
+         "descriptor": "()V",
+         "modifiers": 8,
+         "hidden": false
+        },
+        "lineNumber": 9,
+        "bytecodeIndex": 11,
+        "type": "Interpreted"
+       },
+       {
+        "method": {
+         "type": {
+          "classLoader": {
+           "type": {
+            "classLoader": {
+             "type": null,
+             "name": "bootstrap"
+            },
+            "name": "jdk/internal/loader/ClassLoaders$AppClassLoader",
+            "package": {
+             "name": "jdk/internal/loader",
+             "module": {
+              "name": "java.base",
+              "version": "25.0.5.1",
+              "location": "jrt:/java.base",
+              "classLoader": {
+               "type": null,
+               "name": "bootstrap"
+              }
+             },
+             "exported": true
+            },
+            "modifiers": 10,
+            "hidden": false
+           },
+           "name": "app"
+          },
+          "name": "JavaDepthProbe",
+          "package": null,
+          "modifiers": 1,
+          "hidden": false
+         },
+         "name": "main",
+         "descriptor": "([Ljava/lang/String;)V",
+         "modifiers": 9,
+         "hidden": false
+        },
+        "lineNumber": 42,
+        "bytecodeIndex": 6,
+        "type": "Interpreted"
+       }
+      ]
+     },
+     "objectClass": {
+      "classLoader": {
+       "type": null,
+       "name": "bootstrap"
+      },
+      "name": "[B",
+      "package": null,
+      "modifiers": 1041,
+      "hidden": false
+     },
+     "weight": 557600
+    }
+   },
+   {
+    "type": "jdk.ObjectAllocationSample",
+    "values": {
+     "startTime": "2026-12-10T11:44:43.483645846+01:00",
+     "eventThread": {
+      "osName": "main",
+      "osThreadId": 658439,
+      "javaName": "main",
+      "javaThreadId": 3,
+      "group": {
+       "parent": {
+        "parent": null,
+        "name": "system"
+       },
+       "name": "main"
+      },
+      "virtual": false
+     },
+     "stackTrace": {
+      "truncated": false,
+      "frames": [
+       {
+        "method": {
+         "type": {
+          "classLoader": {
+           "type": {
+            "classLoader": {
+             "type": null,
+             "name": "bootstrap"
+            },
+            "name": "jdk/internal/loader/ClassLoaders$AppClassLoader",
+            "package": {
+             "name": "jdk/internal/loader",
+             "module": {
+              "name": "java.base",
+              "version": "25.0.5.1",
+              "location": "jrt:/java.base",
+              "classLoader": {
+               "type": null,
+               "name": "bootstrap"
+              }
+             },
+             "exported": true
+            },
+            "modifiers": 10,
+            "hidden": false
+           },
+           "name": "app"
+          },
+          "name": "JavaDepthProbe",
+          "package": null,
+          "modifiers": 1,
+          "hidden": false
+         },
+         "name": "alloc",
+         "descriptor": "()V",
+         "modifiers": 8,
+         "hidden": false
+        },
+        "lineNumber": 9,
+        "bytecodeIndex": 11,
+        "type": "Interpreted"
+       },
+       {
+        "method": {
+         "type": {
+          "classLoader": {
+           "type": {
+            "classLoader": {
+             "type": null,
+             "name": "bootstrap"
+            },
+            "name": "jdk/internal/loader/ClassLoaders$AppClassLoader",
+            "package": {
+             "name": "jdk/internal/loader",
+             "module": {
+              "name": "java.base",
+              "version": "25.0.5.1",
+              "location": "jrt:/java.base",
+              "classLoader": {
+               "type": null,
+               "name": "bootstrap"
+              }
+             },
+             "exported": true
+            },
+            "modifiers": 10,
+            "hidden": false
+           },
+           "name": "app"
+          },
+          "name": "JavaDepthProbe",
+          "package": null,
+          "modifiers": 1,
+          "hidden": false
+         },
+         "name": "main",
+         "descriptor": "([Ljava/lang/String;)V",
+         "modifiers": 9,
+         "hidden": false
+        },
+        "lineNumber": 42,
+        "bytecodeIndex": 6,
+        "type": "Interpreted"
+       }
+      ]
+     },
+     "objectClass": {
+      "classLoader": {
+       "type": null,
+       "name": "bootstrap"
+      },
+      "name": "[B",
+      "package": null,
+      "modifiers": 1041,
+      "hidden": false
+     },
+     "weight": 590400
+    }
+   },
+   {
+    "type": "jdk.ObjectAllocationSample",
+    "values": {
+     "startTime": "2026-12-10T11:44:43.483899933+01:00",
+     "eventThread": {
+      "osName": "main",
+      "osThreadId": 658439,
+      "javaName": "main",
+      "javaThreadId": 3,
+      "group": {
+       "parent": {
+        "parent": null,
+        "name": "system"
+       },
+       "name": "main"
+      },
+      "virtual": false
+     },
+     "stackTrace": {
+      "truncated": false,
+      "frames": [
+       {
+        "method": {
+         "type": {
+          "classLoader": {
+           "type": {
+            "classLoader": {
+             "type": null,
+             "name": "bootstrap"
+            },
+            "name": "jdk/internal/loader/ClassLoaders$AppClassLoader",
+            "package": {
+             "name": "jdk/internal/loader",
+             "module": {
+              "name": "java.base",
+              "version": "25.0.5.1",
+              "location": "jrt:/java.base",
+              "classLoader": {
+               "type": null,
+               "name": "bootstrap"
+              }
+             },
+             "exported": true
+            },
+            "modifiers": 10,
+            "hidden": false
+           },
+           "name": "app"
+          },
+          "name": "JavaDepthProbe",
+          "package": null,
+          "modifiers": 1,
+          "hidden": false
+         },
+         "name": "alloc",
+         "descriptor": "()V",
+         "modifiers": 8,
+         "hidden": false
+        },
+        "lineNumber": 9,
+        "bytecodeIndex": 11,
+        "type": "Interpreted"
+       },
+       {
+        "method": {
+         "type": {
+          "classLoader": {
+           "type": {
+            "classLoader": {
+             "type": null,
+             "name": "bootstrap"
+            },
+            "name": "jdk/internal/loader/ClassLoaders$AppClassLoader",
+            "package": {
+             "name": "jdk/internal/loader",
+             "module": {
+              "name": "java.base",
+              "version": "25.0.5.1",
+              "location": "jrt:/java.base",
+              "classLoader": {
+               "type": null,
+               "name": "bootstrap"
+              }
+             },
+             "exported": true
+            },
+            "modifiers": 10,
+            "hidden": false
+           },
+           "name": "app"
+          },
+          "name": "JavaDepthProbe",
+          "package": null,
+          "modifiers": 1,
+          "hidden": false
+         },
+         "name": "main",
+         "descriptor": "([Ljava/lang/String;)V",
+         "modifiers": 9,
+         "hidden": false
+        },
+        "lineNumber": 42,
+        "bytecodeIndex": 6,
+        "type": "Interpreted"
+       }
+      ]
+     },
+     "objectClass": {
+      "classLoader": {
+       "type": null,
+       "name": "bootstrap"
+      },
+      "name": "[B",
+      "package": null,
+      "modifiers": 1041,
+      "hidden": false
+     },
+     "weight": 590400
+    }
+   },
+   {
+    "type": "jdk.ObjectAllocationSample",
+    "values": {
+     "startTime": "2026-12-10T11:44:43.484207939+01:00",
+     "eventThread": {
+      "osName": "main",
+      "osThreadId": 658439,
+      "javaName": "main",
+      "javaThreadId": 3,
+      "group": {
+       "parent": {
+        "parent": null,
+        "name": "system"
+       },
+       "name": "main"
+      },
+      "virtual": false
+     },
+     "stackTrace": {
+      "truncated": false,
+      "frames": [
+       {
+        "method": {
+         "type": {
+          "classLoader": {
+           "type": {
+            "classLoader": {
+             "type": null,
+             "name": "bootstrap"
+            },
+            "name": "jdk/internal/loader/ClassLoaders$AppClassLoader",
+            "package": {
+             "name": "jdk/internal/loader",
+             "module": {
+              "name": "java.base",
+              "version": "25.0.5.1",
+              "location": "jrt:/java.base",
+              "classLoader": {
+               "type": null,
+               "name": "bootstrap"
+              }
+             },
+             "exported": true
+            },
+            "modifiers": 10,
+            "hidden": false
+           },
+           "name": "app"
+          },
+          "name": "JavaDepthProbe",
+          "package": null,
+          "modifiers": 1,
+          "hidden": false
+         },
+         "name": "alloc",
+         "descriptor": "()V",
+         "modifiers": 8,
+         "hidden": false
+        },
+        "lineNumber": 9,
+        "bytecodeIndex": 11,
+        "type": "Interpreted"
+       },
+       {
+        "method": {
+         "type": {
+          "classLoader": {
+           "type": {
+            "classLoader": {
+             "type": null,
+             "name": "bootstrap"
+            },
+            "name": "jdk/internal/loader/ClassLoaders$AppClassLoader",
+            "package": {
+             "name": "jdk/internal/loader",
+             "module": {
+              "name": "java.base",
+              "version": "25.0.5.1",
+              "location": "jrt:/java.base",
+              "classLoader": {
+               "type": null,
+               "name": "bootstrap"
+              }
+             },
+             "exported": true
+            },
+            "modifiers": 10,
+            "hidden": false
+           },
+           "name": "app"
+          },
+          "name": "JavaDepthProbe",
+          "package": null,
+          "modifiers": 1,
+          "hidden": false
+         },
+         "name": "main",
+         "descriptor": "([Ljava/lang/String;)V",
+         "modifiers": 9,
+         "hidden": false
+        },
+        "lineNumber": 42,
+        "bytecodeIndex": 6,
+        "type": "Interpreted"
+       }
+      ]
+     },
+     "objectClass": {
+      "classLoader": {
+       "type": null,
+       "name": "bootstrap"
+      },
+      "name": "[B",
+      "package": null,
+      "modifiers": 1041,
+      "hidden": false
+     },
+     "weight": 590400
+    }
+   },
+   {
+    "type": "jdk.ObjectAllocationSample",
+    "values": {
+     "startTime": "2026-12-10T11:44:43.484218136+01:00",
+     "eventThread": {
+      "osName": "main",
+      "osThreadId": 658439,
+      "javaName": "main",
+      "javaThreadId": 3,
+      "group": {
+       "parent": {
+        "parent": null,
+        "name": "system"
+       },
+       "name": "main"
+      },
+      "virtual": false
+     },
+     "stackTrace": {
+      "truncated": false,
+      "frames": [
+       {
+        "method": {
+         "type": {
+          "classLoader": {
+           "type": {
+            "classLoader": {
+             "type": null,
+             "name": "bootstrap"
+            },
+            "name": "jdk/internal/loader/ClassLoaders$AppClassLoader",
+            "package": {
+             "name": "jdk/internal/loader",
+             "module": {
+              "name": "java.base",
+              "version": "25.0.5.1",
+              "location": "jrt:/java.base",
+              "classLoader": {
+               "type": null,
+               "name": "bootstrap"
+              }
+             },
+             "exported": true
+            },
+            "modifiers": 10,
+            "hidden": false
+           },
+           "name": "app"
+          },
+          "name": "JavaDepthProbe",
+          "package": null,
+          "modifiers": 1,
+          "hidden": false
+         },
+         "name": "alloc",
+         "descriptor": "()V",
+         "modifiers": 8,
+         "hidden": false
+        },
+        "lineNumber": 9,
+        "bytecodeIndex": 11,
+        "type": "Interpreted"
+       },
+       {
+        "method": {
+         "type": {
+          "classLoader": {
+           "type": {
+            "classLoader": {
+             "type": null,
+             "name": "bootstrap"
+            },
+            "name": "jdk/internal/loader/ClassLoaders$AppClassLoader",
+            "package": {
+             "name": "jdk/internal/loader",
+             "module": {
+              "name": "java.base",
+              "version": "25.0.5.1",
+              "location": "jrt:/java.base",
+              "classLoader": {
+               "type": null,
+               "name": "bootstrap"
+              }
+             },
+             "exported": true
+            },
+            "modifiers": 10,
+            "hidden": false
+           },
+           "name": "app"
+          },
+          "name": "JavaDepthProbe",
+          "package": null,
+          "modifiers": 1,
+          "hidden": false
+         },
+         "name": "main",
+         "descriptor": "([Ljava/lang/String;)V",
+         "modifiers": 9,
+         "hidden": false
+        },
+        "lineNumber": 42,
+        "bytecodeIndex": 6,
+        "type": "Interpreted"
+       }
+      ]
+     },
+     "objectClass": {
+      "classLoader": {
+       "type": null,
+       "name": "bootstrap"
+      },
+      "name": "[B",
+      "package": null,
+      "modifiers": 1041,
+      "hidden": false
+     },
+     "weight": 590400
+    }
+   },
+   {
+    "type": "jdk.ObjectAllocationSample",
+    "values": {
+     "startTime": "2026-12-10T11:44:43.484691251+01:00",
+     "eventThread": {
+      "osName": "main",
+      "osThreadId": 658439,
+      "javaName": "main",
+      "javaThreadId": 3,
+      "group": {
+       "parent": {
+        "parent": null,
+        "name": "system"
+       },
+       "name": "main"
+      },
+      "virtual": false
+     },
+     "stackTrace": {
+      "truncated": false,
+      "frames": [
+       {
+        "method": {
+         "type": {
+          "classLoader": {
+           "type": {
+            "classLoader": {
+             "type": null,
+             "name": "bootstrap"
+            },
+            "name": "jdk/internal/loader/ClassLoaders$AppClassLoader",
+            "package": {
+             "name": "jdk/internal/loader",
+             "module": {
+              "name": "java.base",
+              "version": "25.0.5.1",
+              "location": "jrt:/java.base",
+              "classLoader": {
+               "type": null,
+               "name": "bootstrap"
+              }
+             },
+             "exported": true
+            },
+            "modifiers": 10,
+            "hidden": false
+           },
+           "name": "app"
+          },
+          "name": "JavaDepthProbe",
+          "package": null,
+          "modifiers": 1,
+          "hidden": false
+         },
+         "name": "alloc",
+         "descriptor": "()V",
+         "modifiers": 8,
+         "hidden": false
+        },
+        "lineNumber": 9,
+        "bytecodeIndex": 11,
+        "type": "Interpreted"
+       },
+       {
+        "method": {
+         "type": {
+          "classLoader": {
+           "type": {
+            "classLoader": {
+             "type": null,
+             "name": "bootstrap"
+            },
+            "name": "jdk/internal/loader/ClassLoaders$AppClassLoader",
+            "package": {
+             "name": "jdk/internal/loader",
+             "module": {
+              "name": "java.base",
+              "version": "25.0.5.1",
+              "location": "jrt:/java.base",
+              "classLoader": {
+               "type": null,
+               "name": "bootstrap"
+              }
+             },
+             "exported": true
+            },
+            "modifiers": 10,
+            "hidden": false
+           },
+           "name": "app"
+          },
+          "name": "JavaDepthProbe",
+          "package": null,
+          "modifiers": 1,
+          "hidden": false
+         },
+         "name": "main",
+         "descriptor": "([Ljava/lang/String;)V",
+         "modifiers": 9,
+         "hidden": false
+        },
+        "lineNumber": 42,
+        "bytecodeIndex": 6,
+        "type": "Interpreted"
+       }
+      ]
+     },
+     "objectClass": {
+      "classLoader": {
+       "type": null,
+       "name": "bootstrap"
+      },
+      "name": "[B",
+      "package": null,
+      "modifiers": 1041,
+      "hidden": false
+     },
+     "weight": 590400
+    }
+   },
+   {
+    "type": "jdk.ObjectAllocationSample",
+    "values": {
+     "startTime": "2026-12-10T11:44:43.484947713+01:00",
+     "eventThread": {
+      "osName": "main",
+      "osThreadId": 658439,
+      "javaName": "main",
+      "javaThreadId": 3,
+      "group": {
+       "parent": {
+        "parent": null,
+        "name": "system"
+       },
+       "name": "main"
+      },
+      "virtual": false
+     },
+     "stackTrace": {
+      "truncated": false,
+      "frames": [
+       {
+        "method": {
+         "type": {
+          "classLoader": {
+           "type": {
+            "classLoader": {
+             "type": null,
+             "name": "bootstrap"
+            },
+            "name": "jdk/internal/loader/ClassLoaders$AppClassLoader",
+            "package": {
+             "name": "jdk/internal/loader",
+             "module": {
+              "name": "java.base",
+              "version": "25.0.5.1",
+              "location": "jrt:/java.base",
+              "classLoader": {
+               "type": null,
+               "name": "bootstrap"
+              }
+             },
+             "exported": true
+            },
+            "modifiers": 10,
+            "hidden": false
+           },
+           "name": "app"
+          },
+          "name": "JavaDepthProbe",
+          "package": null,
+          "modifiers": 1,
+          "hidden": false
+         },
+         "name": "alloc",
+         "descriptor": "()V",
+         "modifiers": 8,
+         "hidden": false
+        },
+        "lineNumber": 9,
+        "bytecodeIndex": 11,
+        "type": "Interpreted"
+       },
+       {
+        "method": {
+         "type": {
+          "classLoader": {
+           "type": {
+            "classLoader": {
+             "type": null,
+             "name": "bootstrap"
+            },
+            "name": "jdk/internal/loader/ClassLoaders$AppClassLoader",
+            "package": {
+             "name": "jdk/internal/loader",
+             "module": {
+              "name": "java.base",
+              "version": "25.0.5.1",
+              "location": "jrt:/java.base",
+              "classLoader": {
+               "type": null,
+               "name": "bootstrap"
+              }
+             },
+             "exported": true
+            },
+            "modifiers": 10,
+            "hidden": false
+           },
+           "name": "app"
+          },
+          "name": "JavaDepthProbe",
+          "package": null,
+          "modifiers": 1,
+          "hidden": false
+         },
+         "name": "main",
+         "descriptor": "([Ljava/lang/String;)V",
+         "modifiers": 9,
+         "hidden": false
+        },
+        "lineNumber": 42,
+        "bytecodeIndex": 6,
+        "type": "Interpreted"
+       }
+      ]
+     },
+     "objectClass": {
+      "classLoader": {
+       "type": null,
+       "name": "bootstrap"
+      },
+      "name": "[B",
+      "package": null,
+      "modifiers": 1041,
+      "hidden": false
+     },
+     "weight": 590400
+    }
+   },
+   {
+    "type": "jdk.ObjectAllocationSample",
+    "values": {
+     "startTime": "2026-12-10T11:44:43.485206340+01:00",
+     "eventThread": {
+      "osName": "main",
+      "osThreadId": 658439,
+      "javaName": "main",
+      "javaThreadId": 3,
+      "group": {
+       "parent": {
+        "parent": null,
+        "name": "system"
+       },
+       "name": "main"
+      },
+      "virtual": false
+     },
+     "stackTrace": {
+      "truncated": false,
+      "frames": [
+       {
+        "method": {
+         "type": {
+          "classLoader": {
+           "type": {
+            "classLoader": {
+             "type": null,
+             "name": "bootstrap"
+            },
+            "name": "jdk/internal/loader/ClassLoaders$AppClassLoader",
+            "package": {
+             "name": "jdk/internal/loader",
+             "module": {
+              "name": "java.base",
+              "version": "25.0.5.1",
+              "location": "jrt:/java.base",
+              "classLoader": {
+               "type": null,
+               "name": "bootstrap"
+              }
+             },
+             "exported": true
+            },
+            "modifiers": 10,
+            "hidden": false
+           },
+           "name": "app"
+          },
+          "name": "JavaDepthProbe",
+          "package": null,
+          "modifiers": 1,
+          "hidden": false
+         },
+         "name": "alloc",
+         "descriptor": "()V",
+         "modifiers": 8,
+         "hidden": false
+        },
+        "lineNumber": 9,
+        "bytecodeIndex": 11,
+        "type": "Interpreted"
+       },
+       {
+        "method": {
+         "type": {
+          "classLoader": {
+           "type": {
+            "classLoader": {
+             "type": null,
+             "name": "bootstrap"
+            },
+            "name": "jdk/internal/loader/ClassLoaders$AppClassLoader",
+            "package": {
+             "name": "jdk/internal/loader",
+             "module": {
+              "name": "java.base",
+              "version": "25.0.5.1",
+              "location": "jrt:/java.base",
+              "classLoader": {
+               "type": null,
+               "name": "bootstrap"
+              }
+             },
+             "exported": true
+            },
+            "modifiers": 10,
+            "hidden": false
+           },
+           "name": "app"
+          },
+          "name": "JavaDepthProbe",
+          "package": null,
+          "modifiers": 1,
+          "hidden": false
+         },
+         "name": "main",
+         "descriptor": "([Ljava/lang/String;)V",
+         "modifiers": 9,
+         "hidden": false
+        },
+        "lineNumber": 42,
+        "bytecodeIndex": 6,
+        "type": "Interpreted"
+       }
+      ]
+     },
+     "objectClass": {
+      "classLoader": {
+       "type": null,
+       "name": "bootstrap"
+      },
+      "name": "[B",
+      "package": null,
+      "modifiers": 1041,
+      "hidden": false
+     },
+     "weight": 590400
+    }
+   },
+   {
+    "type": "jdk.ObjectAllocationSample",
+    "values": {
+     "startTime": "2026-12-10T11:44:43.485216886+01:00",
+     "eventThread": {
+      "osName": "main",
+      "osThreadId": 658439,
+      "javaName": "main",
+      "javaThreadId": 3,
+      "group": {
+       "parent": {
+        "parent": null,
+        "name": "system"
+       },
+       "name": "main"
+      },
+      "virtual": false
+     },
+     "stackTrace": {
+      "truncated": false,
+      "frames": [
+       {
+        "method": {
+         "type": {
+          "classLoader": {
+           "type": {
+            "classLoader": {
+             "type": null,
+             "name": "bootstrap"
+            },
+            "name": "jdk/internal/loader/ClassLoaders$AppClassLoader",
+            "package": {
+             "name": "jdk/internal/loader",
+             "module": {
+              "name": "java.base",
+              "version": "25.0.5.1",
+              "location": "jrt:/java.base",
+              "classLoader": {
+               "type": null,
+               "name": "bootstrap"
+              }
+             },
+             "exported": true
+            },
+            "modifiers": 10,
+            "hidden": false
+           },
+           "name": "app"
+          },
+          "name": "JavaDepthProbe",
+          "package": null,
+          "modifiers": 1,
+          "hidden": false
+         },
+         "name": "alloc",
+         "descriptor": "()V",
+         "modifiers": 8,
+         "hidden": false
+        },
+        "lineNumber": 9,
+        "bytecodeIndex": 11,
+        "type": "Interpreted"
+       },
+       {
+        "method": {
+         "type": {
+          "classLoader": {
+           "type": {
+            "classLoader": {
+             "type": null,
+             "name": "bootstrap"
+            },
+            "name": "jdk/internal/loader/ClassLoaders$AppClassLoader",
+            "package": {
+             "name": "jdk/internal/loader",
+             "module": {
+              "name": "java.base",
+              "version": "25.0.5.1",
+              "location": "jrt:/java.base",
+              "classLoader": {
+               "type": null,
+               "name": "bootstrap"
+              }
+             },
+             "exported": true
+            },
+            "modifiers": 10,
+            "hidden": false
+           },
+           "name": "app"
+          },
+          "name": "JavaDepthProbe",
+          "package": null,
+          "modifiers": 1,
+          "hidden": false
+         },
+         "name": "main",
+         "descriptor": "([Ljava/lang/String;)V",
+         "modifiers": 9,
+         "hidden": false
+        },
+        "lineNumber": 42,
+        "bytecodeIndex": 6,
+        "type": "Interpreted"
+       }
+      ]
+     },
+     "objectClass": {
+      "classLoader": {
+       "type": null,
+       "name": "bootstrap"
+      },
+      "name": "[B",
+      "package": null,
+      "modifiers": 1041,
+      "hidden": false
+     },
+     "weight": 590400
+    }
+   },
+   {
+    "type": "jdk.ObjectAllocationSample",
+    "values": {
+     "startTime": "2026-12-10T11:44:43.485655288+01:00",
+     "eventThread": {
+      "osName": "main",
+      "osThreadId": 658439,
+      "javaName": "main",
+      "javaThreadId": 3,
+      "group": {
+       "parent": {
+        "parent": null,
+        "name": "system"
+       },
+       "name": "main"
+      },
+      "virtual": false
+     },
+     "stackTrace": {
+      "truncated": false,
+      "frames": [
+       {
+        "method": {
+         "type": {
+          "classLoader": {
+           "type": {
+            "classLoader": {
+             "type": null,
+             "name": "bootstrap"
+            },
+            "name": "jdk/internal/loader/ClassLoaders$AppClassLoader",
+            "package": {
+             "name": "jdk/internal/loader",
+             "module": {
+              "name": "java.base",
+              "version": "25.0.5.1",
+              "location": "jrt:/java.base",
+              "classLoader": {
+               "type": null,
+               "name": "bootstrap"
+              }
+             },
+             "exported": true
+            },
+            "modifiers": 10,
+            "hidden": false
+           },
+           "name": "app"
+          },
+          "name": "JavaDepthProbe",
+          "package": null,
+          "modifiers": 1,
+          "hidden": false
+         },
+         "name": "alloc",
+         "descriptor": "()V",
+         "modifiers": 8,
+         "hidden": false
+        },
+        "lineNumber": 9,
+        "bytecodeIndex": 11,
+        "type": "Interpreted"
+       },
+       {
+        "method": {
+         "type": {
+          "classLoader": {
+           "type": {
+            "classLoader": {
+             "type": null,
+             "name": "bootstrap"
+            },
+            "name": "jdk/internal/loader/ClassLoaders$AppClassLoader",
+            "package": {
+             "name": "jdk/internal/loader",
+             "module": {
+              "name": "java.base",
+              "version": "25.0.5.1",
+              "location": "jrt:/java.base",
+              "classLoader": {
+               "type": null,
+               "name": "bootstrap"
+              }
+             },
+             "exported": true
+            },
+            "modifiers": 10,
+            "hidden": false
+           },
+           "name": "app"
+          },
+          "name": "JavaDepthProbe",
+          "package": null,
+          "modifiers": 1,
+          "hidden": false
+         },
+         "name": "main",
+         "descriptor": "([Ljava/lang/String;)V",
+         "modifiers": 9,
+         "hidden": false
+        },
+        "lineNumber": 42,
+        "bytecodeIndex": 6,
+        "type": "Interpreted"
+       }
+      ]
+     },
+     "objectClass": {
+      "classLoader": {
+       "type": null,
+       "name": "bootstrap"
+      },
+      "name": "[B",
+      "package": null,
+      "modifiers": 1041,
+      "hidden": false
+     },
+     "weight": 590400
+    }
+   },
+   {
+    "type": "jdk.JavaMonitorEnter",
+    "values": {
+     "startTime": "2026-12-10T11:44:43.881167879+01:00",
+     "duration": "PT0.202449163S",
+     "eventThread": {
+      "osName": "java-depth-lock-waiter",
+      "osThreadId": 658538,
+      "javaName": "java-depth-lock-waiter",
+      "javaThreadId": 33,
+      "group": {
+       "parent": {
+        "parent": null,
+        "name": "system"
+       },
+       "name": "main"
+      },
+      "virtual": false
+     },
+     "stackTrace": {
+      "truncated": false,
+      "frames": [
+       {
+        "method": {
+         "type": {
+          "classLoader": {
+           "type": {
+            "classLoader": {
+             "type": null,
+             "name": "bootstrap"
+            },
+            "name": "jdk/internal/loader/ClassLoaders$AppClassLoader",
+            "package": {
+             "name": "jdk/internal/loader",
+             "module": {
+              "name": "java.base",
+              "version": "25.0.5.1",
+              "location": "jrt:/java.base",
+              "classLoader": {
+               "type": null,
+               "name": "bootstrap"
+              }
+             },
+             "exported": true
+            },
+            "modifiers": 10,
+            "hidden": false
+           },
+           "name": "app"
+          },
+          "name": "JavaDepthProbe",
+          "package": null,
+          "modifiers": 1,
+          "hidden": false
+         },
+         "name": "lambda$contend$1",
+         "descriptor": "()V",
+         "modifiers": 4106,
+         "hidden": false
+        },
+        "lineNumber": 25,
+        "bytecodeIndex": 14,
+        "type": "Interpreted"
+       },
+       {
+        "method": {
+         "type": {
+          "classLoader": {
+           "type": {
+            "classLoader": {
+             "type": null,
+             "name": "bootstrap"
+            },
+            "name": "jdk/internal/loader/ClassLoaders$AppClassLoader",
+            "package": {
+             "name": "jdk/internal/loader",
+             "module": {
+              "name": "java.base",
+              "version": "25.0.5.1",
+              "location": "jrt:/java.base",
+              "classLoader": {
+               "type": null,
+               "name": "bootstrap"
+              }
+             },
+             "exported": true
+            },
+            "modifiers": 10,
+            "hidden": false
+           },
+           "name": "app"
+          },
+          "name": "JavaDepthProbe$$Lambda/0x000000007c040438",
+          "package": null,
+          "modifiers": 4112,
+          "hidden": true
+         },
+         "name": "run",
+         "descriptor": "()V",
+         "modifiers": 1,
+         "hidden": true
+        },
+        "lineNumber": -1,
+        "bytecodeIndex": 0,
+        "type": "Interpreted"
+       },
+       {
+        "method": {
+         "type": {
+          "classLoader": {
+           "type": null,
+           "name": "bootstrap"
+          },
+          "name": "java/lang/Thread",
+          "package": {
+           "name": "java/lang",
+           "module": {
+            "name": "java.base",
+            "version": "25.0.5.1",
+            "location": "jrt:/java.base",
+            "classLoader": {
+             "type": null,
+             "name": "bootstrap"
+            }
+           },
+           "exported": true
+          },
+          "modifiers": 1,
+          "hidden": false
+         },
+         "name": "runWith",
+         "descriptor": "(Ljava/lang/Object;Ljava/lang/Runnable;)V",
+         "modifiers": 16,
+         "hidden": true
+        },
+        "lineNumber": 1487,
+        "bytecodeIndex": 5,
+        "type": "Interpreted"
+       },
+       {
+        "method": {
+         "type": {
+          "classLoader": {
+           "type": null,
+           "name": "bootstrap"
+          },
+          "name": "java/lang/Thread",
+          "package": {
+           "name": "java/lang",
+           "module": {
+            "name": "java.base",
+            "version": "25.0.5.1",
+            "location": "jrt:/java.base",
+            "classLoader": {
+             "type": null,
+             "name": "bootstrap"
+            }
+           },
+           "exported": true
+          },
+          "modifiers": 1,
+          "hidden": false
+         },
+         "name": "run",
+         "descriptor": "()V",
+         "modifiers": 1,
+         "hidden": false
+        },
+        "lineNumber": 1474,
+        "bytecodeIndex": 19,
+        "type": "Interpreted"
+       }
+      ]
+     },
+     "monitorClass": {
+      "classLoader": {
+       "type": null,
+       "name": "bootstrap"
+      },
+      "name": "java/lang/Object",
+      "package": {
+       "name": "java/lang",
+       "module": {
+        "name": "java.base",
+        "version": "25.0.5.1",
+        "location": "jrt:/java.base",
+        "classLoader": {
+         "type": null,
+         "name": "bootstrap"
+        }
+       },
+       "exported": true
+      },
+      "modifiers": 1,
+      "hidden": false
+     },
+     "previousOwner": {
+      "osName": "java-depth-lock-holder",
+      "osThreadId": 658537,
+      "javaName": "java-depth-lock-holder",
+      "javaThreadId": 32,
+      "group": {
+       "parent": {
+        "parent": null,
+        "name": "system"
+       },
+       "name": "main"
+      },
+      "virtual": false
+     },
+     "address": 140231688921408
+    }
+   }
+  ]
+ }
+}

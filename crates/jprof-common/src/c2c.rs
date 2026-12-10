@@ -39,6 +39,14 @@
 //! percentages, so the rows for a cacheline sum exactly to the reported
 //! cacheline totals.  Per-site load/store counts are not present in the report
 //! and are stored as `NULL` in that case rather than guessed.
+//!
+//! # Java attribution
+//!
+//! The Pareto table also carries a `Code address` (`iaddr`) per access site.
+//! The parser stores it as `C2cHotspotRow::code_addr`; the daemon/CLI resolves
+//! JIT addresses through the target's `/tmp/jprof-<pid>.jitbin` JVMTI log and
+//! fills `C2cHotspotRow::java_method` with a root-first Java frame chain.
+//! Addresses outside a live compiled region keep the native `[JIT]` symbol.
 
 use std::collections::BTreeMap;
 use std::env;
@@ -136,6 +144,12 @@ pub struct C2cHotspotRow {
     pub tid: Option<i64>,
     pub symbol: Option<String>,
     pub module: Option<String>,
+    /// Instruction address from the Pareto table's `Code address` column.
+    /// Present when `perf c2c report -c pid,tid,iaddr,dso` emitted it.
+    pub code_addr: Option<u64>,
+    /// Java method stack resolved from the JVMTI JIT log for `code_addr`.
+    /// `None` when the address is not JIT code or no JIT log was available.
+    pub java_method: Option<String>,
     pub local_hitm: i64,
     pub remote_hitm: i64,
     /// `NULL` when the report attributes this cacheline to several sites: the
@@ -159,6 +173,9 @@ impl C2cHotspotRow {
             "tid": self.tid,
             "symbol": self.symbol,
             "module": self.module,
+            "code_addr": self.code_addr.map(|addr| format!("0x{addr:x}")),
+            "code_addr_int": self.code_addr,
+            "java_method": self.java_method,
             "local_hitm": self.local_hitm,
             "remote_hitm": self.remote_hitm,
             "total_hitm": self.total_hitm(),
@@ -214,6 +231,7 @@ struct Detail {
     pct_local: f64,
     pid: Option<i64>,
     tid: Option<i64>,
+    code_addr: Option<u64>,
     symbol: Option<String>,
     module: Option<String>,
 }
@@ -768,6 +786,8 @@ pub fn parse_c2c_report(report: &str) -> C2cReport {
                 tid: None,
                 symbol: None,
                 module: None,
+                code_addr: None,
+                java_method: None,
                 local_hitm: totals.local_hitm,
                 remote_hitm: totals.remote_hitm,
                 loads: Some(totals.loads),
@@ -789,6 +809,8 @@ pub fn parse_c2c_report(report: &str) -> C2cReport {
                 tid: None,
                 symbol: None,
                 module: None,
+                code_addr: None,
+                java_method: None,
                 local_hitm: totals.local_hitm,
                 remote_hitm: totals.remote_hitm,
                 loads: Some(totals.loads),
@@ -824,6 +846,8 @@ pub fn parse_c2c_report(report: &str) -> C2cReport {
                 tid: detail.tid,
                 symbol: detail.symbol.clone(),
                 module: detail.module.clone(),
+                code_addr: detail.code_addr,
+                java_method: None,
                 local_hitm: local[index],
                 remote_hitm: remote[index],
                 loads: if exact { Some(totals.loads) } else { None },
@@ -864,6 +888,8 @@ pub fn parse_c2c_report(report: &str) -> C2cReport {
                 tid: detail.tid,
                 symbol: detail.symbol,
                 module: detail.module,
+                code_addr: detail.code_addr,
+                java_method: None,
                 local_hitm: local[index],
                 remote_hitm: remote[index],
                 loads: None,
@@ -1048,6 +1074,12 @@ fn parse_detail(tokens: &[&str], has_pid_tid: bool, has_source: bool) -> Option<
     if tokens.len() <= symbol_start + 1 {
         return None;
     }
+    // The `Code address` column is six columns before Symbol in both the
+    // pid/tid and coalesced layouts.
+    let code_addr = tokens
+        .get(symbol_start.saturating_sub(6))
+        .and_then(|token| parse_i64_hex(token))
+        .and_then(|addr| u64::try_from(addr).ok());
     // The last column is always Node.  Object comes before Node; with the
     // optional Source:Line column there is one more column in between.  Symbol
     // may itself contain spaces (e.g. "[.] worker"), so join the span.
@@ -1068,6 +1100,7 @@ fn parse_detail(tokens: &[&str], has_pid_tid: bool, has_source: bool) -> Option<
         pct_local,
         pid,
         tid,
+        code_addr,
         symbol,
         module,
     })
@@ -1402,9 +1435,9 @@ fn insert_rows(conn: &Connection, session_id: &str, rows: &[C2cHotspotRow]) -> R
     let mut stmt = conn
         .prepare_cached(
             "INSERT INTO c2c_hotspots
-                 (session_id, cacheline, pid, tid, symbol, module,
+                 (session_id, cacheline, pid, tid, symbol, module, code_addr, java_method,
                   local_hitm, remote_hitm, loads, stores, source)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
         )
         .context("preparing c2c_hotspots insert")?;
     for row in rows {
@@ -1415,6 +1448,8 @@ fn insert_rows(conn: &Connection, session_id: &str, rows: &[C2cHotspotRow]) -> R
             row.tid,
             row.symbol,
             row.module,
+            row.code_addr.map(|addr| addr as i64),
+            row.java_method,
             row.local_hitm,
             row.remote_hitm,
             row.loads,
@@ -1437,7 +1472,7 @@ pub fn load_c2c_hotspots(
     }
     let mut stmt = conn
         .prepare(
-            "SELECT cacheline, pid, tid, symbol, module,
+            "SELECT cacheline, pid, tid, symbol, module, code_addr, java_method,
                     local_hitm, remote_hitm, loads, stores, source
              FROM c2c_hotspots
              WHERE session_id = ?1
@@ -1453,11 +1488,15 @@ pub fn load_c2c_hotspots(
                 tid: row.get(2)?,
                 symbol: row.get(3)?,
                 module: row.get(4)?,
-                local_hitm: row.get(5)?,
-                remote_hitm: row.get(6)?,
-                loads: row.get(7)?,
-                stores: row.get(8)?,
-                source: row.get(9)?,
+                code_addr: row
+                    .get::<_, Option<i64>>(5)?
+                    .and_then(|addr| u64::try_from(addr).ok()),
+                java_method: row.get(6)?,
+                local_hitm: row.get(7)?,
+                remote_hitm: row.get(8)?,
+                loads: row.get(9)?,
+                stores: row.get(10)?,
+                source: row.get(11)?,
             })
         })
         .with_context(|| format!("querying c2c_hotspots for {session_id}"))?
@@ -1560,6 +1599,16 @@ pub fn c2c_config_value(
         "trigger": trigger,
         "captured_at_mono_ns": mono_now_ns(),
         "hotspot_count": capture.map(|capture| capture.hotspot_count()).unwrap_or(0),
+        "java_methods_mapped": capture
+            .map(|capture| {
+                capture
+                    .report
+                    .hotspots
+                    .iter()
+                    .filter(|row| row.java_method.is_some())
+                    .count()
+            })
+            .unwrap_or(0),
         "load_operations": capture.map(|capture| capture.report.summary.load_operations),
         "store_operations": capture.map(|capture| capture.report.summary.store_operations),
         "load_local_hitm": capture.map(|capture| capture.report.summary.load_local_hitm),
@@ -1611,6 +1660,8 @@ mod tests {
         assert_eq!(first.cacheline, 0x403040);
         assert_eq!(first.symbol.as_deref(), Some("[.] worker"));
         assert_eq!(first.module.as_deref(), Some("fsbench"));
+        assert_eq!(first.code_addr, Some(0x401280));
+        assert_eq!(first.java_method, None);
         assert_eq!(first.source, "perf_c2c_report:offset_pct");
         assert_eq!(first.loads, None);
         assert_eq!(first.stores, None);
@@ -1667,6 +1718,7 @@ mod tests {
         assert_eq!(row.stores, Some(3));
         assert_eq!(row.symbol.as_deref(), Some("[.] worker"));
         assert_eq!(row.module.as_deref(), Some("fsbench"));
+        assert_eq!(row.code_addr, Some(0x401280));
     }
 
     #[test]
@@ -1855,6 +1907,8 @@ exit 1
                 tid: Some(11),
                 symbol: Some("worker".into()),
                 module: Some("bench".into()),
+                code_addr: Some(0x401280),
+                java_method: Some("pkg.Worker.run(Worker.java:42)".into()),
                 local_hitm: 5,
                 remote_hitm: 1,
                 loads: Some(100),
@@ -1867,6 +1921,8 @@ exit 1
                 tid: Some(13),
                 symbol: Some("other".into()),
                 module: Some("bench".into()),
+                code_addr: None,
+                java_method: None,
                 local_hitm: 50,
                 remote_hitm: 60,
                 loads: None,
@@ -1881,8 +1937,14 @@ exit 1
         assert_eq!(loaded[0].local_hitm, 50);
         assert_eq!(loaded[0].remote_hitm, 60);
         assert_eq!(loaded[0].loads, None);
+        assert_eq!(loaded[0].java_method, None);
         assert_eq!(loaded[1].cacheline, 0x1000);
         assert_eq!(loaded[1].loads, Some(100));
+        assert_eq!(loaded[1].code_addr, Some(0x401280));
+        assert_eq!(
+            loaded[1].java_method.as_deref(),
+            Some("pkg.Worker.run(Worker.java:42)")
+        );
 
         replace_c2c_hotspots(&mut conn, &session.id, &rows[..1]).unwrap();
         let loaded = load_c2c_hotspots(&conn, &session.id, 10).unwrap();

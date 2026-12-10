@@ -14,7 +14,7 @@
 //!     duration=10s filename=<f>
 //! jcmd <pid> JFR.start ... method-timing='Class::method;Class2::method2'
 //! jcmd <pid> JFR.stop name=<n> filename=<f>
-//! jfr print --json --events jdk.GCPhasePause,jdk.SafepointBegin,jdk.SafepointEnd,jdk.ExecutionSample <f>
+//! jfr print --json --events jdk.GCPhasePause,jdk.SafepointBegin,jdk.SafepointEnd,jdk.ExecutionSample,jdk.ObjectAllocationSample,jdk.JavaMonitorEnter,jdk.VirtualThreadPinned <f>
 //! jfr print --json --events jdk.MethodTiming <f>
 //! ```
 //!
@@ -45,6 +45,27 @@
 //! Aggregation is capped to [`MAX_JFR_EXECUTION_EVENTS`] parsed events and
 //! [`MAX_JFR_EXECUTION_TOP`] methods/stacks per capture, so an 8 s window at
 //! 10 ms is a bounded ~1 MiB of JSON rather than an unbounded sample dump.
+//!
+//! # Java-depth channels (`profile.jfc` defaults on JDK 21+)
+//!
+//! The same `jfr print` invocation also requests:
+//!
+//! * `jdk.ObjectAllocationSample` — `objectClass`, `weight` (sampled bytes),
+//!   `eventThread`, `stackTrace`.  Aggregated by class, stack and thread;
+//!   `weight` is a throttled estimate (default 300/s), never exact bytes.
+//! * `jdk.JavaMonitorEnter` — `monitorClass`, `duration` (time blocked entering
+//!   the monitor), `eventThread`, `stackTrace`.  Aggregated by monitor class,
+//!   stack and thread.  `profile.jfc` emits only waits at/above 10 ms.
+//! * `jdk.VirtualThreadPinned` — `pinnedReason`, `blockingOperation`,
+//!   `carrierThread`, `duration`, `eventThread`, `stackTrace`.  Aggregated by
+//!   reason, operation, carrier, stack and thread.  `profile.jfc` emits only
+//!   pinning at/above 20 ms; JDK 24+ no longer pins on `synchronized`, so the
+//!   remaining events usually come from native/VM frames or class init.
+//!
+//! Each channel has its own event cap (`MAX_JFR_ALLOCATION_EVENTS`,
+//! `MAX_JFR_MONITOR_EVENTS`, `MAX_JFR_PINNED_EVENTS`) and top-row cap.  Zero
+//! events is reported as `available: false` with a concrete reason; no
+//! allocation weight, contention time or pinning time is synthesized.
 //!
 //! # Never fabricate pause totals
 //!
@@ -87,6 +108,35 @@ pub const MAX_JFR_EXECUTION_EVENTS: u64 = 20_000;
 /// Maximum number of method/stack/thread rows emitted in the execution-sample
 /// aggregate.  Full per-event stacks are never persisted.
 pub const MAX_JFR_EXECUTION_TOP: usize = 20;
+
+/// Hard cap on parsed `jdk.ObjectAllocationSample` events per capture.
+/// `profile.jfc` throttles allocation sampling to 300/s, so this bounds a
+/// pathological recording without changing the observed sampling policy.
+pub const MAX_JFR_ALLOCATION_EVENTS: u64 = 20_000;
+
+/// Maximum number of allocation class/stack/thread rows emitted.
+pub const MAX_JFR_ALLOCATION_TOP: usize = 20;
+
+/// Hard cap on parsed `jdk.JavaMonitorEnter` events per capture.
+pub const MAX_JFR_MONITOR_EVENTS: u64 = 10_000;
+
+/// Maximum number of monitor class/stack/thread rows emitted.
+pub const MAX_JFR_MONITOR_TOP: usize = 20;
+
+/// Hard cap on parsed `jdk.VirtualThreadPinned` events per capture.
+pub const MAX_JFR_PINNED_EVENTS: u64 = 5_000;
+
+/// Maximum number of pinning reason/stack/thread/carrier rows emitted.
+pub const MAX_JFR_PINNED_TOP: usize = 20;
+
+/// Default `jdk.ObjectAllocationSample` throttle in JDK 21+ `profile.jfc`.
+pub const JFR_ALLOCATION_THROTTLE: &str = "300/s";
+
+/// Default `jdk.JavaMonitorEnter` threshold in JDK 21+ `profile.jfc`.
+pub const JFR_MONITOR_THRESHOLD: &str = "10 ms";
+
+/// Default `jdk.VirtualThreadPinned` threshold in JDK 21+ `profile.jfc`.
+pub const JFR_PINNED_THRESHOLD: &str = "20 ms";
 
 /// Safety margin added to the requested recording duration.  The recording is
 /// stopped explicitly when the capture window ends; this only prevents an
@@ -531,7 +581,14 @@ fn merge_counts(target: &mut BTreeMap<String, u64>, other: &BTreeMap<String, u64
 }
 
 fn sampled_thread_name(values: &Value) -> String {
-    let Some(thread) = values.get("sampledThread") else {
+    thread_name(values, "sampledThread")
+}
+
+/// Thread name from a JFR event field such as `eventThread`, `sampledThread`
+/// or `carrierThread`.  JFR can omit `javaName` for a native carrier thread,
+/// so `osName` is the fallback; a missing thread is explicitly `<unknown>`.
+fn thread_name(values: &Value, field: &str) -> String {
+    let Some(thread) = values.get(field) else {
         return "<unknown>".to_string();
     };
     let java_name = thread.get("javaName").and_then(Value::as_str);
@@ -541,6 +598,45 @@ fn sampled_thread_name(values: &Value) -> String {
         .filter(|name| !name.is_empty())
         .unwrap_or("<unknown>")
         .to_string()
+}
+
+/// Root-first stack string for an allocation/monitor/pinning event, with the
+/// same `[inlined]`/`[native]`/`:line` annotations as execution samples.
+/// Returns `None` when the event has no usable stack; `Some((stack, true))`
+/// when JFR marked the stack truncated.
+fn java_stack_string(values: &Value) -> Option<(String, bool)> {
+    let stack = values.get("stackTrace")?;
+    if !stack.is_object() {
+        return None;
+    }
+    let truncated = stack
+        .get("truncated")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let frames = stack.get("frames").and_then(Value::as_array)?;
+    if frames.is_empty() {
+        return None;
+    }
+    let mut parts = Vec::with_capacity(frames.len());
+    for frame in frames {
+        let frame_type = frame.get("type").and_then(Value::as_str);
+        let line = frame
+            .get("lineNumber")
+            .and_then(Value::as_i64)
+            .filter(|line| *line >= 0)
+            .and_then(|line| u32::try_from(line).ok());
+        match execution_frame_method(frame) {
+            Some((class_name, method_name)) => parts.push(format_execution_frame(
+                &normalize_class_name(&class_name),
+                &method_name,
+                line,
+                frame_type,
+            )),
+            None => parts.push("[unknown]".to_string()),
+        }
+    }
+    parts.reverse();
+    Some((parts.join(";"), truncated))
 }
 
 /// `class` and `method` names from a JFR stack frame.  A frame with a null
@@ -584,6 +680,496 @@ fn format_execution_frame(
     text
 }
 
+/// Counters for one sampled allocation class, stack or thread.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JfrAllocationBucket {
+    pub samples: u64,
+    pub weight_bytes: u64,
+}
+
+impl JfrAllocationBucket {
+    fn record(&mut self, weight_bytes: u64) {
+        self.samples = self.samples.saturating_add(1);
+        self.weight_bytes = self.weight_bytes.saturating_add(weight_bytes);
+    }
+
+    fn merge(&mut self, other: &JfrAllocationBucket) {
+        self.samples = self.samples.saturating_add(other.samples);
+        self.weight_bytes = self.weight_bytes.saturating_add(other.weight_bytes);
+    }
+
+    fn to_json(&self, total_weight: u64) -> Value {
+        json!({
+            "samples": self.samples,
+            "weight_bytes": self.weight_bytes,
+            "weight_mib": self.weight_bytes as f64 / (1024.0 * 1024.0),
+            "weight_pct": pct(self.weight_bytes, total_weight),
+        })
+    }
+}
+
+/// Aggregated `jdk.ObjectAllocationSample` data.
+///
+/// `weight_bytes` is JFR's *sampled* allocation estimate (the event's
+/// `weight` field), not an exact accounting of every allocation.  The JDK
+/// throttle in `profile.jfc` is recorded in [`JFR_ALLOCATION_THROTTLE`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JfrAllocationSummary {
+    pub event_count: u64,
+    pub sampled_weight_bytes: u64,
+    #[serde(default)]
+    pub classes: BTreeMap<String, JfrAllocationBucket>,
+    #[serde(default)]
+    pub stacks: BTreeMap<String, JfrAllocationBucket>,
+    #[serde(default)]
+    pub threads: BTreeMap<String, JfrAllocationBucket>,
+    pub missing_weight_events: u64,
+    pub unknown_class_events: u64,
+    pub empty_stacks: u64,
+    pub truncated_stacks: u64,
+    pub events_truncated: bool,
+}
+
+impl JfrAllocationSummary {
+    fn record_event(&mut self, values: &Value) {
+        if self.event_count >= MAX_JFR_ALLOCATION_EVENTS {
+            self.events_truncated = true;
+            return;
+        }
+        self.event_count += 1;
+        let weight = values.get("weight").and_then(Value::as_u64);
+        let weight = match weight {
+            Some(weight) => weight,
+            None => {
+                self.missing_weight_events += 1;
+                0
+            }
+        };
+        self.sampled_weight_bytes = self.sampled_weight_bytes.saturating_add(weight);
+
+        let class_name = values
+            .get("objectClass")
+            .and_then(|class| class.get("name"))
+            .and_then(Value::as_str)
+            .map(normalize_class_name)
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| {
+                self.unknown_class_events += 1;
+                "<unknown>".to_string()
+            });
+        self.classes.entry(class_name).or_default().record(weight);
+
+        let thread = thread_name(values, "eventThread");
+        self.threads.entry(thread).or_default().record(weight);
+
+        match java_stack_string(values) {
+            Some((stack, truncated)) => {
+                if truncated {
+                    self.truncated_stacks += 1;
+                }
+                self.stacks.entry(stack).or_default().record(weight);
+            }
+            None => self.empty_stacks += 1,
+        }
+    }
+
+    fn merge(&mut self, other: &JfrAllocationSummary) {
+        self.event_count = self.event_count.saturating_add(other.event_count);
+        self.sampled_weight_bytes = self
+            .sampled_weight_bytes
+            .saturating_add(other.sampled_weight_bytes);
+        merge_allocation_buckets(&mut self.classes, &other.classes);
+        merge_allocation_buckets(&mut self.stacks, &other.stacks);
+        merge_allocation_buckets(&mut self.threads, &other.threads);
+        self.missing_weight_events = self
+            .missing_weight_events
+            .saturating_add(other.missing_weight_events);
+        self.unknown_class_events = self
+            .unknown_class_events
+            .saturating_add(other.unknown_class_events);
+        self.empty_stacks = self.empty_stacks.saturating_add(other.empty_stacks);
+        self.truncated_stacks = self.truncated_stacks.saturating_add(other.truncated_stacks);
+        self.events_truncated |= other.events_truncated;
+    }
+
+    pub fn to_json(&self) -> Value {
+        let total_weight = self.sampled_weight_bytes;
+        let mut classes: Vec<(&String, &JfrAllocationBucket)> = self.classes.iter().collect();
+        classes.sort_by(sort_allocation_buckets);
+        let top_classes: Vec<Value> = classes
+            .iter()
+            .take(MAX_JFR_ALLOCATION_TOP)
+            .map(|(class_name, bucket)| {
+                let mut value = bucket.to_json(total_weight);
+                if let Value::Object(map) = &mut value {
+                    map.insert("class".to_string(), json!(class_name));
+                }
+                value
+            })
+            .collect();
+
+        let mut stacks: Vec<(&String, &JfrAllocationBucket)> = self.stacks.iter().collect();
+        stacks.sort_by(sort_allocation_buckets);
+        let top_stacks: Vec<Value> = stacks
+            .iter()
+            .take(MAX_JFR_ALLOCATION_TOP)
+            .map(|(stack, bucket)| {
+                let mut value = bucket.to_json(total_weight);
+                if let Value::Object(map) = &mut value {
+                    map.insert("stack".to_string(), json!(stack));
+                }
+                value
+            })
+            .collect();
+
+        let mut threads: Vec<(&String, &JfrAllocationBucket)> = self.threads.iter().collect();
+        threads.sort_by(sort_allocation_buckets);
+        let top_threads: Vec<Value> = threads
+            .iter()
+            .take(MAX_JFR_ALLOCATION_TOP)
+            .map(|(thread, bucket)| {
+                let mut value = bucket.to_json(total_weight);
+                if let Value::Object(map) = &mut value {
+                    map.insert("thread".to_string(), json!(thread));
+                }
+                value
+            })
+            .collect();
+
+        json!({
+            "available": self.event_count > 0,
+            "event_count": self.event_count,
+            "sample_count": self.event_count,
+            "sampled_weight_bytes": total_weight,
+            "sampled_weight_mib": total_weight as f64 / (1024.0 * 1024.0),
+            "top_classes": top_classes,
+            "top_stacks": top_stacks,
+            "top_threads": top_threads,
+            "missing_weight_events": self.missing_weight_events,
+            "unknown_class_events": self.unknown_class_events,
+            "empty_stacks": self.empty_stacks,
+            "truncated_stacks": self.truncated_stacks,
+            "events_truncated": self.events_truncated,
+            "max_events": MAX_JFR_ALLOCATION_EVENTS,
+            "max_top_rows": MAX_JFR_ALLOCATION_TOP,
+            "throttle": JFR_ALLOCATION_THROTTLE,
+            "note": "weight_bytes is the sum of JFR jdk.ObjectAllocationSample.weight estimates under the profile.jfc throttle; it is a sampled estimate, not exact allocated bytes",
+        })
+    }
+}
+
+fn sort_allocation_buckets(
+    a: &(&String, &JfrAllocationBucket),
+    b: &(&String, &JfrAllocationBucket),
+) -> std::cmp::Ordering {
+    b.1.weight_bytes
+        .cmp(&a.1.weight_bytes)
+        .then(b.1.samples.cmp(&a.1.samples))
+        .then(a.0.cmp(b.0))
+}
+
+fn merge_allocation_buckets(
+    target: &mut BTreeMap<String, JfrAllocationBucket>,
+    other: &BTreeMap<String, JfrAllocationBucket>,
+) {
+    for (key, bucket) in other {
+        target.entry(key.clone()).or_default().merge(bucket);
+    }
+}
+
+/// Count and duration for one monitor class, stack or thread.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JfrDurationBucket {
+    pub count: u64,
+    pub total_ns: u64,
+    pub max_ns: u64,
+}
+
+impl JfrDurationBucket {
+    fn record(&mut self, duration_ns: u64) {
+        self.count = self.count.saturating_add(1);
+        self.total_ns = self.total_ns.saturating_add(duration_ns);
+        self.max_ns = self.max_ns.max(duration_ns);
+    }
+
+    fn merge(&mut self, other: &JfrDurationBucket) {
+        self.count = self.count.saturating_add(other.count);
+        self.total_ns = self.total_ns.saturating_add(other.total_ns);
+        self.max_ns = self.max_ns.max(other.max_ns);
+    }
+
+    fn to_json(&self) -> Value {
+        json!({
+            "count": self.count,
+            "total_ns": self.total_ns,
+            "total_ms": self.total_ns as f64 / 1_000_000.0,
+            "max_ns": self.max_ns,
+            "max_ms": self.max_ns as f64 / 1_000_000.0,
+        })
+    }
+}
+
+/// Aggregated `jdk.JavaMonitorEnter` (monitor contention) data.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JfrMonitorSummary {
+    pub event_count: u64,
+    pub total_ns: u64,
+    pub max_ns: u64,
+    #[serde(default)]
+    pub by_monitor_class: BTreeMap<String, JfrDurationBucket>,
+    #[serde(default)]
+    pub stacks: BTreeMap<String, JfrDurationBucket>,
+    #[serde(default)]
+    pub threads: BTreeMap<String, JfrDurationBucket>,
+    pub missing_duration_events: u64,
+    pub empty_stacks: u64,
+    pub truncated_stacks: u64,
+    pub events_truncated: bool,
+}
+
+impl JfrMonitorSummary {
+    fn record_event(&mut self, values: &Value) {
+        if self.event_count >= MAX_JFR_MONITOR_EVENTS {
+            self.events_truncated = true;
+            return;
+        }
+        self.event_count += 1;
+        let duration_ns = values
+            .get("duration")
+            .and_then(Value::as_str)
+            .and_then(|value| parse_iso_duration_ns(value).ok());
+        let duration_ns = match duration_ns {
+            Some(duration_ns) => duration_ns,
+            None => {
+                self.missing_duration_events += 1;
+                0
+            }
+        };
+        self.total_ns = self.total_ns.saturating_add(duration_ns);
+        self.max_ns = self.max_ns.max(duration_ns);
+
+        let monitor_class = values
+            .get("monitorClass")
+            .and_then(|class| class.get("name"))
+            .and_then(Value::as_str)
+            .map(normalize_class_name)
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| "<unknown>".to_string());
+        self.by_monitor_class
+            .entry(monitor_class)
+            .or_default()
+            .record(duration_ns);
+
+        let thread = thread_name(values, "eventThread");
+        self.threads.entry(thread).or_default().record(duration_ns);
+
+        match java_stack_string(values) {
+            Some((stack, truncated)) => {
+                if truncated {
+                    self.truncated_stacks += 1;
+                }
+                self.stacks.entry(stack).or_default().record(duration_ns);
+            }
+            None => self.empty_stacks += 1,
+        }
+    }
+
+    fn merge(&mut self, other: &JfrMonitorSummary) {
+        self.event_count = self.event_count.saturating_add(other.event_count);
+        self.total_ns = self.total_ns.saturating_add(other.total_ns);
+        self.max_ns = self.max_ns.max(other.max_ns);
+        merge_duration_buckets(&mut self.by_monitor_class, &other.by_monitor_class);
+        merge_duration_buckets(&mut self.stacks, &other.stacks);
+        merge_duration_buckets(&mut self.threads, &other.threads);
+        self.missing_duration_events = self
+            .missing_duration_events
+            .saturating_add(other.missing_duration_events);
+        self.empty_stacks = self.empty_stacks.saturating_add(other.empty_stacks);
+        self.truncated_stacks = self.truncated_stacks.saturating_add(other.truncated_stacks);
+        self.events_truncated |= other.events_truncated;
+    }
+
+    pub fn to_json(&self) -> Value {
+        let top_monitor_classes =
+            duration_rows(&self.by_monitor_class, MAX_JFR_MONITOR_TOP, "monitor_class");
+        let top_stacks = duration_rows(&self.stacks, MAX_JFR_MONITOR_TOP, "stack");
+        let top_threads = duration_rows(&self.threads, MAX_JFR_MONITOR_TOP, "thread");
+        json!({
+            "available": self.event_count > 0,
+            "event_count": self.event_count,
+            "total_ns": self.total_ns,
+            "total_ms": self.total_ns as f64 / 1_000_000.0,
+            "max_ns": self.max_ns,
+            "max_ms": self.max_ns as f64 / 1_000_000.0,
+            "top_monitor_classes": top_monitor_classes,
+            "top_stacks": top_stacks,
+            "top_threads": top_threads,
+            "missing_duration_events": self.missing_duration_events,
+            "empty_stacks": self.empty_stacks,
+            "truncated_stacks": self.truncated_stacks,
+            "events_truncated": self.events_truncated,
+            "max_events": MAX_JFR_MONITOR_EVENTS,
+            "max_top_rows": MAX_JFR_MONITOR_TOP,
+            "threshold": JFR_MONITOR_THRESHOLD,
+            "note": "jdk.JavaMonitorEnter duration is the time a Java thread spent blocked entering a monitor; profile.jfc only emits events at or above the locking threshold",
+        })
+    }
+}
+
+fn merge_duration_buckets(
+    target: &mut BTreeMap<String, JfrDurationBucket>,
+    other: &BTreeMap<String, JfrDurationBucket>,
+) {
+    for (key, bucket) in other {
+        target.entry(key.clone()).or_default().merge(bucket);
+    }
+}
+
+fn duration_rows(
+    buckets: &BTreeMap<String, JfrDurationBucket>,
+    limit: usize,
+    label: &str,
+) -> Vec<Value> {
+    let mut rows: Vec<(&String, &JfrDurationBucket)> = buckets.iter().collect();
+    rows.sort_by(|a, b| {
+        b.1.total_ns
+            .cmp(&a.1.total_ns)
+            .then(b.1.count.cmp(&a.1.count))
+            .then(b.1.max_ns.cmp(&a.1.max_ns))
+            .then(a.0.cmp(b.0))
+    });
+    rows.iter()
+        .take(limit)
+        .map(|(name, bucket)| {
+            let mut value = bucket.to_json();
+            if let Value::Object(map) = &mut value {
+                map.insert(label.to_string(), json!(name));
+            }
+            value
+        })
+        .collect()
+}
+
+/// Aggregated `jdk.VirtualThreadPinned` data.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JfrPinnedSummary {
+    pub event_count: u64,
+    pub total_ns: u64,
+    pub max_ns: u64,
+    #[serde(default)]
+    pub reasons: BTreeMap<String, u64>,
+    #[serde(default)]
+    pub blocking_operations: BTreeMap<String, u64>,
+    #[serde(default)]
+    pub carriers: BTreeMap<String, JfrDurationBucket>,
+    #[serde(default)]
+    pub stacks: BTreeMap<String, JfrDurationBucket>,
+    #[serde(default)]
+    pub threads: BTreeMap<String, JfrDurationBucket>,
+    pub missing_duration_events: u64,
+    pub empty_stacks: u64,
+    pub truncated_stacks: u64,
+    pub events_truncated: bool,
+}
+
+impl JfrPinnedSummary {
+    fn record_event(&mut self, values: &Value) {
+        if self.event_count >= MAX_JFR_PINNED_EVENTS {
+            self.events_truncated = true;
+            return;
+        }
+        self.event_count += 1;
+        let duration_ns = values
+            .get("duration")
+            .and_then(Value::as_str)
+            .and_then(|value| parse_iso_duration_ns(value).ok());
+        let duration_ns = match duration_ns {
+            Some(duration_ns) => duration_ns,
+            None => {
+                self.missing_duration_events += 1;
+                0
+            }
+        };
+        self.total_ns = self.total_ns.saturating_add(duration_ns);
+        self.max_ns = self.max_ns.max(duration_ns);
+
+        let reason = values
+            .get("pinnedReason")
+            .and_then(Value::as_str)
+            .filter(|reason| !reason.is_empty())
+            .unwrap_or("<unknown>");
+        *self.reasons.entry(reason.to_string()).or_insert(0) += 1;
+        let operation = values
+            .get("blockingOperation")
+            .and_then(Value::as_str)
+            .filter(|operation| !operation.is_empty())
+            .unwrap_or("<unknown>");
+        *self
+            .blocking_operations
+            .entry(operation.to_string())
+            .or_insert(0) += 1;
+
+        let carrier = thread_name(values, "carrierThread");
+        self.carriers
+            .entry(carrier)
+            .or_default()
+            .record(duration_ns);
+        let thread = thread_name(values, "eventThread");
+        self.threads.entry(thread).or_default().record(duration_ns);
+
+        match java_stack_string(values) {
+            Some((stack, truncated)) => {
+                if truncated {
+                    self.truncated_stacks += 1;
+                }
+                self.stacks.entry(stack).or_default().record(duration_ns);
+            }
+            None => self.empty_stacks += 1,
+        }
+    }
+
+    fn merge(&mut self, other: &JfrPinnedSummary) {
+        self.event_count = self.event_count.saturating_add(other.event_count);
+        self.total_ns = self.total_ns.saturating_add(other.total_ns);
+        self.max_ns = self.max_ns.max(other.max_ns);
+        merge_counts(&mut self.reasons, &other.reasons);
+        merge_counts(&mut self.blocking_operations, &other.blocking_operations);
+        merge_duration_buckets(&mut self.carriers, &other.carriers);
+        merge_duration_buckets(&mut self.stacks, &other.stacks);
+        merge_duration_buckets(&mut self.threads, &other.threads);
+        self.missing_duration_events = self
+            .missing_duration_events
+            .saturating_add(other.missing_duration_events);
+        self.empty_stacks = self.empty_stacks.saturating_add(other.empty_stacks);
+        self.truncated_stacks = self.truncated_stacks.saturating_add(other.truncated_stacks);
+        self.events_truncated |= other.events_truncated;
+    }
+
+    pub fn to_json(&self) -> Value {
+        json!({
+            "available": self.event_count > 0,
+            "event_count": self.event_count,
+            "total_ns": self.total_ns,
+            "total_ms": self.total_ns as f64 / 1_000_000.0,
+            "max_ns": self.max_ns,
+            "max_ms": self.max_ns as f64 / 1_000_000.0,
+            "reasons": self.reasons,
+            "blocking_operations": self.blocking_operations,
+            "top_carriers": duration_rows(&self.carriers, MAX_JFR_PINNED_TOP, "carrier"),
+            "top_stacks": duration_rows(&self.stacks, MAX_JFR_PINNED_TOP, "stack"),
+            "top_threads": duration_rows(&self.threads, MAX_JFR_PINNED_TOP, "thread"),
+            "missing_duration_events": self.missing_duration_events,
+            "empty_stacks": self.empty_stacks,
+            "truncated_stacks": self.truncated_stacks,
+            "events_truncated": self.events_truncated,
+            "max_events": MAX_JFR_PINNED_EVENTS,
+            "max_top_rows": MAX_JFR_PINNED_TOP,
+            "threshold": JFR_PINNED_THRESHOLD,
+            "note": "a virtual thread pinned its carrier while blocking; JDK 24+ no longer pins on synchronized, so remaining events usually come from native/VM frames or class initialization",
+        })
+    }
+}
+
 /// Parsed JFR summary for one target JVM (or the union across JVMs).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JfrSummary {
@@ -593,6 +1179,12 @@ pub struct JfrSummary {
     pub method_timing: Vec<JfrMethodTiming>,
     #[serde(default)]
     pub execution: JfrExecutionSummary,
+    #[serde(default)]
+    pub allocation: JfrAllocationSummary,
+    #[serde(default)]
+    pub monitor: JfrMonitorSummary,
+    #[serde(default)]
+    pub pinned: JfrPinnedSummary,
 }
 
 impl JfrSummary {
@@ -601,6 +1193,9 @@ impl JfrSummary {
         self.safepoint_begin.merge(&other.safepoint_begin);
         self.safepoint_end.merge(&other.safepoint_end);
         self.execution.merge(&other.execution);
+        self.allocation.merge(&other.allocation);
+        self.monitor.merge(&other.monitor);
+        self.pinned.merge(&other.pinned);
         for method in &other.method_timing {
             if let Some(existing) = self
                 .method_timing
@@ -638,6 +1233,9 @@ impl JfrSummary {
             },
             "method_timing": self.method_timing.iter().map(JfrMethodTiming::to_json).collect::<Vec<_>>(),
             "execution_samples": self.execution.to_json(),
+            "allocation_samples": self.allocation.to_json(),
+            "monitor_enter": self.monitor.to_json(),
+            "virtual_thread_pinned": self.pinned.to_json(),
         })
     }
 }
@@ -749,9 +1347,116 @@ impl JfrCapture {
         }
     }
 
+    /// Concrete availability reason for one Java-depth channel.  The channel is
+    /// available only when at least one event was parsed; zero events is a
+    /// valid observation (no sampled allocation, no monitor wait at the
+    /// threshold, no pinning), not an invented zero.
+    fn java_depth_reason(&self, count: u64, event: &str, zero_hint: &str) -> String {
+        if !self.enabled {
+            return format!(
+                "{event} was not captured because JFR was not enabled for this session \
+                 (pass enable_jfr=true / --jfr)"
+            );
+        }
+        if !self.available {
+            return format!(
+                "{event} is unavailable because JFR capture did not succeed: {}",
+                self.reason
+            );
+        }
+        if count == 0 {
+            format!(
+                "jfr print returned 0 {event} events from {} parsed JVM(s); {zero_hint}",
+                self.per_jvm.len()
+            )
+        } else {
+            format!(
+                "parsed {count} {event} event(s) from {} JVM(s) over {:.3} ms",
+                self.per_jvm.len(),
+                self.duration_ms
+            )
+        }
+    }
+
     /// Stable JSON shape stored in `sessions.config_json.jfr` and returned by
     /// `get_overview`.
     pub fn to_json(&self) -> Value {
+        let allocation_reason = self.java_depth_reason(
+            self.summary.allocation.event_count,
+            "jdk.ObjectAllocationSample",
+            "the profile.jfc allocation throttle or the workload produced no sampled \
+             allocations during the window",
+        );
+        let monitor_reason = self.java_depth_reason(
+            self.summary.monitor.event_count,
+            "jdk.JavaMonitorEnter",
+            "no Java thread was blocked entering a monitor for at least the profile.jfc \
+             locking threshold during the window",
+        );
+        let pinned_reason = self.java_depth_reason(
+            self.summary.pinned.event_count,
+            "jdk.VirtualThreadPinned",
+            "no virtual thread blocked while pinned for at least the profile.jfc threshold; \
+             JDK 24+ also no longer pins on synchronized",
+        );
+
+        let mut allocation_obj = self
+            .summary
+            .allocation
+            .to_json()
+            .as_object()
+            .cloned()
+            .unwrap_or_default();
+        allocation_obj.insert(
+            "reason".to_string(),
+            Value::String(allocation_reason.clone()),
+        );
+        allocation_obj.insert(
+            "settings_source".to_string(),
+            Value::String(
+                "profile.jfc defaults on JDK 21+: jdk.ObjectAllocationSample enabled with \
+                 throttle=300/s"
+                    .to_string(),
+            ),
+        );
+        let allocation = Value::Object(allocation_obj);
+
+        let mut monitor_obj = self
+            .summary
+            .monitor
+            .to_json()
+            .as_object()
+            .cloned()
+            .unwrap_or_default();
+        monitor_obj.insert("reason".to_string(), Value::String(monitor_reason.clone()));
+        monitor_obj.insert(
+            "settings_source".to_string(),
+            Value::String(
+                "profile.jfc defaults on JDK 21+: jdk.JavaMonitorEnter enabled with a 10 ms \
+                 locking threshold"
+                    .to_string(),
+            ),
+        );
+        let monitor = Value::Object(monitor_obj);
+
+        let mut pinned_obj = self
+            .summary
+            .pinned
+            .to_json()
+            .as_object()
+            .cloned()
+            .unwrap_or_default();
+        pinned_obj.insert("reason".to_string(), Value::String(pinned_reason.clone()));
+        pinned_obj.insert(
+            "settings_source".to_string(),
+            Value::String(
+                "profile.jfc defaults on JDK 21+: jdk.VirtualThreadPinned enabled with a 20 ms \
+                 threshold"
+                    .to_string(),
+            ),
+        );
+        let pinned = Value::Object(pinned_obj);
+
         let execution = self.summary.execution.to_json();
         let mut execution_obj = execution.as_object().cloned().unwrap_or_default();
         execution_obj.insert(
@@ -804,6 +1509,9 @@ impl JfrCapture {
                 "methods": self.summary.method_timing.iter().map(JfrMethodTiming::to_json).collect::<Vec<_>>(),
             },
             "execution_samples": execution,
+            "allocation_samples": allocation,
+            "monitor_enter": monitor,
+            "virtual_thread_pinned": pinned,
             "top_methods": top_methods,
             "top_stacks": top_stacks,
             "per_jvm": self.per_jvm.iter().map(|jvm| json!({
@@ -814,6 +1522,9 @@ impl JfrCapture {
                 "safepoint_begin": jvm.summary.safepoint_begin.to_json(),
                 "safepoint_end": jvm.summary.safepoint_end.to_json(),
                 "execution_samples": jvm.summary.execution.to_json(),
+                "allocation_samples": jvm.summary.allocation.to_json(),
+                "monitor_enter": jvm.summary.monitor.to_json(),
+                "virtual_thread_pinned": jvm.summary.pinned.to_json(),
             })).collect::<Vec<_>>(),
         })
     }
@@ -1268,7 +1979,8 @@ impl JfrSession {
                     "print".to_string(),
                     "--json".to_string(),
                     "--events".to_string(),
-                    "jdk.GCPhasePause,jdk.SafepointBegin,jdk.SafepointEnd,jdk.ExecutionSample"
+                    "jdk.GCPhasePause,jdk.SafepointBegin,jdk.SafepointEnd,jdk.ExecutionSample,\
+                     jdk.ObjectAllocationSample,jdk.JavaMonitorEnter,jdk.VirtualThreadPinned"
                         .to_string(),
                     recording.file.display().to_string(),
                 ],
@@ -1377,14 +2089,19 @@ impl JfrSession {
         let mut reason = if available {
             format!(
                 "JFR captured {} of {} target JVM(s) over {:.3} ms: gc_phase_pause_events={}, \
-                 safepoint_begin_events={}, safepoint_end_events={}, execution_sample_events={}",
+                 safepoint_begin_events={}, safepoint_end_events={}, execution_sample_events={}, \
+                 allocation_sample_events={}, monitor_enter_events={}, \
+                 virtual_thread_pinned_events={}",
                 per_jvm.len(),
                 self.target_pids.len(),
                 duration_ms,
                 summary.gc_phase_pause.count,
                 summary.safepoint_begin.count,
                 summary.safepoint_end.count,
-                summary.execution.event_count
+                summary.execution.event_count,
+                summary.allocation.event_count,
+                summary.monitor.event_count,
+                summary.pinned.event_count
             )
         } else if skipped.is_empty() {
             "JFR capture produced no target JVM recording (no attachable JVM found)".to_string()
@@ -1550,6 +2267,9 @@ pub fn parse_jfr_summary_with_execution(
             "jdk.GCPhasePause" => summary.gc_phase_pause.record(name, duration),
             "jdk.SafepointBegin" => summary.safepoint_begin.record(name, duration),
             "jdk.SafepointEnd" => summary.safepoint_end.record(name, duration),
+            "jdk.ObjectAllocationSample" => summary.allocation.record_event(&values),
+            "jdk.JavaMonitorEnter" => summary.monitor.record_event(&values),
+            "jdk.VirtualThreadPinned" => summary.pinned.record_event(&values),
             // `jfr print --events` returns exactly the requested events; an
             // unexpected type here is ignored rather than guessed into a KPI.
             _ => {}
@@ -1636,6 +2356,46 @@ pub fn parse_jfr_execution_samples(json: &str) -> Result<JfrExecutionSummary> {
         if summary.event_count >= MAX_JFR_EXECUTION_EVENTS {
             summary.events_truncated = true;
             break;
+        }
+        let values = event.get("values").cloned().unwrap_or(Value::Null);
+        summary.record_event(&values);
+    }
+    Ok(summary)
+}
+
+/// Parse only `jdk.ObjectAllocationSample` events from `jfr print --json`
+/// output.  Exposed for fixture-based tests.
+pub fn parse_jfr_allocation_samples(json: &str) -> Result<JfrAllocationSummary> {
+    let mut summary = JfrAllocationSummary::default();
+    for event in jfr_events(json)? {
+        if event.get("type").and_then(Value::as_str) != Some("jdk.ObjectAllocationSample") {
+            continue;
+        }
+        let values = event.get("values").cloned().unwrap_or(Value::Null);
+        summary.record_event(&values);
+    }
+    Ok(summary)
+}
+
+/// Parse only `jdk.JavaMonitorEnter` events from `jfr print --json` output.
+pub fn parse_jfr_monitor_enter(json: &str) -> Result<JfrMonitorSummary> {
+    let mut summary = JfrMonitorSummary::default();
+    for event in jfr_events(json)? {
+        if event.get("type").and_then(Value::as_str) != Some("jdk.JavaMonitorEnter") {
+            continue;
+        }
+        let values = event.get("values").cloned().unwrap_or(Value::Null);
+        summary.record_event(&values);
+    }
+    Ok(summary)
+}
+
+/// Parse only `jdk.VirtualThreadPinned` events from `jfr print --json` output.
+pub fn parse_jfr_virtual_thread_pinned(json: &str) -> Result<JfrPinnedSummary> {
+    let mut summary = JfrPinnedSummary::default();
+    for event in jfr_events(json)? {
+        if event.get("type").and_then(Value::as_str) != Some("jdk.VirtualThreadPinned") {
+            continue;
         }
         let values = event.get("values").cloned().unwrap_or(Value::Null);
         summary.record_event(&values);
@@ -2091,6 +2851,126 @@ mod tests {
     }
 
     #[test]
+    fn allocation_fixture_aggregates_sampled_weight_and_stacks() {
+        // Real `jfr print --json` output from JDK 25.0.5.1; 12 of the 180
+        // jdk.ObjectAllocationSample events from JavaDepthProbe.alloc.
+        let fixture = include_str!("../tests/fixtures/jfr-java-depth.json");
+        let summary = parse_jfr_allocation_samples(fixture).unwrap();
+        assert_eq!(summary.event_count, 12);
+        assert_eq!(summary.sampled_weight_bytes, 7_283_440);
+        assert_eq!(summary.missing_weight_events, 0);
+        assert_eq!(summary.unknown_class_events, 0);
+        let bucket = summary.classes.get("[B").expect("byte[] allocation class");
+        assert_eq!(bucket.samples, 12);
+        assert_eq!(bucket.weight_bytes, 7_283_440);
+        assert!(summary
+            .stacks
+            .keys()
+            .any(|stack| stack == "JavaDepthProbe.main:42;JavaDepthProbe.alloc:9"));
+        assert_eq!(summary.threads.get("main").map(|t| t.samples), Some(12));
+
+        let json = summary.to_json();
+        assert_eq!(json["available"], true);
+        assert_eq!(json["event_count"], 12);
+        assert_eq!(json["sampled_weight_bytes"], 7_283_440);
+        assert_eq!(json["top_classes"][0]["class"], "[B");
+        assert_eq!(json["top_classes"][0]["samples"], 12);
+        assert_eq!(json["top_classes"][0]["weight_pct"], 100.0);
+        assert!(json["top_stacks"][0]["stack"]
+            .as_str()
+            .unwrap()
+            .contains("JavaDepthProbe.alloc:9"));
+        assert_eq!(json["max_events"], MAX_JFR_ALLOCATION_EVENTS);
+        assert_eq!(json["throttle"], JFR_ALLOCATION_THROTTLE);
+        assert!(json["note"].as_str().unwrap().contains("sampled estimate"));
+    }
+
+    #[test]
+    fn monitor_fixture_aggregates_contention_duration() {
+        let fixture = include_str!("../tests/fixtures/jfr-java-depth.json");
+        let summary = parse_jfr_monitor_enter(fixture).unwrap();
+        assert_eq!(summary.event_count, 1);
+        assert_eq!(summary.total_ns, 202_449_163);
+        assert_eq!(summary.max_ns, 202_449_163);
+        let bucket = summary
+            .by_monitor_class
+            .get("java.lang.Object")
+            .expect("monitor class");
+        assert_eq!(bucket.count, 1);
+        assert_eq!(bucket.total_ns, 202_449_163);
+        assert!(summary
+            .stacks
+            .keys()
+            .any(|stack| stack.contains("JavaDepthProbe.lambda$contend$1:25")));
+        assert!(summary.threads.contains_key("java-depth-lock-waiter"));
+
+        let json = summary.to_json();
+        assert_eq!(json["available"], true);
+        assert_eq!(json["event_count"], 1);
+        assert_eq!(json["total_ms"], 202.449163);
+        assert_eq!(
+            json["top_monitor_classes"][0]["monitor_class"],
+            "java.lang.Object"
+        );
+        assert_eq!(json["top_monitor_classes"][0]["count"], 1);
+        assert_eq!(json["threshold"], JFR_MONITOR_THRESHOLD);
+        assert!(json["top_stacks"][0]["stack"]
+            .as_str()
+            .unwrap()
+            .contains("JavaDepthProbe.lambda$contend$1:25"));
+    }
+
+    #[test]
+    fn pinning_fixture_captures_reason_operation_and_carrier() {
+        // Real jdk.VirtualThreadPinned event from JDK 25.0.5.1: a virtual
+        // thread parked in LockSupport.park from a JNI frame while holding a
+        // monitor, so the carrier was pinned.
+        let fixture = include_str!("../tests/fixtures/jfr-virtual-thread-pinned.json");
+        let summary = parse_jfr_virtual_thread_pinned(fixture).unwrap();
+        assert_eq!(summary.event_count, 1);
+        assert_eq!(summary.total_ns, 150_185_705);
+        assert_eq!(summary.max_ns, 150_185_705);
+        assert_eq!(summary.reasons.get("Native or VM frame on stack"), Some(&1));
+        assert_eq!(
+            summary.blocking_operations.get("LockSupport.park"),
+            Some(&1)
+        );
+        assert!(summary.carriers.contains_key("ForkJoinPool-1-worker-1"));
+        assert!(summary.threads.contains_key("pin-jni"));
+        assert!(summary.stacks.keys().any(|stack| {
+            stack.contains("java.util.concurrent.locks.LockSupport.park:367")
+                && stack.contains("java.lang.VirtualThread.postPinnedEvent")
+                && stack.find("LockSupport.park").unwrap() < stack.find("postPinnedEvent").unwrap()
+        }));
+
+        let json = summary.to_json();
+        assert_eq!(json["available"], true);
+        assert_eq!(json["event_count"], 1);
+        assert_eq!(json["total_ms"], 150.185705);
+        assert_eq!(json["reasons"]["Native or VM frame on stack"], 1);
+        assert_eq!(json["blocking_operations"]["LockSupport.park"], 1);
+        assert_eq!(
+            json["top_carriers"][0]["carrier"],
+            "ForkJoinPool-1-worker-1"
+        );
+        assert_eq!(json["threshold"], JFR_PINNED_THRESHOLD);
+        assert!(json["note"].as_str().unwrap().contains("JDK 24+"));
+    }
+
+    #[test]
+    fn combined_print_parses_java_depth_with_gc_and_execution() {
+        let fixture = include_str!("../tests/fixtures/jfr-java-depth.json");
+        let summary = parse_jfr_summary_with_execution(fixture, None, None).unwrap();
+        assert_eq!(summary.allocation.event_count, 12);
+        assert_eq!(summary.monitor.event_count, 1);
+        assert_eq!(summary.pinned.event_count, 0);
+        let json = summary.to_json();
+        assert_eq!(json["allocation_samples"]["event_count"], 12);
+        assert_eq!(json["monitor_enter"]["event_count"], 1);
+        assert_eq!(json["virtual_thread_pinned"]["available"], false);
+    }
+
+    #[test]
     fn combined_print_parses_gc_and_execution_channels_together() {
         let gc = include_str!("../tests/fixtures/jfr-gc-safepoint.json");
         let execution = include_str!("../tests/fixtures/jfr-execution-samples.json");
@@ -2147,5 +3027,22 @@ mod tests {
             json["execution_samples"]["top_methods"]
         );
         assert_eq!(json["top_stacks"], json["execution_samples"]["top_stacks"]);
+        // Java-depth channels are always present; with no events they carry
+        // available=false and a concrete reason rather than a fabricated zero.
+        assert_eq!(json["allocation_samples"]["available"], false);
+        assert_eq!(json["monitor_enter"]["available"], false);
+        assert_eq!(json["virtual_thread_pinned"]["available"], false);
+        assert!(json["allocation_samples"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("0 jdk.ObjectAllocationSample"));
+        assert!(json["monitor_enter"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("0 jdk.JavaMonitorEnter"));
+        assert!(json["virtual_thread_pinned"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("JDK 24+"));
     }
 }

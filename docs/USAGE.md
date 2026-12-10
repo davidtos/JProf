@@ -115,8 +115,8 @@ For full Java submit stacks through FFM stubs, launch the target with
 
 Start with `get_session_details(session_id)`. It returns the bounded complete
 picture: session/config, environment, folded totals, PSI, PMU, JFR (including
-execution samples), handoffs, io_uring histograms/outlier aggregates, c2c, and
-method count.
+execution/allocation samples, monitor contention and virtual-thread pinning),
+handoffs, io_uring histograms/outlier aggregates, c2c, and method count.
 
 | Question | Tool |
 |---|---|
@@ -148,6 +148,16 @@ method count.
   They are common in VMs; run on a host with PMU access for IPC/HITM.
 - `submit_stack_source` says whether an outlier stack came from BPF unwinding or
   a JVMTI method-entry capture (`jvmti-entry`).
+- c2c hotspots carry `code_addr` and, when `/tmp/jprof-<pid>.jitbin` exists,
+  `java_method` resolved from the JIT log. If the address is not live JIT code
+  (or the agent was not used), `java_method` is `null` and the native
+  `[JIT] tid` symbol remains; counts are never reduced by the mapping.
+- `get_jfr` exposes four Java views: `execution_samples` (self/inclusive
+  methods), `allocation_samples` (sampled weight by class/stack/thread),
+  `monitor_enter` (contended-monitor duration), and `virtual_thread_pinned`
+  (pinned duration/reason/carrier). `available:false` with a reason means the
+  event was absent or below its `profile.jfc` threshold, not zero cost.
+  Allocation `weight_bytes` is a sampled estimate, not exact bytes.
 - Multi-JVM `methods` rows can collide on `jmethodID`; folded stack text is
   always resolved per process.
 

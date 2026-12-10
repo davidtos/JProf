@@ -1,6 +1,6 @@
 ---
 name: jprof
-description: Use when profiling JVM or mixed Java/native Linux workloads with jprof — CPU/off-CPU stacks with JVMTI [inlined] frames, futex contention, io_uring/block I/O latency, PSI, PMU, JFR execution samples, multi-process IPC handoffs, or cache-line contention — and when querying jprof sessions through its MCP server. Covers capture setup, tool selection, interpretation, and known limitations.
+description: Use when profiling JVM or mixed Java/native Linux workloads with jprof — CPU/off-CPU stacks with JVMTI [inlined] frames, futex contention, io_uring/block I/O latency, PSI, PMU, JFR execution/allocation/monitor/pinning samples, multi-process IPC handoffs, or cache-line contention — and when querying jprof sessions through its MCP server. Covers capture setup, tool selection, interpretation, and known limitations.
 ---
 
 # jprof via MCP
@@ -65,6 +65,8 @@ Inspect:
   folded totals, PSI, handoffs, io_uring summary/outliers, c2c, method count.
 - `get_overview`, `get_folded_stacks(kind, thread_filter?, frame_prefix?, min_pct?)`
 - `get_pmu`, `get_jfr`, `get_handoffs`, `get_psi`, `get_methods`
+  (`get_jfr` now includes `execution_samples`, `allocation_samples`,
+  `monitor_enter` and `virtual_thread_pinned`)
 - `get_custom_probes`, `get_custom_probe_stacks`, `get_custom_probe_histograms`,
   `get_custom_probe_latency`, `get_custom_probe_outliers`
 - `get_uring_outliers(limit?, offset?)`, `get_outlier_stacks`
@@ -87,6 +89,9 @@ Inspect:
   Only one raw tracepoint per capture; see `docs/CUSTOM_PROBES.md`.
 - Cache-line contention: `capture_c2c` (or `auto_c2c:true` with PMU data).
   Intel PEBS/AMD IBS only; VMs usually return `available:false` with a reason.
+  When the target ran with the JVMTI agent, hotspots also carry `code_addr` and
+  `java_method` resolved from the JIT log; otherwise `java_method` is null and
+  the native `[JIT] tid` symbol remains.
 - Full Java stack through FFM stubs: start the target with
   `-agentpath:...=break=com.example.Class.method`. jprof records the Java stack
   at entry and joins it to the io_uring outlier by tid/time. This bypasses
@@ -100,8 +105,9 @@ Inspect:
    stacks; `[inlined]` and `file:line` are intentional.
 4. `get_outlier_stacks` / `get_uring_outliers` for slow I/O; check
    `submit_stack_source` and `submit_stack_sources` (BPF vs JVMTI entry).
-5. `get_jfr` for Java self/inclusive methods and execution stacks when the
-   native stack is incomplete.
+5. `get_jfr` for Java self/inclusive methods, execution stacks, allocation
+   sites, monitor contention and virtual-thread pinning when the native stack
+   is incomplete. `available:false` on a channel is a real answer with a reason.
 6. `get_pmu`, `get_handoffs`, `get_psi` for hardware/IPC/IPC-handoff/PSI data.
 7. `query_sql` only when no typed tool exposes the field you need.
 

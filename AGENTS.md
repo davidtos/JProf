@@ -2,8 +2,9 @@
 
 Use jprof when a task needs evidence about a JVM or mixed Java/native Linux
 workload: CPU/off-CPU hot stacks with JVMTI `[inlined]` frames, lock/futex
-contention, io_uring or block-I/O latency, PSI, PMU/IPC, JFR execution samples,
-multi-process handoff latency, cache-line contention, or a declarative
+contention, io_uring or block-I/O latency, PSI, PMU/IPC, JFR execution,
+allocation, monitor and virtual-thread pinning events, multi-process handoff
+latency, cache-line contention, or a declarative
 uprobe/kprobe/tracepoint/USDT probe.
 
 ## Read first
