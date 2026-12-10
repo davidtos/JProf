@@ -90,8 +90,16 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 
 ## Quick start: benchmark host from a bundle
 
-On the machine that has the JVM and the benchmark, no Rust toolchain is needed
-if you already have a bundle. Build one on the development machine:
+On the machine that has the JVM and the benchmark, no Rust toolchain is needed.
+Download the prebuilt bundle from
+[the latest release](https://github.com/davidtos/JProf/releases/latest):
+
+```sh
+curl -fLO https://github.com/davidtos/JProf/releases/download/v0.1.0/jprof-0.1.0-x86_64-linux.tar.gz
+curl -fLO https://github.com/davidtos/JProf/releases/download/v0.1.0/jprof-0.1.0-x86_64-linux.tar.gz.sha256
+```
+
+Or build one on the development machine:
 
 ```sh
 bash scripts/build-portable.sh     # glibc 2.34 floor, Debian bookworm container

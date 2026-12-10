@@ -4,13 +4,22 @@ The code-generation workstation builds and analyses; the benchmark host runs
 the JVM and the privileged jprof daemon.  This document describes the portable
 bundle and the two supported remote workflows.
 
-## 1. Build a bundle here
+## 1. Get a bundle
+
+Prebuilt bundles are published on the
+[releases page](https://github.com/davidtos/JProf/releases):
 
 ```sh
-# Recommended: build against Debian bookworm's older glibc (needs podman +
-# kernel BTF).  This covers Debian 12, Ubuntu 22.04+, Fedora 36+, RHEL 9.
-bash scripts/build-portable.sh
+curl -fLO https://github.com/davidtos/JProf/releases/latest/download/jprof-0.1.0-x86_64-linux.tar.gz
+curl -fLO https://github.com/davidtos/JProf/releases/latest/download/jprof-0.1.0-x86_64-linux.tar.gz.sha256
+```
 
+To build one from source, use the portable build (Debian bookworm, glibc 2.34
+floor; needs podman + kernel BTF).  This covers Debian 12, Ubuntu 22.04+,
+Fedora 36+ and RHEL 9:
+
+```sh
+bash scripts/build-portable.sh
 bash scripts/package-release.sh
 # dist/jprof-0.1.0-x86_64-linux.tar.gz
 # dist/jprof-0.1.0-x86_64-linux.tar.gz.sha256
